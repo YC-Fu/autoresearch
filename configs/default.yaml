@@ -1,0 +1,43 @@
+models:
+  fast:
+    provider: pi
+    base_url_env: FAST_LLM_BASE_URL
+    api_key_env: FAST_LLM_API_KEY
+    model_id: qwen4-35b-a3b-nvfp4
+    reasoning_effort: medium
+    timeout_s: 120
+  strong:
+    provider: pi
+    base_url_env: STRONG_LLM_BASE_URL
+    api_key_env: STRONG_LLM_API_KEY
+    model_id: gemini-4-neon
+    reasoning_effort: high
+    timeout_s: 240
+search:
+  islands: 3
+  max_evaluations: 8
+  num_samplers: 1
+  num_evaluators: 1
+  max_pending_jobs: 1
+  reset_every: 6
+  stagnation_threshold: 2
+  stage1_margin: 0.20
+  acceptance_alpha: 0.25
+  acceptance_epsilon: 0.0
+  prune_every: 4
+ablation:
+  enable_memory: true
+  enable_feedback: true
+  enable_planning: true
+  strong_model_escalation: true
+  enable_cascade: true
+  enable_complementarity: true
+execution:
+  adapter: mock
+  use_docker: false
+  docker_image: autoresearch:local
+  timeout_s: 600
+  smoke_timeout_s: 30
+  prepared_dir: data/prepared
+  sample_dir: data/sample
+  runs_dir: runs

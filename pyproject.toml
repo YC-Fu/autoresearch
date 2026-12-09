@@ -1,0 +1,25 @@
+[project]
+name = "autoresearch"
+version = "0.1.0"
+description = "Reproducible search for Porto taxi trip time models"
+requires-python = ">=3.11"
+dependencies = ["numpy", "pandas", "scikit-learn", "pyyaml", "matplotlib"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autoresearch", "harness"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true

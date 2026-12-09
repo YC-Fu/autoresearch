@@ -1,0 +1,3 @@
+extends: default.yaml
+search:
+  islands: 1

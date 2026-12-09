@@ -1,0 +1,133 @@
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from harness.evaluate import (CandidateError, IntegrityError, ValidationData,
+                              compute_harness_hashes, evaluate, rmsle, run_candidate,
+                              verify_harness_integrity)
+from harness.prepare_data import TARGET, elapsed_time, historical_cutoffs, read_trips
+
+
+GOOD = """
+import atexit
+
+import numpy as np
+
+atexit.register(lambda: print("candidate has shut down"))
+
+def fit_and_predict(train_df, val_df, test_df=None):
+    assert 'TRAVEL_TIME' in train_df
+    assert 'TRAVEL_TIME' not in val_df
+    assert test_df is None or 'TRAVEL_TIME' not in test_df
+    return np.full(len(val_df), 400.0), None if test_df is None else np.full(len(test_df), 400.0)
+"""
+
+
+def test_synthetic_truncation_and_private_separation(prepared):
+    prepared_dir, sample_dir, private_dir = prepared
+    data = ValidationData(prepared_dir)
+    assert len(data.folds) == len(set(data.cutoffs)) == 5
+    seen = set()
+    for index, (val, targets) in enumerate(data.folds):
+        train = data.training(index)
+        cutoff = data.cutoffs[index]
+        assert TARGET not in val and TARGET in train
+        assert set(train["TRIP_ID"]).isdisjoint(val["TRIP_ID"])
+        assert seen.isdisjoint(val["TRIP_ID"])
+        seen.update(val["TRIP_ID"])
+        assert (elapsed_time(val) < targets).all()
+        last_point = val["TIMESTAMP"] + elapsed_time(val)
+        assert ((last_point <= cutoff) & (cutoff - last_point < 15)).all()
+        assert (train["TIMESTAMP"] + train[TARGET] < cutoff).all()
+    assert {path.name for path in sample_dir.iterdir()} == {"train.pkl", "val.pkl"}
+    assert TARGET not in pd.read_pickle(sample_dir / "val.pkl")
+    private = pd.read_pickle(private_dir / "test.pkl")
+    assert TARGET not in private
+    assert seen.isdisjoint(private["TRIP_ID"])
+    assert set(data.corpus["TRIP_ID"]).isdisjoint(private["TRIP_ID"])
+    assert (elapsed_time(private) < np.load(private_dir / "targets.npy")).all()
+    assert not (prepared_dir / "private_test").exists()
+
+
+def test_official_csv_schema_and_cutoffs(prepared, tmp_path):
+    data = ValidationData(prepared[0])
+    row = data.folds[0][0].iloc[[0]].copy()
+    parts = []
+    for index in range(5):
+        part = row.copy()
+        part["TRIP_ID"] = f"test-{index}"
+        part["TIMESTAMP"] += index * 86_400
+        part["POLYLINE"] = part["POLYLINE"].map(lambda points: json.dumps(points.tolist()))
+        parts.append(part)
+    path = tmp_path / "test.csv"
+    pd.concat(parts).to_csv(path, index=False)
+    parsed = read_trips(path)
+    assert len(parsed) == 5
+    assert TARGET not in parsed
+    assert len(historical_cutoffs(data.corpus, path)) == 5
+
+
+def test_rmsle_and_harness_tampering(tmp_path):
+    assert rmsle(np.array([0, 3]), np.array([1, 7])) == pytest.approx(np.log(2))
+    path = tmp_path / "evaluate.py"
+    path.write_text("a = 1\n")
+    hashes = compute_harness_hashes(tmp_path)
+    verify_harness_integrity(hashes, tmp_path)
+    path.write_text("a = 2\n")
+    with pytest.raises(IntegrityError, match="evaluate.py"):
+        verify_harness_integrity(hashes, tmp_path)
+    with pytest.raises(IntegrityError, match="evaluate.py"):
+        evaluate(path, None, tmp_path, {"evaluate.py": "invalid"}, timeout_s=30)
+
+
+def test_cascade_and_diagnostics(prepared, tmp_path):
+    data = ValidationData(prepared[0])
+    source = tmp_path / "solution.py"
+    source.write_text(GOOD)
+    hashes = compute_harness_hashes()
+    pruned_dir = tmp_path / "pruned"
+    pruned = evaluate(source, data, pruned_dir, hashes, timeout_s=45, stage1_threshold=0.0)
+    assert pruned["status"] == "stage1_pruned"
+    assert pruned["stage1_rmsle"] > 0 and pruned["peak_rss_kib"] > 0
+    assert not list(pruned_dir.iterdir())
+    parent = evaluate(source, data, tmp_path / "parent", hashes, timeout_s=45)
+    source.write_text(GOOD.replace("400.0", "700.0"))
+    output = tmp_path / "child"
+    child = evaluate(source, data, output, hashes, timeout_s=45, parent=parent)
+    assert child["status"] == "evaluated"
+    assert len(child["fold_rmsle"]) == 5
+    assert child["fold_std"] == pytest.approx(np.std(child["fold_rmsle"]))
+    assert child["overfit_gap"] == pytest.approx(child["val_rmsle"] - child["train_rmsle"])
+    predictions = np.load(output / "oof_preds.npy")
+    assert child["val_rmsle"] == pytest.approx(rmsle(data.targets(), predictions))
+    assert set(child["slices"]) == {"CALL_TYPE", "prefix_length", "TRAVEL_TIME"}
+    for axis, slices in child["slices"].items():
+        assert sum(item["count"] for item in slices.values()) == len(predictions)
+        for name, entry in slices.items():
+            if entry["count"]:
+                assert entry["delta_vs_parent"] == pytest.approx(entry["rmsle"] - parent["slices"][axis][name]["rmsle"])
+    assert parent["lower_bound_violations"]["count"] > 0
+    assert json.loads((output / "diagnostics.json").read_text())["slices"] == child["slices"]
+
+
+@pytest.mark.parametrize("prediction", ["np.nan", "np.inf", "-1", "wrong_length"])
+def test_invalid_predictions_fail(tmp_path, prepared, prediction):
+    source = tmp_path / "solution.py"
+    code = GOOD.replace("400.0", prediction) if prediction != "wrong_length" else GOOD.replace("len(val_df)", "len(val_df) + 1")
+    source.write_text(code)
+    train = pd.read_pickle(prepared[1] / "train.pkl")
+    val = pd.read_pickle(prepared[1] / "val.pkl")
+    with pytest.raises(CandidateError, match="Predictions must|one-dimensional"):
+        run_candidate(source, train, val, None, timeout_s=30, scratch_dir=tmp_path)
+
+
+def test_candidate_timeout(tmp_path, prepared):
+    source = tmp_path / "solution.py"
+    source.write_text("import time\ntime.sleep(10)\n")
+    train = pd.read_pickle(prepared[1] / "train.pkl")
+    val = pd.read_pickle(prepared[1] / "val.pkl")
+    with pytest.raises(CandidateError, match="wall-clock timeout"):
+        run_candidate(source, train, val, None, timeout_s=0.5, scratch_dir=tmp_path)
+    assert not list(tmp_path.glob("candidate-*"))
