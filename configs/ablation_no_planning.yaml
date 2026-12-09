@@ -1,3 +1,4 @@
 extends: default.yaml
+task: pkdd15_taxi
 ablation:
   enable_planning: false

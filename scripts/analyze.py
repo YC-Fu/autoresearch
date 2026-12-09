@@ -14,7 +14,9 @@ from matplotlib import font_manager
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 
-from autoresearch.db import Store
+from autoresearch.db import Store, campaign_metadata
+from autoresearch.manifest import read_manifest
+from autoresearch.metrics import Direction
 
 
 FONT = Path(__file__).parent / "assets" / "NotoSansSC-Report.ttf"
@@ -27,16 +29,24 @@ LABELS = {"keep": "保留", "revert": "回退", "stage1_pruned": "首轮剪枝",
 def campaign(run: Path) -> dict:
     if not (run / "state.db").is_file():
         raise FileNotFoundError(run / "state.db")
+    manifest = read_manifest(run)
     store = Store(run / "state.db")
     with store.connection() as conn:
-        baseline = conn.execute("SELECT val_rmsle FROM programs WHERE job_id IS NULL").fetchone()[0]
+        metadata = campaign_metadata(conn)
+        if any(manifest[key] != value for key, value in metadata.items()):
+            raise ValueError(f"Campaign database metadata differ from the manifest: {run}")
+        baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()[0]
         jobs = [dict(row) for row in conn.execute("SELECT * FROM jobs WHERE state='done' ORDER BY finished_order")]
         resets = [dict(row) for row in conn.execute(
             """SELECT jobs.finished_order, events.payload FROM events JOIN jobs ON jobs.id=events.job_id
             WHERE events.kind='island_reset' ORDER BY jobs.finished_order"""
         )]
-    accepted = [json.loads(job["result"])["val_rmsle"] if job["accepted"] else np.inf for job in jobs]
-    return {"run": run, "jobs": jobs, "resets": resets, "best": np.minimum.accumulate([baseline, *accepted])}
+    direction = Direction(metadata["direction"])
+    accepted = [json.loads(job["result"])["primary_metric"] if job["accepted"] else direction.sign * np.inf
+                for job in jobs]
+    accumulate = np.minimum.accumulate if direction is Direction.MINIMIZE else np.maximum.accumulate
+    return {"run": run, "jobs": jobs, "resets": resets, "metadata": metadata,
+            "best": accumulate([baseline, *accepted])}
 
 
 def figure(title: str, xlabel: str, ylabel: str):
@@ -56,21 +66,25 @@ def save(fig, output: Path, name: str) -> None:
 def analyze(runs: list[Path], font: Path = FONT) -> Path:
     font_manager.fontManager.addfont(font)
     font_name = font_manager.FontProperties(fname=font).get_name()
-    with plt.rc_context({"font.family": font_name, "axes.unicode_minus": False}):
+    with plt.rc_context({"font.family": [font_name, "DejaVu Sans"], "axes.unicode_minus": False}):
         return export(runs)
 
 
 def export(runs: list[Path]) -> Path:
     campaigns = [campaign(run) for run in runs]
     primary = campaigns[0]
+    metadata = primary["metadata"]
+    if any(item["metadata"] != metadata for item in campaigns[1:]):
+        raise ValueError("Compared runs must use the same task, metric and direction")
+    metric_name = metadata["metric_name"]
     jobs = primary["jobs"]
     output = runs[0] / "analysis"
     output.mkdir(parents=True, exist_ok=True)
 
-    fig, ax = figure("最佳验证误差", "已完成评估数", "验证 RMSLE")
+    fig, ax = figure("最佳验证分数", "已完成评估数", f"验证 {metric_name}")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.step(range(len(primary["best"])), primary["best"], where="post", color="#26648d", linewidth=2)
-    save(fig, output, "best_rmsle")
+    save(fig, output, "best_metric")
 
     fig, ax = figure("岛屿演化与候选结果", "评估完成顺序", "岛屿编号")
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -102,14 +116,17 @@ def export(runs: list[Path]) -> Path:
     save(fig, output, "model_cost")
 
     if len(campaigns) > 1:
-        fig, ax = figure("多组实验与消融对比", "已完成评估数", "最佳验证 RMSLE")
+        fig, ax = figure("多组实验与消融对比", "已完成评估数", f"最佳验证 {metric_name}")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         for index, item in enumerate(campaigns, start=1):
             ax.step(range(len(item["best"])), item["best"], where="post", label=f"实验 {index}")
         ax.legend()
         save(fig, output, "ablation_comparison")
 
-    lines = ["# 实验分析", "", "| 编号 | 实验 | 评估数 | 保留数 | 基线 RMSLE | 最佳 RMSLE | 成本（美元） |",
+    direction_label = "越低越好" if Direction(metadata["direction"]) is Direction.MINIMIZE else "越高越好"
+    metric_column = metric_name.replace("|", "\\|")
+    lines = ["# 实验分析", "", f"任务 `{metadata['task']}` 的验证指标为 {metric_name}（{direction_label}）。", "",
+             f"| 编号 | 实验 | 评估数 | 保留数 | 基线 {metric_column} | 最佳 {metric_column} | 成本（美元） |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for index, item in enumerate(campaigns, start=1):
         costs = sum(job["cost_usd"] for job in item["jobs"])
@@ -119,7 +136,7 @@ def export(runs: list[Path]) -> Path:
                      f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |")
     if any(job["simulated"] for item in campaigns for job in item["jobs"]):
         lines.extend(["", "Mock 提案的 token 与成本为模拟值。"])
-    lines.extend(["", "![最佳验证误差](best_rmsle.png)", "", "![岛屿演化与候选结果](island_evolution.png)",
+    lines.extend(["", "![最佳验证分数](best_metric.png)", "", "![岛屿演化与候选结果](island_evolution.png)",
                   "", "![模型档位成本](model_cost.png)"])
     if len(campaigns) > 1:
         lines.extend(["", "![多组实验与消融对比](ablation_comparison.png)"])

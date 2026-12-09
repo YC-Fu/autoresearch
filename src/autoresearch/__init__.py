@@ -1,1 +1,1 @@
-"""Reproducible model search for Porto taxi trajectories."""
+"""Reproducible model search with pluggable research tasks."""

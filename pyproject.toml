@@ -1,7 +1,7 @@
 [project]
 name = "autoresearch"
 version = "0.1.0"
-description = "Reproducible search for Porto taxi trip time models"
+description = "Reproducible model search with pluggable research tasks"
 requires-python = ">=3.11"
 dependencies = ["numpy", "pandas", "scikit-learn", "pyyaml", "matplotlib"]
 
@@ -17,7 +17,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/autoresearch", "harness"]
+packages = ["src/autoresearch", "tasks"]
 
 [[tool.uv.index]]
 name = "pypi"

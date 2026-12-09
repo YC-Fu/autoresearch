@@ -7,12 +7,15 @@ import pytest
 from autoresearch.agent_adapter import MockAgentAdapter
 from autoresearch.config import ROOT, load_config
 from autoresearch.db import Store, population, reset_weakest
+from autoresearch.metrics import Direction
 from autoresearch.sandbox import capture_sandbox, create_sandbox
+from autoresearch.task import load_task
+from tasks.pkdd15_taxi.evaluate import log_residuals
 
 
 def test_wal_atomic_claims_and_queue_backpressure(tmp_path):
     store = Store(tmp_path / "state.db")
-    store.initialize()
+    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
     assert store.reserve(30, 2) == ("reserved", 1)
     assert store.reserve(30, 2) == ("reserved", 2)
     assert store.reserve(30, 2) == ("full", None)
@@ -39,10 +42,12 @@ def test_wal_atomic_claims_and_queue_backpressure(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0] == 24
 
 
-def test_reset_and_residual_complementarity(tmp_path):
+@pytest.mark.parametrize("direction", list(Direction))
+def test_reset_and_residual_complementarity(tmp_path, direction):
     store = Store(tmp_path / "state.db")
-    store.initialize()
-    store.register_baseline({"val_rmsle": 0.6, "mean_rmsle": 0.6, "fold_std": 0.0}, 0.6, 3)
+    store.initialize(task="fixture", metric_name="score", direction=direction)
+    baseline = direction.sign * 0.6
+    store.register_baseline({"primary_metric": baseline, "mean_metric": baseline, "fold_std": 0.0}, baseline, 3)
     targets = np.full(4, 100.0)
     anchor = np.array([-0.3, 0.2, -0.2, 0.3])
     payloads = [(0, 0.3, anchor), (1, 0.4, anchor * 0.8), (2, 0.5, -anchor)]
@@ -52,24 +57,25 @@ def test_reset_and_residual_complementarity(tmp_path):
             np.save(tmp_path / path, np.expm1(np.log1p(targets) + residuals))
             job = conn.execute("INSERT INTO jobs(state) VALUES ('done') RETURNING id").fetchone()[0]
             conn.execute("""INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
-                         objective, accepted, active) VALUES (?, ?, 0, 'solution.py', ?, ?, 1, 1)""",
-                         (job, island, path, score))
+                         primary_metric, objective, accepted, active) VALUES (?, ?, 0, 'solution.py', ?, ?, ?, 1, 1)""",
+                         (job, island, path, direction.sign * score, direction.sign * score))
         candidates = conn.execute("SELECT * FROM programs WHERE island IS NOT NULL ORDER BY island").fetchall()
-        assert store.complementary(candidates[0], candidates[1:], targets)["island"] == 2
-        reset_weakest(conn, job)
+        assert store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds), direction)["island"] == 2
+        reset_weakest(conn, job, direction)
         weakest = conn.execute("SELECT * FROM islands WHERE id=2").fetchone()
         assert weakest["generation"] == 1 and weakest["last_status"] == "reset"
         assert weakest["seed_id"] == candidates[0]["id"]
-        assert [row["id"] for row in population(conn, weakest)] == [candidates[0]["id"]]
+        assert [row["id"] for row in population(conn, weakest, direction)] == [candidates[0]["id"]]
 
 
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
-    parent = ROOT / "harness/baseline/solution.py"
+    task = load_task("pkdd15_taxi")
+    parent = task.baseline_solution_path
     sandbox = tmp_path / "sandbox"
     config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1])
+    frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1], task.program_md_path)
     assert {item.name for item in sandbox.iterdir()} == {"AGENTS.md", "program.md", "round_brief.md", "data_sample", "workspace"}
-    metadata = MockAgentAdapter().propose(sandbox, config.models.fast, round_id=1)
+    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, config.models.fast, round_id=1)
     output = tmp_path / "artifact"
     hypothesis = capture_sandbox(sandbox, parent, frozen, output)
     assert metadata.simulated and metadata.cost_usd > 0

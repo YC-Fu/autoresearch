@@ -4,10 +4,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from harness.evaluate import (CandidateError, IntegrityError, ValidationData,
-                              compute_harness_hashes, evaluate, rmsle, run_candidate,
-                              verify_harness_integrity)
-from harness.prepare_data import TARGET, elapsed_time, historical_cutoffs, read_trips
+from autoresearch.task import CandidateError, IntegrityError, load_task, task_hashes, verify_task_hashes
+from tasks.pkdd15_taxi.evaluate import ValidationData, evaluate, rmsle, run_candidate
+from tasks.pkdd15_taxi.prepare_data import TARGET, elapsed_time, historical_cutoffs, read_trips
 
 
 GOOD = """
@@ -69,39 +68,40 @@ def test_official_csv_schema_and_cutoffs(prepared, tmp_path):
     assert len(historical_cutoffs(data.corpus, path)) == 5
 
 
-def test_rmsle_and_harness_tampering(tmp_path):
+def test_rmsle_and_task_tampering(tmp_path):
     assert rmsle(np.array([0, 3]), np.array([1, 7])) == pytest.approx(np.log(2))
     path = tmp_path / "evaluate.py"
     path.write_text("a = 1\n")
-    hashes = compute_harness_hashes(tmp_path)
-    verify_harness_integrity(hashes, tmp_path)
+    hashes = task_hashes(tmp_path)
+    verify_task_hashes(tmp_path, hashes)
     path.write_text("a = 2\n")
     with pytest.raises(IntegrityError, match="evaluate.py"):
-        verify_harness_integrity(hashes, tmp_path)
-    with pytest.raises(IntegrityError, match="evaluate.py"):
-        evaluate(path, None, tmp_path, {"evaluate.py": "invalid"}, timeout_s=30)
+        verify_task_hashes(tmp_path, hashes)
+    task = load_task("pkdd15_taxi")
+    assert {"program.md", "baseline/solution.py", "worker.py"} <= task.hashes.keys()
+    with pytest.raises(IntegrityError, match="program.md"):
+        load_task(task.name, expected_hashes={**task.hashes, "program.md": "invalid"})
 
 
 def test_cascade_and_diagnostics(prepared, tmp_path):
     data = ValidationData(prepared[0])
     source = tmp_path / "solution.py"
     source.write_text(GOOD)
-    hashes = compute_harness_hashes()
     pruned_dir = tmp_path / "pruned"
-    pruned = evaluate(source, data, pruned_dir, hashes, timeout_s=45, stage1_threshold=0.0)
+    pruned = evaluate(source, data, pruned_dir, timeout_s=45, prune_stage1=lambda score: score > 0.0)
     assert pruned["status"] == "stage1_pruned"
-    assert pruned["stage1_rmsle"] > 0 and pruned["peak_rss_kib"] > 0
+    assert pruned["stage1_metric"] > 0 and pruned["peak_rss_kib"] > 0
     assert not list(pruned_dir.iterdir())
-    parent = evaluate(source, data, tmp_path / "parent", hashes, timeout_s=45)
+    parent = evaluate(source, data, tmp_path / "parent", timeout_s=45)
     source.write_text(GOOD.replace("400.0", "700.0"))
     output = tmp_path / "child"
-    child = evaluate(source, data, output, hashes, timeout_s=45, parent=parent)
+    child = evaluate(source, data, output, timeout_s=45, parent=parent)
     assert child["status"] == "evaluated"
-    assert len(child["fold_rmsle"]) == 5
-    assert child["fold_std"] == pytest.approx(np.std(child["fold_rmsle"]))
-    assert child["overfit_gap"] == pytest.approx(child["val_rmsle"] - child["train_rmsle"])
+    assert len(child["fold_metrics"]) == 5
+    assert child["fold_std"] == pytest.approx(np.std(child["fold_metrics"]))
+    assert child["overfit_gap"] == pytest.approx(child["primary_metric"] - child["train_metric"])
     predictions = np.load(output / "oof_preds.npy")
-    assert child["val_rmsle"] == pytest.approx(rmsle(data.targets(), predictions))
+    assert child["primary_metric"] == pytest.approx(rmsle(data.targets(), predictions))
     assert set(child["slices"]) == {"CALL_TYPE", "prefix_length", "TRAVEL_TIME"}
     for axis, slices in child["slices"].items():
         assert sum(item["count"] for item in slices.values()) == len(predictions)

@@ -2,19 +2,26 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from shutil import rmtree
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from shutil import rmtree
 
 import numpy as np
 
+from autoresearch.metrics import Direction
+
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS campaign (
+    id INTEGER PRIMARY KEY CHECK (id=1), task TEXT NOT NULL, metric_name TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('minimize', 'maximize'))
+);
 CREATE TABLE IF NOT EXISTS programs (
     id INTEGER PRIMARY KEY, job_id INTEGER UNIQUE REFERENCES jobs(id),
     island INTEGER, generation INTEGER, parent_id INTEGER REFERENCES programs(id),
     solution_path TEXT NOT NULL, diagnostics_path TEXT, oof_path TEXT,
-    val_rmsle REAL, mean_rmsle REAL, fold_std REAL, objective REAL,
+    primary_metric REAL, mean_metric REAL, fold_std REAL, objective REAL,
     accepted INTEGER NOT NULL, active INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS islands (
@@ -68,11 +75,20 @@ class Store:
         finally:
             conn.close()
 
-    def initialize(self) -> None:
+    def initialize(self, *, task: str, metric_name: str, direction: Direction | str) -> None:
+        expected = {"task": task, "metric_name": metric_name, "direction": Direction(direction).value}
         with self.connection() as conn:
             conn.commit()
             conn.execute("PRAGMA journal_mode=WAL").fetchone()
             conn.executescript(SCHEMA)
+        with self.connection(write=True) as conn:
+            conn.execute("INSERT INTO campaign VALUES (1, :task, :metric_name, :direction) ON CONFLICT DO NOTHING", expected)
+            if campaign_metadata(conn) != expected:
+                raise ValueError("Campaign database metadata differ from the task contract")
+
+    def metadata(self) -> dict[str, str]:
+        with self.connection() as conn:
+            return campaign_metadata(conn)
 
     def recover(self) -> None:
         with self.connection(write=True) as conn:
@@ -86,14 +102,14 @@ class Store:
     def register_baseline(self, scores: dict, objective: float, islands: int) -> None:
         with self.connection(write=True) as conn:
             baseline = conn.execute(
-                """INSERT INTO programs(solution_path, diagnostics_path, oof_path, val_rmsle, mean_rmsle,
+                """INSERT INTO programs(solution_path, diagnostics_path, oof_path, primary_metric, mean_metric,
                 fold_std, objective, accepted, active) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1) RETURNING id""",
                 ("baseline/solution.py", "baseline/diagnostics.json", "baseline/oof_preds.npy",
-                 scores["val_rmsle"], scores["mean_rmsle"], scores["fold_std"], objective),
+                 scores["primary_metric"], scores["mean_metric"], scores["fold_std"], objective),
             ).fetchone()[0]
             conn.executemany("INSERT INTO islands(id, seed_id) VALUES (?, ?)",
                              [(island, baseline) for island in range(islands)])
-            event(conn, "baseline", {"program_id": baseline, "val_rmsle": scores["val_rmsle"]})
+            event(conn, "baseline", {"program_id": baseline, "primary_metric": scores["primary_metric"]})
 
     def baseline(self) -> sqlite3.Row | None:
         with self.connection() as conn:
@@ -101,8 +117,9 @@ class Store:
 
     def winner(self) -> sqlite3.Row:
         with self.connection() as conn:
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
             row = conn.execute(
-                "SELECT * FROM programs WHERE accepted=1 ORDER BY val_rmsle, id LIMIT 1"
+                f"SELECT * FROM programs WHERE accepted=1 ORDER BY primary_metric {order}, id LIMIT 1"
             ).fetchone()
             if row is None:
                 raise ValueError("No validated program in campaign")
@@ -150,16 +167,16 @@ class Store:
         with self.connection() as conn:
             return conn.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0]
 
-    def complementary(self, reference: sqlite3.Row, candidates: list[sqlite3.Row], targets: np.ndarray):
+    def complementary(self, reference: sqlite3.Row, candidates: list[sqlite3.Row],
+                      compute_residuals: Callable[[np.ndarray], np.ndarray], direction: Direction):
         if not candidates:
             return None
-        truth = np.log1p(targets)
 
         def centered_residuals(program: sqlite3.Row) -> np.ndarray:
-            preds = np.load(self.root / program["oof_path"], allow_pickle=False)
-            if preds.shape != targets.shape:
-                raise ValueError(f"Program {program['id']} OOF rows do not align with validation targets")
-            residual = np.log1p(preds) - truth
+            predictions = np.load(self.root / program["oof_path"], allow_pickle=False)
+            residual = compute_residuals(predictions)
+            if residual.ndim != 1 or not residual.size or not np.isfinite(residual).all():
+                raise ValueError(f"Program {program['id']} must have a non-empty finite residual vector")
             return residual - residual.mean()
 
         anchor = centered_residuals(reference)
@@ -171,24 +188,31 @@ class Store:
             denominator = np.linalg.norm(anchor) * np.linalg.norm(residual)
             if denominator > 0:
                 correlation = float(anchor @ residual / denominator)
-                scored.append((correlation, candidate["objective"], candidate["id"], candidate))
+                scored.append((correlation, direction.sign * candidate["objective"], candidate["id"], candidate))
         return min(scored)[-1] if scored else None
 
 
-def population(conn: sqlite3.Connection, island: sqlite3.Row) -> list[sqlite3.Row]:
+def campaign_metadata(conn: sqlite3.Connection) -> dict[str, str]:
+    row = conn.execute("SELECT task, metric_name, direction FROM campaign WHERE id=1").fetchone()
+    if row is None:
+        raise ValueError("Campaign database has no task metadata")
+    return dict(row)
+
+
+def population(conn: sqlite3.Connection, island: sqlite3.Row, direction: Direction) -> list[sqlite3.Row]:
     return conn.execute(
-        """SELECT * FROM programs WHERE id=? OR (island=? AND generation=? AND accepted=1 AND active=1)
-        ORDER BY objective, id""",
+        f"""SELECT * FROM programs WHERE id=? OR (island=? AND generation=? AND accepted=1 AND active=1)
+        ORDER BY objective {direction.sql_order}, id""",
         (island["seed_id"], island["id"], island["generation"]),
     ).fetchall()
 
 
-def reset_weakest(conn: sqlite3.Connection, job_id: int) -> None:
+def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -> None:
     islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
     if len(islands) < 2:
         return
-    ranked = sorted([(population(conn, island)[0], island) for island in islands],
-                    key=lambda pair: (pair[0]["objective"], pair[1]["id"]))
+    ranked = sorted([(population(conn, island, direction)[0], island) for island in islands],
+                    key=lambda pair: (direction.sign * pair[0]["objective"], pair[1]["id"]))
     strongest, source = ranked[0]
     _, weakest = ranked[-1]
     conn.execute(
@@ -200,9 +224,9 @@ def reset_weakest(conn: sqlite3.Connection, job_id: int) -> None:
                                  "seed_id": strongest["id"], "generation": weakest["generation"] + 1}, job_id)
 
 
-def prune_island(conn: sqlite3.Connection, island_id: int, job_id: int) -> None:
+def prune_island(conn: sqlite3.Connection, island_id: int, job_id: int, direction: Direction) -> None:
     island = conn.execute("SELECT * FROM islands WHERE id=?", (island_id,)).fetchone()
-    programs = [program for program in population(conn, island) if program["id"] != island["seed_id"]]
+    programs = [program for program in population(conn, island, direction) if program["id"] != island["seed_id"]]
     removed = [program["id"] for program in programs[(len(programs) + 1) // 2:]]
     conn.executemany("UPDATE programs SET active=0 WHERE id=?", [(pid,) for pid in removed])
     conn.execute("UPDATE islands SET last_status='prune' WHERE id=?", (island_id,))

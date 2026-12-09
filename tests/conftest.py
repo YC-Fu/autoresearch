@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.prepare_data import prepare
+from tasks.pkdd15_taxi.prepare_data import prepare
 
 
 @pytest.fixture(scope="session")

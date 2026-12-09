@@ -7,6 +7,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from autoresearch.task import validate_task_name
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -136,10 +138,14 @@ class ExecutionConfig:
 
 @dataclass(frozen=True)
 class Config:
+    task: str
     models: ModelsConfig
     search: SearchConfig
     ablation: AblationConfig
     execution: ExecutionConfig
+
+    def __post_init__(self) -> None:
+        validate_task_name(self.task)
 
 
 def read_yaml(path: Path, stack: tuple[Path, ...] = ()) -> dict:
@@ -166,9 +172,10 @@ def read_yaml(path: Path, stack: tuple[Path, ...] = ()) -> dict:
 def load_config(path: Path, env_path: Path = ROOT / ".env") -> Config:
     load_env(env_path)
     raw = read_yaml(path)
-    if set(raw) != {"models", "search", "ablation", "execution"}:
-        raise ValueError("Configuration requires models, search, ablation and execution sections")
+    if set(raw) != {"task", "models", "search", "ablation", "execution"}:
+        raise ValueError("Configuration requires task, models, search, ablation and execution")
     return Config(
+        raw["task"],
         ModelsConfig(**{tier: ModelSpec(**spec) for tier, spec in raw["models"].items()}),
         SearchConfig(**raw["search"]), AblationConfig(**raw["ablation"]),
         ExecutionConfig(**raw["execution"]),

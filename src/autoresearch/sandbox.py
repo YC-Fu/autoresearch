@@ -1,31 +1,32 @@
 from __future__ import annotations
 
 import difflib
-import hashlib
 import json
 import shutil
 from pathlib import Path
 
 from autoresearch.config import ROOT
+from autoresearch.task import file_hash
 
 
 HYPOTHESIS_FIELDS = {"hypothesis", "last_round_diagnosis", "axis", "expected_slice_impact"}
 
 
-def create_sandbox(path: Path, parent: Path, brief: str, sample_dir: Path) -> dict[str, str]:
+def create_sandbox(path: Path, parent: Path, brief: str, sample_dir: Path,
+                   program_md_path: Path) -> dict[str, str]:
     path.mkdir()
-    workspace = path / "workspace"
-    workspace.mkdir()
-    sample = path / "data_sample"
-    sample.mkdir()
-    shutil.copyfile(parent, workspace / "solution.py")
-    for local, source in {"AGENTS.md": ROOT / "sandbox_agents.md", "program.md": ROOT / "program.md",
-                          "data_sample/train.pkl": sample_dir / "train.pkl",
-                          "data_sample/val.pkl": sample_dir / "val.pkl"}.items():
-        shutil.copyfile(source, path / local)
+    (path / "workspace").mkdir()
+    (path / "data_sample").mkdir()
+    shutil.copyfile(parent, path / "workspace" / "solution.py")
+    inputs = {"AGENTS.md": ROOT / "sandbox_agents.md", "program.md": program_md_path}
+    inputs.update({"data_sample/" + entry.relative_to(sample_dir).as_posix(): entry
+                   for entry in sorted(sample_dir.rglob("*")) if entry.is_file()})
+    for name, source in inputs.items():
+        destination = path / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
     (path / "round_brief.md").write_text(brief)
-    frozen = {name: hashlib.sha256((path / name).read_bytes()).hexdigest()
-              for name in ("AGENTS.md", "program.md", "round_brief.md", "data_sample/train.pkl", "data_sample/val.pkl")}
+    frozen = {name: file_hash(path / name) for name in (*inputs, "round_brief.md")}
     for name in frozen:
         (path / name).chmod(0o444)
     return frozen
@@ -33,6 +34,8 @@ def create_sandbox(path: Path, parent: Path, brief: str, sample_dir: Path) -> di
 
 def capture_sandbox(path: Path, parent: Path, frozen: dict[str, str], output: Path) -> dict:
     allowed_dirs = {"data_sample", "workspace"}
+    allowed_dirs.update(parent_dir.as_posix() for name in frozen for parent_dir in Path(name).parents
+                        if parent_dir != Path("."))
     allowed_files = frozen.keys() | {"workspace/solution.py", "workspace/hypothesis.json"}
     found = set()
     for entry in path.rglob("*"):
@@ -44,7 +47,7 @@ def capture_sandbox(path: Path, parent: Path, frozen: dict[str, str], output: Pa
     if found != allowed_dirs | allowed_files:
         raise ValueError(f"Missing sandbox files: {sorted((allowed_dirs | allowed_files) - found)}")
     for name, checksum in frozen.items():
-        if hashlib.sha256((path / name).read_bytes()).hexdigest() != checksum:
+        if file_hash(path / name) != checksum:
             raise ValueError(f"Sandbox read-only input was changed: {name}")
     solution = path / "workspace" / "solution.py"
     hypothesis = json.loads((path / "workspace" / "hypothesis.json").read_text())

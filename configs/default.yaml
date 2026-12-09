@@ -1,3 +1,4 @@
+task: pkdd15_taxi
 models:
   fast:
     provider: pi

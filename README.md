@@ -1,41 +1,30 @@
 # AutoResearch
 
-面向 [ECML/PKDD 15 Taxi Trip Time Prediction (II)](https://www.kaggle.com/competitions/pkdd-15-taxi-trip-time-prediction-ii) 的波尔图出租车行程时间模型搜索。使用官方指标 RMSLE，Private LB 第 1 名 `0.29083` 为研究目标。
+AutoResearch 运行可复现的模型搜索实验。引擎通过采样器向代理请求候选程序，通过评估器验证候选，再把结果写入 SQLite。任务目录定义数据、评估和最终测试。更换配置中的 `task` 即可切换任务。
 
-`harness/` 准备历史快照，并在独立进程中评估 `workspace/solution.py`。每个快照只用当时已完成的行程训练，并用仍在途的轨迹前缀验证。折级真值由评估器读取。基线在固定随机种子下最多采样 15 万条训练行程，用轨迹前缀、时间和坐标特征训练 `HistGradientBoostingRegressor`。
+| 任务 | 目标 | 验证指标 |
+| --- | --- | --- |
+| `pkdd15_taxi` | [ECML/PKDD 15: Taxi Trip Time Prediction (II)](tasks/pkdd15_taxi/program.md) | RMSLE，越低越好 |
 
-采样器从岛屿种群选择父程序，生成提案并通过 SQLite 队列交给评估器。默认先评估第 0 折，超过基线第 0 折 RMSLE 加 `stage1_margin` 的提案会提前停止。完整评估报告合并样本的 RMSLE 和各折分数。保留提案使用各折平均 RMSLE 加 `acceptance_alpha × fold_std`，并与父程序比较。最终程序从保留的候选和基线中按合并样本的 RMSLE 选择。任务宪章和沙箱编辑规则见 [program.md](program.md) 和 [sandbox_agents.md](sandbox_agents.md)。
+## 快速运行
 
-## 使用合成数据运行
-
-在 Linux 仓库根目录执行。需要 Python 3.11 或以上及原生 Linux 的 `uv`。
+在 Linux 仓库根目录执行。需要 Python 3.11 或以上及 `uv`。
 
 ```bash
 uv sync
-uv run python harness/prepare_data.py --synthetic
+uv run python tasks/pkdd15_taxi/prepare_data.py --synthetic
 uv run python -m autoresearch.main --config configs/default.yaml --exp-id demo
 uv run python scripts/final_test.py runs/demo
 uv run python scripts/analyze.py runs/demo
 ```
 
-默认 `1x1` 流水线有一个采样器和一个评估器，允许一个待评估提案。`configs/parallel.yaml` 启动 `2x2` 流水线。`max_evaluations` 统计候选尝试次数，含剪枝、失败和完整评估，基线单独评估。`--mock-crash-round 3` 可让第 3 个 Mock 提案在冒烟测试时抛异常。合成模式将保留集写入独立的 `private_test/`，验证分数与保留集分数只用于检查流程。
+`runs/<exp_id>/manifest.json` 冻结配置、任务文件和输入数据的 SHA-256，并记录 `metric_name` 和 `direction`。`state.db` 保存队列、分数、保留决策、token 与成本。`proposals/` 保存候选代码与改动，`evaluations/` 保存验证诊断和折外预测。用同一个实验 ID 和配置重跑可接续实验。同一实验由单个主进程管理。旧版实验应使用生成该实验的代码版本继续运行和导出。
 
-每个实验保存在 `runs/<exp_id>/`。`manifest.json` 记录配置、准备数据和评估层哈希。`state.db` 记录提案、模型档位、模拟 token 与成本、决策和事件。`proposals/` 保存代码与 diff，`evaluations/` 保存完成评估的折级分数、误差切片和 OOF 预测。用同一实验 ID 和原配置重跑可接续未完成的实验。运行期间最多允许一个主进程管理同一实验。
+## 搜索、并发与消融
 
-## 使用 Kaggle 数据
+候选从岛屿种群中选出父程序。首折剪枝根据基线首折与 `stage1_margin` 判断候选是否继续。完整评估返回主指标 `primary_metric`、折均值 `mean_metric` 和折间标准差 `fold_std`。保留判定按 `acceptance_alpha` 惩罚折间波动。最小化时在均值上加惩罚，最大化时从均值中扣除惩罚。已保留的候选与基线按主指标选出优胜程序。
 
-在 Kaggle 接受比赛规则并获取 CSV 文件。将完整训练轨迹放入 `data/raw/train.csv`，将可选的官方快照输入放入 `data/raw/test.csv`。下载文件如果名为 `test_public.csv`，保存时改名为 `test.csv`。训练表需保留原始九列及未截断的 `POLYLINE`。
-
-```bash
-uv run python harness/prepare_data.py --prepared-dir data/kaggle/prepared --sample-dir data/kaggle/sample
-uv run python -m autoresearch.main --exp-id kaggle \
-  --prepared-dir data/kaggle/prepared --sample-dir data/kaggle/sample
-uv run python scripts/final_test.py runs/kaggle --private-dir private_test/kaggle
-```
-
-准备脚本使用五个不同历史周的快照。提供官方测试输入时，按每组最后观测点估计当地快照时间，再匹配星期和时刻。最终评估在人工触发后执行。指定私有保留集目录时，目录内应有 `test.pkl` 和 `targets.npy`。该路径不存在时，正式实验读取官方测试输入，校验 320 行，按原顺序写出 `final_eval/submission.csv`。只有带标签的保留集会计算最终 RMSLE。运行前用不同目录区分合成与正式数据。
-
-## 运行消融和对比
+默认配置运行一个采样器和一个评估器。`configs/parallel.yaml` 各运行两个。`max_pending_jobs` 限制准备中和排队中的提案数。`max_evaluations` 统计候选尝试，包含剪枝和失败，基线单独评估。消融配置可关闭记忆、反馈、规划、强模型升级，或将种群缩为单岛。
 
 ```bash
 uv run python -m autoresearch.main --config configs/parallel.yaml --exp-id parallel
@@ -43,12 +32,21 @@ uv run python -m autoresearch.main --config configs/ablation_no_feedback.yaml --
 uv run python scripts/analyze.py runs/demo runs/parallel runs/no-feedback
 ```
 
-`configs/ablation_*.yaml` 分别关闭记忆、反馈、规划或强模型升级，也可将种群缩成单岛。分析产物写入首个实验的 `analysis/`，包括简体中文 PNG 和 Markdown 汇总。对比时使用同一份准备数据。字体随仓库提供，更新图表文案时可用 `--font` 指定完整的简体中文字体。字体子集来源为 Google Fonts 的 Noto Sans SC，许可证见 [OFL-NotoSansSC.txt](scripts/assets/OFL-NotoSansSC.txt)。
+用同一任务和准备数据对照消融配置。分析输出写入首个实验的 `analysis/`，包括简体中文 PNG 图表和 Markdown 汇总。内置字体为 [Noto Sans SC 子集](scripts/assets/OFL-NotoSansSC.txt)。可用 `--font` 提供适合任务指标名称的字体。
 
-## 配置模型端点
+## 配置代理
 
-将 `.env.example` 复制为 `.env` 并填写 `FAST_LLM_BASE_URL`、`FAST_LLM_API_KEY`、`STRONG_LLM_BASE_URL`、`STRONG_LLM_API_KEY`。已设置的系统环境变量优先。模型 ID、推理强度、超时及环境变量名在 `configs/default.yaml` 的 `models.fast` 和 `models.strong` 配置。Mock 模式无需端点。
+复制 `.env.example` 为 `.env`，填写 `FAST_LLM_BASE_URL`、`FAST_LLM_API_KEY`、`STRONG_LLM_BASE_URL` 和 `STRONG_LLM_API_KEY`。系统环境变量优先。YAML 保存任务、模型 ID、推理强度、超时和执行参数，并通过变量名引用端点和密钥。默认 Mock 代理无需端点。
 
-`--adapter pi` 读取端点配置。接入真实执行器的入口为 `PiAgentAdapter.propose()`。实现时将 `build_runtime_env()` 的返回值传给以每轮沙箱为工作目录的 `pi` 子进程，并按 `ProposalResult` 返回 token 和成本。当前方法会显式抛出 `NotImplementedError`。
+真实执行入口是 `PiAgentAdapter.propose()`，当前为会抛出 `NotImplementedError` 的接入点。实现时用 `build_runtime_env()` 生成子进程环境变量，在每轮沙箱中调用 `pi` 并返回 `ProposalResult`。完成后使用 `--adapter pi` 运行。候选评估可通过 `execution.use_docker` 启用任务的容器执行方式。`pkdd15_taxi` 使用 `execution.docker_image` 在无网络容器内运行候选，镜像需提供 Python、NumPy、pandas 和 scikit-learn。默认本机执行继承当前 Linux 用户权限。
 
-本机候选评估使用独立进程和工作目录，继承当前用户的文件权限。运行不可信候选时，可将 `execution.use_docker` 设为 `true`，并提供已安装 NumPy、pandas 和 scikit-learn 且可用 `python` 启动的 `execution.docker_image`。评估器用 `--network none` 启动容器，只挂载该次调用的候选与模型输入。
+## 接入新任务
+
+1. 创建 `tasks/<new_task>/`。在 `program.md` 写明竞赛或论文目标、数据协议、指标及候选接口，并在 `baseline/solution.py` 提供基线。准备脚本负责隔离拟合数据、验证标签和最终保留集，并生成可向代理展示的沙箱样本。
+2. 在 `__init__.py` 导出 `metric_name`、`direction`（`minimize` 或 `maximize`）和任务函数。可参考 [首个任务的实现](tasks/pkdd15_taxi/__init__.py)。
+
+   - `load_validation(prepared_dir)` 加载验证数据。`evaluate(solution, data, output_dir, ...)` 测量候选，接受可选的 `parent` 诊断和 `prune_stage1(score)` 剪枝回调。完整评估返回 `status: evaluated`、`primary_metric`、`mean_metric`、`fold_std`，并写出含 `fold_metrics` 的 `diagnostics.json` 与 `oof_preds.npy`。剪枝时返回 `status: stage1_pruned`。
+   - `compute_residuals(data, predictions)` 返回一维折外残差。`smoke_test(solution, sample_dir, ...)` 检查候选接口，候选失败时抛出 `CandidateError`。`final_test(solution, prepared_dir, output_dir, ...)` 接收 `raw_dir` 和 `private_dir`，负责生成最终产物并返回指标字典。三种评估入口接收超时和容器配置，冒烟测试还接收 `scratch_dir`。
+   - 如需用 Mock 代理离线运行，实现 `mock_proposal(code, brief, round_id)`，返回候选源码和假设字典。
+
+3. 将配置的 `task` 改为新目录名，指定准备数据和沙箱样本，再用少量评估跑通基线、候选、最终测试与分析。任务目录中的文件会随实验冻结，原始数据和运行产物放在任务目录之外。

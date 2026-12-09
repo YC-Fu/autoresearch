@@ -1,15 +1,17 @@
 import json
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
+import tasks
 from PIL import Image
 
 from autoresearch.config import ROOT, load_config
 from autoresearch.db import Store
 from autoresearch.main import run_campaign
-from harness.prepare_data import elapsed_time
-from scripts.analyze import analyze
+from tasks.pkdd15_taxi.prepare_data import elapsed_time
+from scripts.analyze import analyze, campaign
 from scripts.final_test import final_test
 
 
@@ -23,7 +25,9 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
         run = tmp_path / preset
         summary = run_campaign(config, run, crash_rounds=crashes)
         assert summary["completed"] == 3
-        assert summary["winner_rmsle"] <= summary["baseline_rmsle"]
+        assert summary["task"] == "pkdd15_taxi" and summary["direction"] == "minimize"
+        assert summary["metric_name"] == "RMSLE"
+        assert summary["winner_metric"] <= summary["baseline_metric"]
         assert run_campaign(config, run, crash_rounds=crashes) == summary
         store = Store(run / "state.db")
         with store.connection() as conn:
@@ -43,23 +47,102 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
     submission_path = runs[0] / "final_eval/submission.csv"
     submission = pd.read_csv(submission_path)
     test = pd.read_pickle(private / "test.pkl")
-    assert final["rows"] == len(test) and final["rmsle"] > 0
+    assert final["rows"] == len(test) and final["primary_metric"] > 0
     assert list(submission.columns) == ["TRIP_ID", "TRAVEL_TIME"]
     assert submission["TRIP_ID"].tolist() == test["TRIP_ID"].tolist()
     assert (submission["TRAVEL_TIME"] >= elapsed_time(test)).all()
     assert (runs[0] / "final_eval/metrics.json").is_file()
 
     output = analyze(runs)
-    for name in ("best_rmsle", "island_evolution", "model_cost", "ablation_comparison"):
+    for name in ("best_metric", "island_evolution", "model_cost", "ablation_comparison"):
         path = output / f"{name}.png"
         assert path.stat().st_size > 1000
         with Image.open(path) as image:
             image.verify()
-    assert "实验分析" in (output / "summary.md").read_text()
+    assert "验证指标为 RMSLE（越低越好）" in (output / "summary.md").read_text()
 
     manifest = runs[0] / "manifest.json"
     frozen = json.loads(manifest.read_text())
-    frozen["harness_hashes"]["evaluate.py"] = "tampered"
+    manifest.write_text(json.dumps({**frozen, "task_hashes": None}))
+    with pytest.raises(ValueError, match="frozen task hashes"):
+        final_test(runs[0], tmp_path / "raw", private)
+    frozen["task_hashes"]["evaluate.py"] = "tampered"
     manifest.write_text(json.dumps(frozen))
     with pytest.raises(ValueError, match="integrity check failed"):
         final_test(runs[0], tmp_path / "raw", private)
+
+
+def test_independent_maximize_task_runs_all_hooks(tmp_path, monkeypatch):
+    # Make a standalone task available through the same discovery path as pkdd15_taxi.
+    registry = tmp_path / "tasks"
+    task_dir = registry / "auc_example"
+    (task_dir / "baseline").mkdir(parents=True)
+    monkeypatch.setattr(tasks, "__file__", str(registry / "__init__.py"))
+    monkeypatch.setattr(tasks, "__path__", [str(registry)])
+    (task_dir / "baseline/solution.py").write_text("SCORE = 0.7\n")
+    (task_dir / "program.md").write_text("# Example validation task\n")
+    (task_dir / "__init__.py").write_text('''
+import json
+
+import numpy as np
+
+metric_name = "AUC"
+direction = "maximize"
+
+
+def load_validation(prepared_dir):
+    return np.load(prepared_dir / "labels.npy", allow_pickle=False)
+
+
+def score(solution):
+    return float(solution.read_text().split("=")[1])
+
+
+def evaluate(solution, data, output_dir, *, prune_stage1=None, **kwargs):
+    value = score(solution)
+    if prune_stage1 is not None and prune_stage1(value):
+        return {"status": "stage1_pruned", "stage1_metric": value}
+    output_dir.mkdir(exist_ok=True)
+    report = {"primary_metric": value, "mean_metric": value, "fold_std": 0.0, "fold_metrics": [value]}
+    (output_dir / "diagnostics.json").write_text(json.dumps(report))
+    np.save(output_dir / "oof_preds.npy", np.full_like(data, value), allow_pickle=False)
+    return {"status": "evaluated", **report}
+
+
+def smoke_test(solution, sample_dir, **kwargs):
+    assert (sample_dir / "examples/input.csv").is_file()
+    assert 0 <= score(solution) <= 1
+
+
+def compute_residuals(data, predictions):
+    return predictions - data
+
+
+def final_test(solution, prepared_dir, output_dir, **kwargs):
+    (output_dir / "holdout.txt").write_text(str(score(solution)))
+    return {"primary_metric": score(solution)}
+
+
+def mock_proposal(code, brief, round_id):
+    assert "Parent validation AUC" in brief
+    hypothesis = {"hypothesis": "new model", "axis": "model", "expected_slice_impact": "all rows",
+                  "last_round_diagnosis": "baseline"}
+    return f"SCORE = {[0.4, 0.9, 0.8][round_id - 1]}\\n", hypothesis
+''')
+    data, sample, run = [tmp_path / name for name in ("data", "sample", "run")]
+    data.mkdir()
+    np.save(data / "labels.npy", [0.0, 1.0], allow_pickle=False)
+    (sample / "examples").mkdir(parents=True)
+    (sample / "examples/input.csv").write_text("value\n1\n")
+    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    config = replace(config, task="auc_example", search=replace(config.search, islands=1, max_evaluations=3),
+                     execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)))
+    summary = run_campaign(config, run)
+    assert summary["baseline_metric"] == 0.7
+    assert summary["winner_metric"] == 0.9
+    result = campaign(run)
+    assert [job["status"] for job in result["jobs"]] == ["stage1_pruned", "evaluated", "evaluated"]
+    assert result["best"].tolist() == [0.7, 0.7, 0.9, 0.9]
+    assert final_test(run, tmp_path / "raw", tmp_path / "private")["primary_metric"] == 0.9
+    assert (run / "final_eval/holdout.txt").read_text() == "0.9"
+    assert "验证指标为 AUC（越高越好）" in (analyze([run]) / "summary.md").read_text()
