@@ -27,8 +27,8 @@ search:
   acceptance_epsilon: 0.0
   prune_every: 0
   island_top_k: 5
-  sampling_temperature: 0.08
-  complementarity_gain: 0.005
+  sampling_temperature: 0.015
+  complementarity_gain: 0.002
   island_charters: []
 ablation:
   enable_memory: true

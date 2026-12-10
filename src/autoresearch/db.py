@@ -133,7 +133,7 @@ class Store:
                 raise ValueError("No validated program in campaign")
             return row
 
-    def reserve(self, total: int, pending_limit: int) -> tuple[str, int | None]:
+    def reserve(self, total: int, pending_limit: int, *, islands: int | None = None) -> tuple[str, int | None]:
         with self.connection(write=True) as conn:
             count, queued = conn.execute(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) FROM jobs"
@@ -142,7 +142,36 @@ class Store:
                 return "exhausted", None
             if queued >= pending_limit:
                 return "full", None
-            job = conn.execute("INSERT INTO jobs(state) VALUES ('preparing') RETURNING id").fetchone()
+            if islands is None:
+                job = conn.execute("INSERT INTO jobs(state) VALUES ('preparing') RETURNING id").fetchone()
+                return "reserved", job[0]
+            island_rows = conn.execute("SELECT id, last_status FROM islands ORDER BY id").fetchall()
+            inflight = {
+                row["island"]: row["c"]
+                for row in conn.execute(
+                    """SELECT island, COUNT(*) AS c FROM jobs
+                       WHERE state IN ('preparing', 'pending', 'running') AND island IS NOT NULL
+                       GROUP BY island"""
+                )
+            }
+            totals = {
+                row["island"]: row["c"]
+                for row in conn.execute(
+                    "SELECT island, COUNT(*) AS c FROM jobs WHERE island IS NOT NULL GROUP BY island"
+                )
+            }
+            cold_idle = [row["id"] for row in island_rows
+                         if row["last_status"] is None and inflight.get(row["id"], 0) == 0]
+            if cold_idle:
+                chosen = cold_idle[0]
+            else:
+                ready = [row["id"] for row in island_rows if row["last_status"] is not None]
+                if not ready:
+                    return "wait", None
+                chosen = min(ready, key=lambda idx: (inflight.get(idx, 0), totals.get(idx, 0), idx))
+            job = conn.execute(
+                "INSERT INTO jobs(state, island) VALUES ('preparing', ?) RETURNING id", (chosen,)
+            ).fetchone()
             return "reserved", job[0]
 
     def enqueue(self, job_id: int, route: dict, solution: str, hypothesis: dict, metadata: dict,
@@ -205,8 +234,10 @@ class Store:
             blend = weight * anchor + (1.0 - weight) * residual
             blend_rmse = float(np.sqrt(np.mean(blend ** 2)))
             cand_rmse = float(np.sqrt(np.mean(residual ** 2)))
-            gain = min(anchor_rmse, cand_rmse) - blend_rmse
-            if gain > 0.0 and gain >= min_gain:
+            best_rmse = min(anchor_rmse, cand_rmse)
+            gain = best_rmse - blend_rmse
+            rel_gain = gain / best_rmse if best_rmse > 0.0 else 0.0
+            if gain > 0.0 and rel_gain >= min_gain:
                 scored.append((-gain, direction.sign * candidate["objective"], candidate["id"],
                                ComplementMatch(candidate, weight, gain)))
         if not scored:
@@ -240,21 +271,24 @@ def trim_island_top_k(conn: sqlite3.Connection, island_id: int, generation: int,
     return removed
 
 
-def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -> None:
+def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -> dict | None:
     islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
     if len(islands) < 2:
-        return
+        return None
     ranked = sorted([(population(conn, island, direction)[0], island) for island in islands],
                     key=lambda pair: (direction.sign * pair[0]["objective"], pair[1]["id"]))
     strongest, source = ranked[0]
     _, weakest = ranked[-1]
+    generation = weakest["generation"] + 1
     conn.execute(
         """UPDATE islands SET generation=generation+1, seed_id=?, stagnation=0,
         last_status='reset' WHERE id=?""",
         (strongest["id"], weakest["id"]),
     )
-    event(conn, "island_reset", {"island": weakest["id"], "source_island": source["id"],
-                                 "seed_id": strongest["id"], "generation": weakest["generation"] + 1}, job_id)
+    payload = {"island": weakest["id"], "source_island": source["id"],
+               "seed_id": strongest["id"], "generation": generation}
+    event(conn, "island_reset", payload, job_id)
+    return payload
 
 
 def prune_island(conn: sqlite3.Connection, island_id: int, job_id: int, direction: Direction) -> None:

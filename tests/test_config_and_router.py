@@ -50,11 +50,20 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
 
         def communicate(self, timeout=None):
             captured["timeout"] = timeout
-            return '{"usage": {"input_tokens": 120, "output_tokens": 45, "cost_usd": 0.0012}}\n', ""
+            return (
+                '{"tool": "bash", "cmd": "python check_solution.py"}\n'
+                '{"usage": {"input_tokens": 120, "output_tokens": 45, "cost_usd": 0.0012}}\n',
+                "",
+            )
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
-    result = adapter.propose(tmp_path, model, round_id=1)
+    trace_dir = tmp_path / "trace"
+    result = adapter.propose(tmp_path, model, round_id=1, trace_dir=trace_dir)
     assert (result.input_tokens, result.output_tokens, result.cost_usd, result.simulated) == (120, 45, 0.0012, False)
+    assert (trace_dir / "agent_trace.jsonl").is_file()
+    meta = json.loads((trace_dir / "agent_meta.json").read_text())
+    assert meta["model_id"] == "ninfer/Qwen4-35B-A3B-NVFP4"
+    assert meta["used_check_solution"] is True
     assert captured["cwd"] == tmp_path
     assert captured["timeout"] == 1800
     assert captured["start_new_session"] is True
@@ -220,6 +229,66 @@ def test_winner_and_router_use_metric_direction(tmp_path, direction, baseline_me
                                          task, None)
     assert parent_path == "parent.py"
     assert route.parent_id != store.winner()["id"]
+
+
+def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_path):
+    import numpy as np
+    from tasks.pkdd15_taxi.evaluate import log_residuals
+
+    targets = np.full(6, 100.0)
+    task = replace(load_task("pkdd15_taxi"), compute_residuals=lambda data, preds: log_residuals(targets, preds))
+    store = Store(tmp_path / "state.db")
+    store.initialize(**task.metadata())
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline/solution.py").write_text("# base\n")
+
+    def add_prog(island, metric, residual_vec, axis, delta):
+        sol = f"p_{island}_{metric:.3f}.py"
+        oof = f"p_{island}_{metric:.3f}.npy"
+        (tmp_path / sol).write_text(f"# {sol}\n")
+        np.save(tmp_path / oof, np.expm1(np.log1p(targets) + residual_vec))
+        with store.connection(write=True) as conn:
+            jid = conn.execute(
+                "INSERT INTO jobs(state, island, reason) VALUES ('done', ?, 'routine') RETURNING id", (island,)
+            ).fetchone()[0]
+            pid = conn.execute(
+                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted, active)
+                   VALUES (?, ?, 0, ?, ?, ?, ?, 0.0, ?, 1, 1) RETURNING id""",
+                (jid, island, sol, oof, metric, metric, metric),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO beliefs VALUES (?, ?, 0, ?, ?, 'evaluated', 1, ?)",
+                (jid, island, axis, f"hyp {axis}", delta),
+            )
+            conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (island,))
+            return pid
+
+    p0 = add_prog(0, 0.42, np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0]), "best_gbt", -0.005)
+    p1 = add_prog(1, 0.44, np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4]), "retrieval", -0.16)
+
+    search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002)
+    _, job_a = store.reserve(20, 20, islands=2)
+    route_a, _, brief_a = choose_route(store, job_a, search, AblationConfig(enable_feedback=False), task, None)
+    assert route_a.parent_id == p0
+    assert route_a.partner_id == p1
+    assert route_a.reason == "crossover"
+    assert '"axis": "baseline"' not in brief_a
+    # global_confirmed should put best objective (0.42, delta=-0.005) ahead of larger early jump (0.44, delta=-0.16)
+    assert brief_a.index('"best_gbt"') < brief_a.index('"retrieval"')
+
+    # Mark job_a done and a routine job in between so consecutive-crossover guard clears; same (p0, p1) must NOT repeat
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_a,))
+        conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine')")
+    _, job_b = store.reserve(20, 20, islands=2)
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_b,))
+    route_b, _, _ = choose_route(store, job_b, search, AblationConfig(enable_feedback=False), task, None)
+    assert route_b.parent_id == p0
+    assert route_b.partner_id is None
+    assert route_b.reason == "routine"
 
 
 @pytest.mark.parametrize("name", ["../pkdd15_taxi", "/pkdd15_taxi", "pkdd15.taxi", "PKDD15", "", None])

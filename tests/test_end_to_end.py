@@ -40,6 +40,8 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
                 assert jobs[-1]["status"] == "smoke_failed"
                 assert "Scripted mock candidate crash" in json.loads(jobs[-1]["result"])["error"]
         assert (run / "proposals/1/proposal.diff").stat().st_size > 0
+        assert (run / "proposals/1/agent_meta.json").is_file()
+        assert (run / "campaign.log").is_file() and "DONE exp=" in (run / "campaign.log").read_text()
         assert not list((run / "scratch").iterdir())
         runs.append(run)
 

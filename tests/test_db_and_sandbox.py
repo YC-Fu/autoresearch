@@ -107,13 +107,15 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
     run_job(0, 0, 2, 0.52)
     # 3. Better stepping stone (0.48) -> enters Top-2 and evicts 0.52
     run_job(0, 0, 2, 0.48)
-    # 4. Bad program (0.70) -> rejected
+    # 4. Bad regression (0.58) fails midpoint gate (midpoint=(0.60+0.45)/2=0.525) -> rejected
+    run_job(0, 0, 2, 0.58)
+    # 5. Worse than baseline (0.70) -> rejected
     run_job(0, 0, 2, 0.70)
     with store.connection() as conn:
         isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
         active_scores = [p["primary_metric"] for p in population(conn, isl0, Direction.MINIMIZE) if p["id"] != 1]
         assert active_scores == [0.45, 0.48]
-        assert isl0["stagnation"] == 3  # None of 0.52, 0.48, 0.70 improved island best (0.45)
+        assert isl0["stagnation"] == 4  # None of 0.52, 0.48, 0.58, 0.70 improved island best (0.45)
         # Simulate a concurrent reset on island 0 (generation -> 1, seed -> 0.45)
         conn.execute("UPDATE islands SET generation=1, seed_id=2, stagnation=0 WHERE id=0")
 
@@ -128,6 +130,31 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
         weak_row = conn.execute("SELECT accepted, result FROM jobs WHERE id=?", (late_weak,)).fetchone()
         assert weak_row["accepted"] == 0
         assert json.loads(weak_row["result"])["disposition"] == "stale_generation"
+
+
+def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+
+    # First 3 reservations cover islands 0, 1, 2 once each.
+    ids = [store.reserve(10, 10, islands=3) for _ in range(3)]
+    assert [state for state, _ in ids] == ["reserved", "reserved", "reserved"]
+    with store.connection() as conn:
+        assigned = [row["island"] for row in conn.execute("SELECT island FROM jobs ORDER BY id")]
+    assert assigned == [0, 1, 2]
+
+    # While all 3 cold-starts are in flight, a 4th reservation waits instead of duplicating baseline.
+    assert store.reserve(10, 10, islands=3) == ("wait", None)
+
+    # Once island 1 finishes evaluation, reservation immediately picks island 1.
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
+        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=1")
+    state, job4 = store.reserve(10, 10, islands=3)
+    assert state == "reserved"
+    with store.connection() as conn:
+        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job4,)).fetchone()[0] == 1
 
 
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):

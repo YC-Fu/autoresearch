@@ -110,25 +110,47 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                  task: Task, data: object, *, has_check_script: bool = False) -> tuple[Route, str, str]:
     rng = np.random.default_rng(job_id)
     direction = task.direction
-    island_id = (job_id - 1) % search.islands
-    with store.connection() as conn:
+    with store.connection(write=True) as conn:
+        job_row = conn.execute("SELECT island FROM jobs WHERE id=?", (job_id,)).fetchone()
+        island_id = (
+            int(job_row["island"])
+            if job_row is not None and job_row["island"] is not None
+            else (job_id - 1) % search.islands
+        )
         islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
         island = islands[island_id]
         programs = population(conn, island, direction)
-        losses = direction.sign * np.array([program["objective"] for program in programs], dtype=np.float64)
+        non_baseline = [program for program in programs if program["job_id"] is not None]
+        eligible = non_baseline if non_baseline else programs
+        losses = direction.sign * np.array([program["objective"] for program in eligible], dtype=np.float64)
         weights = np.exp(-(losses - losses.min()) / search.sampling_temperature)
-        parent = programs[rng.choice(len(programs), p=weights / weights.sum())]
+        parent = eligible[rng.choice(len(eligible), p=weights / weights.sum())]
 
         partner = None
         partner_blend = None
-        if ablation.enable_complementarity and search.islands > 1 and island["last_status"] is not None:
+        top_ids = {program["id"] for program in eligible[:2]}
+        if (ablation.enable_complementarity and search.islands > 1
+                and island["last_status"] is not None and parent["id"] in top_ids):
             prev_job = conn.execute(
                 "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT 1",
                 (island_id, job_id),
             ).fetchone()
             if prev_job is None or prev_job["reason"] != "crossover":
-                other = {program["id"]: program for candidate in islands if candidate["id"] != island_id
-                         for program in population(conn, candidate, direction)[:3]}
+                tried_partners = {
+                    row["partner_id"]
+                    for row in conn.execute(
+                        "SELECT partner_id FROM jobs WHERE parent_id=? AND partner_id IS NOT NULL",
+                        (parent["id"],),
+                    )
+                }
+                other = {}
+                for candidate in islands:
+                    if candidate["id"] == island_id:
+                        continue
+                    cand_non_base = [p for p in population(conn, candidate, direction) if p["job_id"] is not None]
+                    for program in cand_non_base[:2]:
+                        if program["id"] not in tried_partners:
+                            other[program["id"]] = program
                 match = store.complementary(
                     parent, list(other.values()), partial(task.compute_residuals, data), direction,
                     min_gain=search.complementarity_gain,
@@ -140,9 +162,14 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         partner_id = partner["id"] if partner is not None else None
         tier, reason = model_route(island, partner_id, search, ablation)
         route = Route(island_id, island["generation"], parent["id"], partner_id, tier, reason)
+        conn.execute(
+            """UPDATE jobs SET island=?, generation=?, parent_id=?, partner_id=?, tier=?, reason=?
+               WHERE id=? AND state='preparing'""",
+            (route.island, route.generation, route.parent_id, route.partner_id, route.tier, route.reason, job_id),
+        )
 
         island_archive = []
-        for program in programs[:search.island_top_k]:
+        for program in eligible[:search.island_top_k]:
             entry = {
                 "program_id": program["id"],
                 "primary_metric": round(float(program["primary_metric"]), 6),
@@ -169,9 +196,10 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
             )]
             order = direction.sql_order
             global_confirmed = [dict(row) for row in conn.execute(
-                f"""SELECT island, axis, hypothesis, delta FROM beliefs
-                    WHERE accepted=1 AND delta IS NOT NULL
-                    ORDER BY delta {order}, job_id DESC LIMIT 5"""
+                f"""SELECT b.island, b.axis, b.hypothesis, p.primary_metric, b.delta
+                    FROM beliefs b JOIN programs p ON p.job_id = b.job_id
+                    WHERE b.accepted=1 AND p.primary_metric IS NOT NULL
+                    ORDER BY p.objective {order}, b.job_id DESC LIMIT 5"""
             )]
             memory = {"island_recent": island_recent, "global_confirmed": global_confirmed}
 

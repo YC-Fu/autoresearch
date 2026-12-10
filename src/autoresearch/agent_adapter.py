@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,8 @@ class ProposalResult:
 
 
 class AgentAdapter(Protocol):
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int) -> ProposalResult: ...
+    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
+                trace_dir: Path | None = None) -> ProposalResult: ...
 
 
 class PiAgentAdapter:
@@ -35,9 +37,11 @@ class PiAgentAdapter:
                 "PI_MODEL_ID": config["model_id"], "PI_REASONING_EFFORT": config["reasoning_effort"],
                 "PI_TIMEOUT_S": str(config["timeout_s"])}
 
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int) -> ProposalResult:
+    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
+                trace_dir: Path | None = None) -> ProposalResult:
         config = model.resolve_runtime()
         brief = (sandbox / "round_brief.md").read_text()
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="pi-agent-") as agent_dir:
             models_cfg = {
                 "providers": {
@@ -69,12 +73,32 @@ class PiAgentAdapter:
             for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                         "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
                 env[var] = "1"
-            stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"])
+            stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
+                                           trace_dir=trace_dir)
+        elapsed_s = round(time.monotonic() - started, 2)
         input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            (trace_dir / "agent_trace.jsonl").write_text(stdout, encoding="utf-8")
+            if stderr:
+                (trace_dir / "agent_stderr.log").write_text(stderr, encoding="utf-8")
+            meta = {
+                "round_id": round_id,
+                "model_id": config["model_id"],
+                "reasoning_effort": config["reasoning_effort"],
+                "base_url": config["base_url"],
+                "elapsed_s": elapsed_s,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "used_check_solution": "check_solution.py" in stdout,
+            }
+            (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return ProposalResult(input_tokens, output_tokens, cost_usd, False)
 
 
-def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int) -> tuple[str, str]:
+def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
+                  trace_dir: Path | None = None) -> tuple[str, str]:
     with subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -89,6 +113,7 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: in
         except subprocess.TimeoutExpired as exc:
             _kill_group(proc.pid)
             tail_out, tail_err = proc.communicate()
+            _write_failure_trace(trace_dir, tail_out or exc.stdout, tail_err or exc.stderr)
             detail = _format_tail(tail_out or exc.stdout, tail_err or exc.stderr)
             raise RuntimeError(f"pi proposal exceeded {timeout}s{detail}") from exc
         except BaseException:
@@ -96,9 +121,21 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: in
             proc.wait()
             raise
         if proc.returncode:
+            _write_failure_trace(trace_dir, stdout, stderr)
             detail = (stderr or stdout or "").strip()[-2000:]
             raise RuntimeError(f"pi proposal failed with exit code {proc.returncode}: {detail}")
         return stdout, stderr
+
+
+def _write_failure_trace(trace_dir: Path | None, stdout: str | bytes | None,
+                         stderr: str | bytes | None) -> None:
+    if trace_dir is None:
+        return
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    for name, value in (("agent_trace.jsonl", stdout), ("agent_stderr.log", stderr)):
+        if value:
+            text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+            (trace_dir / name).write_text(text, encoding="utf-8")
 
 
 def _kill_group(pid: int) -> None:
@@ -149,7 +186,8 @@ class MockAgentAdapter:
         self.mock_proposal = mock_proposal
         self.crash_rounds = crash_rounds
 
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int) -> ProposalResult:
+    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
+                trace_dir: Path | None = None) -> ProposalResult:
         brief = (sandbox / "round_brief.md").read_text()
         solution = sandbox / "workspace" / "solution.py"
         code = solution.read_text()
@@ -161,5 +199,17 @@ class MockAgentAdapter:
         input_tokens = max(1, (len(brief.encode()) + len(code.encode())) // 4)
         output_tokens = 90 + round_id % 17
         input_price, output_price = (0.50, 3.0) if model.reasoning_effort == "high" else (0.12, 0.60)
-        return ProposalResult(input_tokens, output_tokens,
-                              round((input_tokens * input_price + output_tokens * output_price) / 1e6, 8), True)
+        cost_usd = round((input_tokens * input_price + output_tokens * output_price) / 1e6, 8)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "round_id": round_id,
+                "model_id": model.model_id,
+                "reasoning_effort": model.reasoning_effort,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "simulated": True,
+            }
+            (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return ProposalResult(input_tokens, output_tokens, cost_usd, True)

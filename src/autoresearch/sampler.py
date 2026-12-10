@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
 from threading import Condition, Event
@@ -8,6 +10,7 @@ from threading import Condition, Event
 from autoresearch.agent_adapter import AgentAdapter
 from autoresearch.config import Config
 from autoresearch.db import Store
+from autoresearch.log import emit
 from autoresearch.router import choose_route
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import CandidateError, Task
@@ -30,10 +33,10 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         with changed:
             if stop.is_set():
                 return
-            state, job_id = store.reserve(search.max_evaluations, search.max_pending_jobs)
+            state, job_id = store.reserve(search.max_evaluations, search.max_pending_jobs, islands=search.islands)
             if state == "exhausted":
                 return
-            if state == "full":
+            if state in {"full", "wait"}:
                 changed.wait()
                 continue
         task.verify_integrity()
@@ -43,16 +46,38 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         )
         parent = store.root / parent_path
         output = store.root / "proposals" / str(job_id)
+        model = getattr(config.models, route.tier)
+        partner_tag = f"+P{route.partner_id}" if route.partner_id is not None else ""
+        emit(
+            store.root,
+            f"J{job_id} I{route.island} {route.tier}({model.model_id}) {route.reason} "
+            f"par=P{route.parent_id}{partner_tag} -> proposing...",
+        )
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="round-", dir=store.root / "scratch") as directory:
             sandbox = Path(directory) / "sandbox"
             frozen = create_sandbox(sandbox, parent, brief, sample, task.program_md_path,
                                     check_script_path=check_script)
-            model = getattr(config.models, route.tier)
-            metadata = adapter.propose(sandbox, model, round_id=job_id)
+            metadata = adapter.propose(sandbox, model, round_id=job_id, trace_dir=output)
+            propose_s = time.monotonic() - started
+            check_tag = ""
+            meta_file = output / "agent_meta.json"
+            if meta_file.is_file():
+                try:
+                    agent_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if "used_check_solution" in agent_meta:
+                        check_tag = f" check_sol={'yes' if agent_meta['used_check_solution'] else 'no'}"
+                except json.JSONDecodeError:
+                    pass
             try:
                 hypothesis = capture_sandbox(sandbox, parent, frozen, output)
             except ValueError as exc:
                 task.verify_integrity()
+                emit(
+                    store.root,
+                    f"J{job_id} I{route.island} {route.tier} contract_failed in {propose_s:.1f}s "
+                    f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag}): {exc}",
+                )
                 with changed:
                     store.enqueue(job_id, asdict(route), parent_path, PROPOSAL_FAILURE_HYPOTHESIS,
                                   asdict(metadata), f"proposal contract failed: {exc}")
@@ -67,6 +92,12 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
             except CandidateError as exc:
                 smoke_error = str(exc)
             task.verify_integrity()
+        smoke_tag = "smoke=ok" if smoke_error is None else "smoke=FAIL"
+        emit(
+            store.root,
+            f"J{job_id} I{route.island} {route.tier} proposed in {propose_s:.1f}s "
+            f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag} {smoke_tag})",
+        )
         solution = (output / "solution.py").relative_to(store.root).as_posix()
         with changed:
             store.enqueue(job_id, asdict(route), solution, hypothesis, asdict(metadata), smoke_error)

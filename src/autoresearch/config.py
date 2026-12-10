@@ -85,8 +85,8 @@ class SearchConfig:
     acceptance_epsilon: float = 0.0
     prune_every: int = 0
     island_top_k: int = 5
-    sampling_temperature: float = 0.08
-    complementarity_gain: float = 0.005
+    sampling_temperature: float = 0.015
+    complementarity_gain: float = 0.002
     island_charters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:

@@ -18,7 +18,7 @@ uv run python scripts/final_test.py runs/demo
 uv run python scripts/analyze.py runs/demo
 ```
 
-`runs/<exp_id>/manifest.json` 冻结配置、任务文件和输入数据的 SHA-256，并记录 `metric_name` 和 `direction`。`state.db` 保存队列、分数、保留决策、token 与成本。`proposals/` 保存候选代码与改动，`evaluations/` 保存验证诊断和折外预测。用同一个实验 ID 和配置重跑可接续实验。同一实验由单个主进程管理。
+`runs/<exp_id>/manifest.json` 冻结配置、任务文件和输入数据的 SHA-256，并记录 `metric_name` 和 `direction`。`state.db` 保存队列、分数、保留决策、token 与成本。`campaign.log` 与标准错误同步记录实时运行进度（含模型档位、耗时、验证分数与岛屿重置）。`proposals/` 保存候选代码、改动与代理调用轨迹（`agent_meta.json`、`agent_trace.jsonl`），`evaluations/` 保存验证诊断和折外预测。用同一个实验 ID 和配置重跑可接续实验。同一实验由单个主进程管理。
 
 ## 搜索、多样性与并发
 

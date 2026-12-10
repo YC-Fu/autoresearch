@@ -14,6 +14,7 @@ from autoresearch.agent_adapter import MockAgentAdapter, PiAgentAdapter
 from autoresearch.config import Config, ROOT, load_config
 from autoresearch.db import Store
 from autoresearch.evaluator import consume
+from autoresearch.log import emit
 from autoresearch.manifest import MANIFEST_VERSION, input_hashes, read_manifest, validate_extension
 from autoresearch.router import objective
 from autoresearch.sampler import produce
@@ -75,8 +76,15 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
             shutil.rmtree(scratch)
         scratch.mkdir()
         data = task.load_validation(prepared)
+        emit(
+            run,
+            f"START exp={run.name} task={task.name} adapter={execution.adapter} "
+            f"islands={config.search.islands} evals={config.search.max_evaluations} "
+            f"fast={config.models.fast.model_id} strong={config.models.strong.model_id}",
+        )
         baseline = store.baseline()
         if baseline is None:
+            emit(run, "BASELINE evaluating...")
             target = run / "baseline"
             target.mkdir(exist_ok=True)
             task.verify_integrity()
@@ -88,6 +96,11 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
                 raise ValueError(f"Baseline must complete all folds, received {result['status']!r}")
             store.register_baseline(result, objective(result, config.search, task.direction), config.search.islands)
             baseline = store.baseline()
+            emit(
+                run,
+                f"BASELINE done {task.metric_name}={baseline['primary_metric']:.5f} "
+                f"std={baseline['fold_std']:.4f} ({result.get('duration_s', 0.0):.1f}s)",
+            )
         baseline_fold0 = None
         if config.ablation.enable_cascade:
             baseline_stats = json.loads((run / baseline["diagnostics_path"]).read_text())
@@ -124,6 +137,11 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
                    "winner_metric": winner["primary_metric"],
                    "winner_id": winner["id"], "completed": completed}
         (run / "summary.json").write_text(json.dumps(summary, indent=2))
+        emit(
+            run,
+            f"DONE exp={run.name} completed={completed} baseline={summary['baseline_metric']:.5f} "
+            f"winner=P{summary['winner_id']} ({summary['winner_metric']:.5f})",
+        )
         return summary
 
 
