@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +36,111 @@ class PiAgentAdapter:
                 "PI_TIMEOUT_S": str(config["timeout_s"])}
 
     def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int) -> ProposalResult:
-        raise NotImplementedError("Real pi proposal execution is not implemented")
+        config = model.resolve_runtime()
+        brief = (sandbox / "round_brief.md").read_text()
+        with tempfile.TemporaryDirectory(prefix="pi-agent-") as agent_dir:
+            models_cfg = {
+                "providers": {
+                    "custom": {
+                        "baseUrl": config["base_url"],
+                        "apiKey": config["api_key"],
+                        "api": "openai-completions",
+                        "models": [{"id": config["model_id"]}],
+                    }
+                }
+            }
+            (Path(agent_dir) / "models.json").write_text(json.dumps(models_cfg, indent=2))
+            cmd = [
+                "pi",
+                "-p",
+                "--mode",
+                "json",
+                "--no-session",
+                "--agent-dir",
+                agent_dir,
+                "--model",
+                f"custom/{config['model_id']}",
+                "--thinking",
+                str(config["reasoning_effort"]),
+                brief,
+            ]
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+                env[var] = "1"
+            stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"])
+        input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
+        return ProposalResult(input_tokens, output_tokens, cost_usd, False)
+
+
+def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int) -> tuple[str, str]:
+    with subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_group(proc.pid)
+            tail_out, tail_err = proc.communicate()
+            detail = _format_tail(tail_out or exc.stdout, tail_err or exc.stderr)
+            raise RuntimeError(f"pi proposal exceeded {timeout}s{detail}") from exc
+        except BaseException:
+            _kill_group(proc.pid)
+            proc.wait()
+            raise
+        if proc.returncode:
+            detail = (stderr or stdout or "").strip()[-2000:]
+            raise RuntimeError(f"pi proposal failed with exit code {proc.returncode}: {detail}")
+        return stdout, stderr
+
+
+def _kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _format_tail(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
+    detail = ""
+    for name, value in (("stdout", stdout), ("stderr", stderr)):
+        if value:
+            if isinstance(value, bytes):
+                value = value.decode("utf-8", "replace")
+            detail += f"\n{name}:\n{value[-2000:]}"
+    return detail
+
+
+def _parse_pi_usage(stdout: str) -> tuple[int, int, float]:
+    input_tokens = 0
+    output_tokens = 0
+    cost_usd = 0.0
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            input_tokens = max(input_tokens, int(usage.get("input_tokens") or usage.get("input") or 0))
+            output_tokens = max(output_tokens, int(usage.get("output_tokens") or usage.get("output") or 0))
+            if "cost_usd" in usage:
+                cost_usd = float(usage["cost_usd"])
+            elif isinstance(usage.get("cost"), dict) and "total" in usage["cost"]:
+                cost_usd = float(usage["cost"]["total"])
+    return input_tokens, output_tokens, cost_usd
 
 
 class MockAgentAdapter:

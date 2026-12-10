@@ -13,10 +13,19 @@ from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import CandidateError, Task
 
 
+PROPOSAL_FAILURE_HYPOTHESIS = {
+    "hypothesis": "The proposal did not satisfy the sandbox contract.",
+    "last_round_diagnosis": "The agent did not write a valid hypothesis.json or left an invalid sandbox artifact.",
+    "axis": "proposal_contract",
+    "expected_slice_impact": "None; the candidate was rejected before evaluation.",
+}
+
+
 def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, data: object,
             changed: Condition, stop: Event) -> None:
     search, execution = config.search, config.execution
     sample = Path(execution.sample_dir)
+    check_script = task.check_script_path
     while True:
         with changed:
             if stop.is_set():
@@ -28,15 +37,27 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                 changed.wait()
                 continue
         task.verify_integrity()
-        route, parent_path, brief = choose_route(store, job_id, search, config.ablation, task, data)
+        route, parent_path, brief = choose_route(
+            store, job_id, search, config.ablation, task, data,
+            has_check_script=check_script is not None,
+        )
         parent = store.root / parent_path
         output = store.root / "proposals" / str(job_id)
         with tempfile.TemporaryDirectory(prefix="round-", dir=store.root / "scratch") as directory:
             sandbox = Path(directory) / "sandbox"
-            frozen = create_sandbox(sandbox, parent, brief, sample, task.program_md_path)
+            frozen = create_sandbox(sandbox, parent, brief, sample, task.program_md_path,
+                                    check_script_path=check_script)
             model = getattr(config.models, route.tier)
             metadata = adapter.propose(sandbox, model, round_id=job_id)
-            hypothesis = capture_sandbox(sandbox, parent, frozen, output)
+            try:
+                hypothesis = capture_sandbox(sandbox, parent, frozen, output)
+            except ValueError as exc:
+                task.verify_integrity()
+                with changed:
+                    store.enqueue(job_id, asdict(route), parent_path, PROPOSAL_FAILURE_HYPOTHESIS,
+                                  asdict(metadata), f"proposal contract failed: {exc}")
+                    changed.notify_all()
+                continue
             task.verify_integrity()
             smoke_error = None
             try:

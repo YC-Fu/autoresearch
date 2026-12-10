@@ -40,11 +40,18 @@ def test_synthetic_truncation_and_private_separation(prepared):
         last_point = val["TIMESTAMP"] + elapsed_time(val)
         assert ((last_point <= cutoff) & (cutoff - last_point < 15)).all()
         assert (train["TIMESTAMP"] + train[TARGET] < cutoff).all()
-    assert {path.name for path in sample_dir.iterdir()} == {"train.pkl", "val.pkl"}
+    assert {path.name for path in sample_dir.iterdir()} == {
+        "train.pkl", "val.pkl", "dev_train.pkl", "dev_val.pkl", "dev_targets.npy"
+    }
     assert TARGET not in pd.read_pickle(sample_dir / "val.pkl")
+    dev_val = pd.read_pickle(sample_dir / "dev_val.pkl")
+    dev_targets = np.load(sample_dir / "dev_targets.npy", allow_pickle=False)
+    assert TARGET not in dev_val and len(dev_val) == len(dev_targets) > 0
+    assert seen.isdisjoint(dev_val["TRIP_ID"])
     private = pd.read_pickle(private_dir / "test.pkl")
     assert TARGET not in private
     assert seen.isdisjoint(private["TRIP_ID"])
+    assert set(dev_val["TRIP_ID"]).isdisjoint(private["TRIP_ID"])
     assert set(data.corpus["TRIP_ID"]).isdisjoint(private["TRIP_ID"])
     assert (elapsed_time(private) < np.load(private_dir / "targets.npy")).all()
     assert not (prepared_dir / "private_test").exists()
@@ -78,7 +85,8 @@ def test_rmsle_and_task_tampering(tmp_path):
     with pytest.raises(IntegrityError, match="evaluate.py"):
         verify_task_hashes(tmp_path, hashes)
     task = load_task("pkdd15_taxi")
-    assert {"program.md", "baseline/solution.py", "worker.py"} <= task.hashes.keys()
+    assert {"program.md", "baseline/solution.py", "worker.py", "check_solution.py"} <= task.hashes.keys()
+    assert task.check_script_path is not None and task.check_script_path.name == "check_solution.py"
     with pytest.raises(IntegrityError, match="program.md"):
         load_task(task.name, expected_hashes={**task.hashes, "program.md": "invalid"})
 

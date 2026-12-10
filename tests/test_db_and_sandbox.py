@@ -1,12 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
+import subprocess
+import sys
 from threading import Barrier
 
 import numpy as np
 import pytest
 
 from autoresearch.agent_adapter import MockAgentAdapter
-from autoresearch.config import ROOT, load_config
+from autoresearch.config import ROOT, SearchConfig, load_config
 from autoresearch.db import Store, population, reset_weakest
+from autoresearch.evaluator import record_result
 from autoresearch.metrics import Direction
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import load_task
@@ -48,9 +52,12 @@ def test_reset_and_residual_complementarity(tmp_path, direction):
     store.initialize(task="fixture", metric_name="score", direction=direction)
     baseline = direction.sign * 0.6
     store.register_baseline({"primary_metric": baseline, "mean_metric": baseline, "fold_std": 0.0}, baseline, 3)
-    targets = np.full(4, 100.0)
-    anchor = np.array([-0.3, 0.2, -0.2, 0.3])
-    payloads = [(0, 0.3, anchor), (1, 0.4, anchor * 0.8), (2, 0.5, -anchor)]
+    targets = np.full(6, 100.0)
+    # Positively correlated yet diverse residual vectors: cand2 has distinct error pattern on tail entries.
+    anchor = np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0])
+    clone = anchor * 0.98
+    diverse = np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4])
+    payloads = [(0, 0.3, anchor), (1, 0.31, clone), (2, 0.32, diverse)]
     with store.connection(write=True) as conn:
         for island, score, residuals in payloads:
             path = f"{island}.npy"
@@ -60,7 +67,15 @@ def test_reset_and_residual_complementarity(tmp_path, direction):
                          primary_metric, objective, accepted, active) VALUES (?, ?, 0, 'solution.py', ?, ?, ?, 1, 1)""",
                          (job, island, path, direction.sign * score, direction.sign * score))
         candidates = conn.execute("SELECT * FROM programs WHERE island IS NOT NULL ORDER BY island").fetchall()
-        assert store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds), direction)["island"] == 2
+        match = store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds),
+                                    direction, min_gain=0.01)
+        assert match is not None
+        assert match.program["island"] == 2
+        assert 0.3 < match.weight < 0.7 and match.gain > 0.05
+        assert store.complementary(candidates[0], [candidates[1]], lambda preds: log_residuals(targets, preds),
+                                   direction, min_gain=0.01) is None
+        assert store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds),
+                                   direction, min_gain=0.5) is None
         reset_weakest(conn, job, direction)
         weakest = conn.execute("SELECT * FROM islands WHERE id=2").fetchone()
         assert weakest["generation"] == 1 and weakest["last_status"] == "reset"
@@ -68,14 +83,83 @@ def test_reset_and_residual_complementarity(tmp_path, direction):
         assert [row["id"] for row in population(conn, weakest, direction)] == [candidates[0]["id"]]
 
 
+def test_island_top_k_admission_and_late_rescue(tmp_path):
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    search = SearchConfig(islands=2, island_top_k=2, reset_every=0, prune_every=0)
+
+    def run_job(island, generation, parent_id, score):
+        _, job_id = store.reserve(20, 20)
+        route = {"island": island, "generation": generation, "parent_id": parent_id,
+                 "partner_id": None, "tier": "fast", "reason": "routine"}
+        hyp = {"hypothesis": f"h{score}", "last_round_diagnosis": "d", "axis": "model", "expected_slice_impact": "all"}
+        meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
+        store.enqueue(job_id, route, f"s{job_id}.py", hyp, meta, None)
+        job = store.claim()
+        result = {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.0}
+        record_result(store, job, result, search, Direction.MINIMIZE)
+        return job_id
+
+    # 1. Best program on island 0 (0.45 beats baseline 0.60)
+    run_job(0, 0, 1, 0.45)
+    # 2. Diverse stepping stone (0.52 worse than parent 0.45, better than baseline 0.60) -> admitted into Top-2!
+    run_job(0, 0, 2, 0.52)
+    # 3. Better stepping stone (0.48) -> enters Top-2 and evicts 0.52
+    run_job(0, 0, 2, 0.48)
+    # 4. Bad program (0.70) -> rejected
+    run_job(0, 0, 2, 0.70)
+    with store.connection() as conn:
+        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        active_scores = [p["primary_metric"] for p in population(conn, isl0, Direction.MINIMIZE) if p["id"] != 1]
+        assert active_scores == [0.45, 0.48]
+        assert isl0["stagnation"] == 3  # None of 0.52, 0.48, 0.70 improved island best (0.45)
+        # Simulate a concurrent reset on island 0 (generation -> 1, seed -> 0.45)
+        conn.execute("UPDATE islands SET generation=1, seed_id=2, stagnation=0 WHERE id=0")
+
+    # 5. Late-finishing job from generation 0 with score 0.40 beats new generation's seed (0.45) -> rescued!
+    run_job(0, 0, 1, 0.40)
+    # 6. Late-finishing weak job from generation 0 with score 0.50 -> stale_generation
+    late_weak = run_job(0, 0, 1, 0.50)
+    with store.connection() as conn:
+        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert population(conn, isl0, Direction.MINIMIZE)[0]["primary_metric"] == 0.40
+        assert isl0["stagnation"] == 0
+        weak_row = conn.execute("SELECT accepted, result FROM jobs WHERE id=?", (late_weak,)).fetchone()
+        assert weak_row["accepted"] == 0
+        assert json.loads(weak_row["result"])["disposition"] == "stale_generation"
+
+
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     task = load_task("pkdd15_taxi")
     parent = task.baseline_solution_path
     sandbox = tmp_path / "sandbox"
     config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1], task.program_md_path)
-    assert {item.name for item in sandbox.iterdir()} == {"AGENTS.md", "program.md", "round_brief.md", "data_sample", "workspace"}
+    frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1],
+                            task.program_md_path, check_script_path=task.check_script_path)
+    assert {item.name for item in sandbox.iterdir()} == {
+        "AGENTS.md", "program.md", "check_solution.py", "round_brief.md", "data_sample", "workspace"
+    }
+    # Code-only check passes and prints dev_eval RMSLE before hypothesis.json is written.
+    check_code = subprocess.run([sys.executable, "check_solution.py", "--code-only"],
+                                cwd=sandbox, capture_output=True, text=True)
+    assert check_code.returncode == 0, check_code.stderr
+    assert "OK contract:" in check_code.stdout
+    assert "OK dev_eval: RMSLE=" in check_code.stdout
+    # Full check fails when hypothesis.json is missing.
+    check_missing_hyp = subprocess.run([sys.executable, "check_solution.py"],
+                                       cwd=sandbox, capture_output=True, text=True)
+    assert check_missing_hyp.returncode != 0
+    assert not (sandbox / "workspace" / "__pycache__").exists()
+    assert not (sandbox / "data_sample" / "__pycache__").exists()
+
     metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, config.models.fast, round_id=1)
+    # Full check passes once hypothesis.json is written.
+    check_full = subprocess.run([sys.executable, "check_solution.py"],
+                                cwd=sandbox, capture_output=True, text=True)
+    assert check_full.returncode == 0, check_full.stderr
+    assert "OK hypothesis:" in check_full.stdout
+
     output = tmp_path / "artifact"
     hypothesis = capture_sandbox(sandbox, parent, frozen, output)
     assert metadata.simulated and metadata.cost_usd > 0

@@ -78,23 +78,43 @@ class SearchConfig:
     num_samplers: int = 1
     num_evaluators: int = 1
     max_pending_jobs: int = 1
-    reset_every: int = 6
-    stagnation_threshold: int = 2
+    reset_every: int = 18
+    stagnation_threshold: int = 3
     stage1_margin: float = 0.20
     acceptance_alpha: float = 0.25
     acceptance_epsilon: float = 0.0
-    prune_every: int = 4
+    prune_every: int = 0
+    island_top_k: int = 5
+    sampling_temperature: float = 0.08
+    complementarity_gain: float = 0.005
+    island_charters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from math import isfinite
 
+        if isinstance(self.island_charters, list):
+            object.__setattr__(self, "island_charters", tuple(self.island_charters))
+        if not isinstance(self.island_charters, tuple) or any(
+            not isinstance(item, str) or not item.strip() for item in self.island_charters
+        ):
+            raise ValueError("Invalid island_charters: expected sequence of non-empty strings")
+
         for field in fields(self):
+            if field.name == "island_charters":
+                continue
             value = getattr(self, field.name)
             if field.type == "int":
-                if type(value) is not int or value < (0 if field.name in {"reset_every", "prune_every"} else 1):
-                    raise ValueError(f"Invalid {field.name}: expected positive integer (zero disables reset/prune)")
+                minimum = 0 if field.name in {"reset_every", "prune_every"} else 1
+                if type(value) is not int or value < minimum:
+                    raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
+            elif field.name == "sampling_temperature":
+                if type(value) not in {int, float} or not isfinite(value) or value <= 0:
+                    raise ValueError("Invalid sampling_temperature: expected positive finite number")
             elif type(value) not in {int, float} or not isfinite(value) or value < 0:
                 raise ValueError(f"Invalid {field.name}: expected finite non-negative number")
+
+        if self.island_charters and len(self.island_charters) != self.islands:
+            raise ValueError("Invalid island_charters: length must match islands when provided")
 
 
 @dataclass(frozen=True)

@@ -101,7 +101,10 @@ def run_candidate(solution: Path, train: pd.DataFrame, val: pd.DataFrame, test: 
 
 
 def training_probe(train: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, np.ndarray]:
-    probe = train.sample(n=min(256, len(train)), random_state=seed)
+    # Sample completed trips proportional to duration so probe matches snapshot length-biased physics.
+    n = min(256, len(train))
+    weights = train[TARGET].clip(lower=15).to_numpy(dtype=np.float64)
+    probe = train.sample(n=n, weights=weights, random_state=seed)
     rng = np.random.default_rng(seed)
     lengths = probe["POLYLINE"].map(len).to_numpy()
     prefixes = rng.integers(1, np.maximum(2, lengths))

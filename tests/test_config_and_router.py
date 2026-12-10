@@ -1,10 +1,16 @@
-from dataclasses import replace
+from copy import deepcopy
+from dataclasses import asdict, replace
+import json
+from pathlib import Path
+import subprocess
 
 import pytest
 
 from autoresearch.agent_adapter import PiAgentAdapter
 from autoresearch.config import ROOT, AblationConfig, SearchConfig, load_config
 from autoresearch.db import Store
+from autoresearch.evaluator import build_stage1_pruner
+from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
 from autoresearch.router import Route, accepts, choose_route, model_route, objective, render_brief
 from autoresearch.task import load_task
@@ -20,10 +26,46 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     assert adapter.validate_endpoint(model) is None
     assert adapter.build_runtime_env(model) == {
         "OPENAI_BASE_URL": "https://os.example/v1", "OPENAI_API_KEY": "local-key",
-        "PI_MODEL_ID": "qwen4-35b-a3b-nvfp4", "PI_REASONING_EFFORT": "medium", "PI_TIMEOUT_S": "120",
+        "PI_MODEL_ID": "ninfer/Qwen4-35B-A3B-NVFP4", "PI_REASONING_EFFORT": "xhigh", "PI_TIMEOUT_S": "1800",
     }
-    with pytest.raises(NotImplementedError, match="not implemented"):
-        adapter.propose(tmp_path, model, round_id=1)
+    (tmp_path / "round_brief.md").write_text("Improve the baseline")
+    captured = {}
+
+    class FakePopen:
+        def __init__(self, cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+            captured["cmd"] = cmd
+            captured["cwd"] = cwd
+            captured["env"] = env
+            captured["start_new_session"] = start_new_session
+            agent_dir = Path(cmd[cmd.index("--agent-dir") + 1])
+            captured["models_json"] = json.loads((agent_dir / "models.json").read_text())
+            self.pid = 99999
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, timeout=None):
+            captured["timeout"] = timeout
+            return '{"usage": {"input_tokens": 120, "output_tokens": 45, "cost_usd": 0.0012}}\n', ""
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    result = adapter.propose(tmp_path, model, round_id=1)
+    assert (result.input_tokens, result.output_tokens, result.cost_usd, result.simulated) == (120, 45, 0.0012, False)
+    assert captured["cwd"] == tmp_path
+    assert captured["timeout"] == 1800
+    assert captured["start_new_session"] is True
+    assert captured["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert captured["env"]["OMP_NUM_THREADS"] == "1"
+    assert captured["env"]["OPENBLAS_NUM_THREADS"] == "1"
+    assert captured["env"]["MKL_NUM_THREADS"] == "1"
+    assert captured["models_json"]["providers"]["custom"]["baseUrl"] == "https://os.example/v1"
+    assert captured["models_json"]["providers"]["custom"]["apiKey"] == "local-key"
+    assert "--model" in captured["cmd"] and "custom/ninfer/Qwen4-35B-A3B-NVFP4" in captured["cmd"]
+
     monkeypatch.delenv("FAST_LLM_API_KEY")
     with pytest.raises(ValueError, match="FAST_LLM_API_KEY"):
         model.resolve_runtime()
@@ -36,11 +78,24 @@ def test_config_invalid_and_presets(tmp_path):
         SearchConfig(acceptance_alpha=float("nan"))
     with pytest.raises(ValueError, match="num_samplers"):
         SearchConfig(num_samplers=True)
+    with pytest.raises(ValueError, match="complementarity_gain"):
+        SearchConfig(complementarity_gain=-0.1)
+    with pytest.raises(ValueError, match="sampling_temperature"):
+        SearchConfig(sampling_temperature=0.0)
+    with pytest.raises(ValueError, match="island_top_k"):
+        SearchConfig(island_top_k=0)
+    with pytest.raises(ValueError, match="island_charters"):
+        SearchConfig(islands=3, island_charters=("only one",))
+    with pytest.raises(ValueError, match="island_charters"):
+        SearchConfig(islands=1, island_charters=("  ",))
     with pytest.raises(ValueError, match="enable_memory"):
         AblationConfig(enable_memory="false")
+
     config = load_config(ROOT / "configs/parallel.yaml", tmp_path / ".env")
     assert config.task == "pkdd15_taxi"
     assert (config.search.num_samplers, config.search.num_evaluators, config.search.max_pending_jobs) == (2, 2, 2)
+    pool = load_config(ROOT / "configs/pool.yaml", tmp_path / ".env")
+    assert len(pool.search.island_charters) == pool.search.islands == 3
     assert load_config(ROOT / "configs/ablation_single_island.yaml", tmp_path / ".env").search.islands == 1
     for axis in ("memory", "feedback", "planning"):
         config = load_config(ROOT / f"configs/ablation_no_{axis}.yaml", tmp_path / ".env")
@@ -51,9 +106,29 @@ def test_config_invalid_and_presets(tmp_path):
         load_config(cyclic, tmp_path / ".env")
 
 
+def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
+    old = json.loads(json.dumps(asdict(load_config(ROOT / "configs/pool.yaml", tmp_path / ".env"))))
+    new = deepcopy(old)
+    new["search"].update(max_evaluations=50, num_evaluators=3)
+    validate_extension(old, new)
+    for key, value in (("islands", 2), ("stagnation_threshold", 4)):
+        invalid = deepcopy(new)
+        invalid["search"][key] = value
+        with pytest.raises(ValueError, match="Only max_evaluations"):
+            validate_extension(old, invalid)
+    invalid = deepcopy(new)
+    invalid["search"]["max_evaluations"] = 10
+    with pytest.raises(ValueError, match="cannot reduce max_evaluations"):
+        validate_extension(old, invalid)
+    invalid = deepcopy(new)
+    invalid["execution"]["adapter"] = "pi"
+    with pytest.raises(ValueError, match="Campaign config field 'execution' changed"):
+        validate_extension(old, invalid)
+
+
 @pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
     (None, 0, None, ("strong", "cold_start")),
-    ("evaluated", 2, None, ("strong", "stagnation")),
+    ("evaluated", 3, None, ("strong", "stagnation")),
     ("stage1_pruned", 0, None, ("strong", "prune")),
     ("reset", 0, None, ("strong", "reset")),
     ("evaluated", 0, 5, ("strong", "crossover")),
@@ -67,14 +142,24 @@ def test_model_routes(status, stagnation, partner, expected):
 
 def test_ablation_removes_blocks():
     route = Route(0, 0, 1, 2, "strong", "crossover")
-    inputs = dict(metric_name="RMSLE", memory=[{"hypothesis": "memory sentinel"}], diagnostics={"feedback sentinel": 0.25},
-                  partner_source="partner sentinel")
+    inputs = dict(
+        metric_name="RMSLE",
+        memory={"island_recent": [{"hypothesis": "memory sentinel"}], "global_confirmed": []},
+        diagnostics={"feedback sentinel": 0.25},
+        partner_source="partner sentinel",
+        charter="Tree model charter sentinel",
+        island_archive=[{"program_id": 1, "primary_metric": 0.52}, {"program_id": 2, "primary_metric": 0.55}],
+        partner_blend=(0.6, 0.015),
+        has_check_script=True,
+    )
     parent = {"primary_metric": 0.52, "objective": 0.55}
     names = {"enable_memory": "Experiment memory", "enable_feedback": "Evaluation feedback",
              "enable_planning": "Planning", "enable_complementarity": "Complementary program"}
     for flag, title in names.items():
         full = render_brief(route, parent, ablation=AblationConfig(), **inputs)
         ablated = render_brief(route, parent, ablation=replace(AblationConfig(), **{flag: False}), **inputs)
+        assert "## Island direction" in full and "## Island archive" in full and "check_solution.py" in full
+        assert "0.01500" in full
         assert f"## {title}" in full and f"## {title}" not in ablated
         assert all(f"## {other}" in ablated for other in names.values() if other != title)
 
@@ -91,6 +176,23 @@ def test_objective_and_acceptance_in_both_directions(direction, mean, expected):
         objective(candidate, SearchConfig(), "ascending")
 
 
+def test_dynamic_stage1_pruner():
+    search = SearchConfig(stage1_margin=0.15)
+    parent = {"fold_metrics": [0.42]}
+    # Routine tightens around parent (0.42 + 0.15 = 0.57)
+    pruner_routine = build_stage1_pruner({"reason": "routine"}, parent, 0.60, search, Direction.MINIMIZE)
+    assert pruner_routine(0.60) is True
+    assert pruner_routine(0.50) is False
+    # Structural turn (stagnation/crossover) stays lenient relative to baseline (0.60 + 0.15 = 0.75)
+    pruner_explore = build_stage1_pruner({"reason": "stagnation"}, parent, 0.60, search, Direction.MINIMIZE)
+    assert pruner_explore(0.60) is False
+    assert pruner_explore(0.76) is True
+    # Maximize direction
+    pruner_max = build_stage1_pruner({"reason": "routine"}, {"fold_metrics": [0.85]}, 0.70, search, Direction.MAXIMIZE)
+    assert pruner_max(0.68) is True
+    assert pruner_max(0.75) is False
+
+
 @pytest.mark.parametrize(("direction", "baseline_metric", "winner_metric"), [
     (Direction.MINIMIZE, 0.8, 0.2), (Direction.MAXIMIZE, 0.2, 0.8),
 ])
@@ -101,8 +203,6 @@ def test_winner_and_router_use_metric_direction(tmp_path, direction, baseline_me
     scores = {"primary_metric": baseline_metric, "mean_metric": baseline_metric, "fold_std": 0.0}
     store.register_baseline(scores, baseline_metric, 1)
     with store.connection(write=True) as conn:
-        # The winner has the best primary metric but the most variance. The routing parent has
-        # the best variance-adjusted score. The rejected program beats both on the primary metric.
         rejected = winner_metric - direction.sign * 0.1
         better_objective = winner_metric + direction.sign * 0.1
         weak_objective = baseline_metric + direction.sign * 0.1

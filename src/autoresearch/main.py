@@ -14,13 +14,14 @@ from autoresearch.agent_adapter import MockAgentAdapter, PiAgentAdapter
 from autoresearch.config import Config, ROOT, load_config
 from autoresearch.db import Store
 from autoresearch.evaluator import consume
-from autoresearch.manifest import MANIFEST_VERSION, input_hashes, read_manifest
+from autoresearch.manifest import MANIFEST_VERSION, input_hashes, read_manifest, validate_extension
 from autoresearch.router import objective
 from autoresearch.sampler import produce
 from autoresearch.task import load_task
 
 
-def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = ()) -> dict:
+def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (),
+                 extend: bool = False) -> dict:
     execution = config.execution
     prepared = Path(execution.prepared_dir)
     sample = Path(execution.sample_dir)
@@ -41,15 +42,31 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
             if task.mock_proposal is None:
                 raise ValueError(f"Task {task.name!r} requires mock_proposal to use the mock adapter")
             adapter = MockAgentAdapter(task.mock_proposal, crash_rounds)
-        frozen = {"version": MANIFEST_VERSION, **task.metadata(), "config": asdict(config),
+        frozen_config = json.loads(json.dumps(asdict(config)))
+        frozen = {"version": MANIFEST_VERSION, **task.metadata(), "config": frozen_config,
                   "task_hashes": task.hashes, "prepared_hashes": input_hashes(prepared),
                   "sample_hashes": input_hashes(sample), "mock_crash_rounds": list(crash_rounds)}
         if manifest is None:
             temporary = run / ".manifest.tmp"
             temporary.write_text(json.dumps(frozen, indent=2))
             temporary.replace(manifest_path)
-        elif manifest != frozen:
-            raise ValueError("Campaign configuration, metric or prepared inputs differ from the frozen manifest")
+        else:
+            frozen_without_config = {key: value for key, value in frozen.items() if key != "config"}
+            manifest_without_config = {key: value for key, value in manifest.items()
+                                       if key not in {"config", "config_history"}}
+            if manifest_without_config != frozen_without_config:
+                raise ValueError("Campaign configuration, metric or prepared inputs differ from the frozen manifest")
+            if extend:
+                validate_extension(manifest["config"], frozen["config"])
+                if manifest["config"] != frozen["config"]:
+                    history = list(manifest.get("config_history", []))
+                    history.append({"reason": "extend", "config": manifest["config"]})
+                    manifest = {**manifest, "config": frozen["config"], "config_history": history}
+                    temporary = run / ".manifest.tmp"
+                    temporary.write_text(json.dumps(manifest, indent=2))
+                    temporary.replace(manifest_path)
+            elif manifest["config"] != frozen["config"]:
+                raise ValueError("Campaign configuration, metric or prepared inputs differ from the frozen manifest")
         store = Store(run / "state.db")
         store.initialize(**task.metadata())
         store.recover()
@@ -71,14 +88,10 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
                 raise ValueError(f"Baseline must complete all folds, received {result['status']!r}")
             store.register_baseline(result, objective(result, config.search, task.direction), config.search.islands)
             baseline = store.baseline()
-        prune_stage1 = None
+        baseline_fold0 = None
         if config.ablation.enable_cascade:
             baseline_stats = json.loads((run / baseline["diagnostics_path"]).read_text())
-            sign = task.direction.sign
-            threshold = baseline_stats["fold_metrics"][0] + sign * config.search.stage1_margin
-
-            def prune_stage1(score: float) -> bool:
-                return sign * score > sign * threshold
+            baseline_fold0 = float(baseline_stats["fold_metrics"][0])
         changed, stop = Condition(), Event()
 
         def worker(action, *args):
@@ -94,7 +107,7 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
         with ThreadPoolExecutor(max_workers=search.num_samplers + search.num_evaluators) as pool:
             futures = [pool.submit(worker, produce, store, config, adapter, task, data)
                        for _ in range(search.num_samplers)]
-            futures.extend(pool.submit(worker, consume, store, config, task, data, prune_stage1)
+            futures.extend(pool.submit(worker, consume, store, config, task, data, baseline_fold0)
                            for _ in range(search.num_evaluators))
             try:
                 for future in futures:
@@ -123,6 +136,8 @@ def main() -> None:
     parser.add_argument("--sample-dir")
     parser.add_argument("--runs-dir")
     parser.add_argument("--max-evaluations", type=int)
+    parser.add_argument("--extend", action="store_true",
+                        help="Extend an existing campaign's evaluation budget and worker counts")
     parser.add_argument("--mock-crash-round", action="append", type=int, default=[])
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.exp_id):
@@ -136,7 +151,7 @@ def main() -> None:
     if any(round_id < 1 for round_id in args.mock_crash_round) or (args.mock_crash_round and config.execution.adapter != "mock"):
         parser.error("--mock-crash-round requires positive round IDs and the mock adapter")
     run = Path(config.execution.runs_dir) / args.exp_id
-    summary = run_campaign(config, run, crash_rounds=tuple(args.mock_crash_round))
+    summary = run_campaign(config, run, crash_rounds=tuple(args.mock_crash_round), extend=args.extend)
     print(json.dumps({"run": str(run), **summary}, indent=2))
 
 

@@ -4,6 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from shutil import rmtree
 
@@ -48,6 +49,13 @@ CREATE TABLE IF NOT EXISTS events (
     payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
+
+
+@dataclass(frozen=True)
+class ComplementMatch:
+    program: sqlite3.Row
+    weight: float
+    gain: float
 
 
 def event(conn: sqlite3.Connection, kind: str, payload: dict, job_id: int | None = None) -> None:
@@ -168,28 +176,42 @@ class Store:
             return conn.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0]
 
     def complementary(self, reference: sqlite3.Row, candidates: list[sqlite3.Row],
-                      compute_residuals: Callable[[np.ndarray], np.ndarray], direction: Direction):
-        if not candidates:
+                      compute_residuals: Callable[[np.ndarray], np.ndarray], direction: Direction,
+                      *, min_gain: float = 0.0) -> ComplementMatch | None:
+        if not candidates or not reference["oof_path"]:
             return None
 
-        def centered_residuals(program: sqlite3.Row) -> np.ndarray:
+        def residuals(program: sqlite3.Row) -> np.ndarray:
             predictions = np.load(self.root / program["oof_path"], allow_pickle=False)
             residual = compute_residuals(predictions)
             if residual.ndim != 1 or not residual.size or not np.isfinite(residual).all():
                 raise ValueError(f"Program {program['id']} must have a non-empty finite residual vector")
-            return residual - residual.mean()
+            return residual.astype(np.float64, copy=False)
 
-        anchor = centered_residuals(reference)
+        anchor = residuals(reference)
+        anchor_rmse = float(np.sqrt(np.mean(anchor ** 2)))
         scored = []
         for candidate in candidates:
-            if candidate["id"] == reference["id"]:
+            if candidate["id"] == reference["id"] or not candidate["oof_path"]:
                 continue
-            residual = centered_residuals(candidate)
-            denominator = np.linalg.norm(anchor) * np.linalg.norm(residual)
-            if denominator > 0:
-                correlation = float(anchor @ residual / denominator)
-                scored.append((correlation, direction.sign * candidate["objective"], candidate["id"], candidate))
-        return min(scored)[-1] if scored else None
+            residual = residuals(candidate)
+            if residual.shape != anchor.shape:
+                continue
+            diff = anchor - residual
+            denom = float(diff @ diff)
+            if denom <= 0.0:
+                continue
+            weight = float(np.clip(-(residual @ diff) / denom, 0.1, 0.9))
+            blend = weight * anchor + (1.0 - weight) * residual
+            blend_rmse = float(np.sqrt(np.mean(blend ** 2)))
+            cand_rmse = float(np.sqrt(np.mean(residual ** 2)))
+            gain = min(anchor_rmse, cand_rmse) - blend_rmse
+            if gain > 0.0 and gain >= min_gain:
+                scored.append((-gain, direction.sign * candidate["objective"], candidate["id"],
+                               ComplementMatch(candidate, weight, gain)))
+        if not scored:
+            return None
+        return min(scored)[3]
 
 
 def campaign_metadata(conn: sqlite3.Connection) -> dict[str, str]:
@@ -205,6 +227,17 @@ def population(conn: sqlite3.Connection, island: sqlite3.Row, direction: Directi
         ORDER BY objective {direction.sql_order}, id""",
         (island["seed_id"], island["id"], island["generation"]),
     ).fetchall()
+
+
+def trim_island_top_k(conn: sqlite3.Connection, island_id: int, generation: int,
+                      top_k: int, direction: Direction) -> list[int]:
+    island = conn.execute("SELECT * FROM islands WHERE id=?", (island_id,)).fetchone()
+    programs = [p for p in population(conn, island, direction)
+                if p["id"] != island["seed_id"] and p["generation"] == generation]
+    removed = [p["id"] for p in programs[top_k:]]
+    if removed:
+        conn.executemany("UPDATE programs SET active=0 WHERE id=?", [(pid,) for pid in removed])
+    return removed
 
 
 def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -> None:

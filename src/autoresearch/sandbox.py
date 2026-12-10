@@ -13,12 +13,14 @@ HYPOTHESIS_FIELDS = {"hypothesis", "last_round_diagnosis", "axis", "expected_sli
 
 
 def create_sandbox(path: Path, parent: Path, brief: str, sample_dir: Path,
-                   program_md_path: Path) -> dict[str, str]:
+                   program_md_path: Path, check_script_path: Path | None = None) -> dict[str, str]:
     path.mkdir()
     (path / "workspace").mkdir()
     (path / "data_sample").mkdir()
     shutil.copyfile(parent, path / "workspace" / "solution.py")
     inputs = {"AGENTS.md": ROOT / "sandbox_agents.md", "program.md": program_md_path}
+    if check_script_path is not None:
+        inputs["check_solution.py"] = check_script_path
     inputs.update({"data_sample/" + entry.relative_to(sample_dir).as_posix(): entry
                    for entry in sorted(sample_dir.rglob("*")) if entry.is_file()})
     for name, source in inputs.items():

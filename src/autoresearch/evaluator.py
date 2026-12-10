@@ -6,9 +6,9 @@ from collections.abc import Callable
 from threading import Condition, Event
 
 from autoresearch.config import Config, SearchConfig
-from autoresearch.db import Store, event, prune_island, reset_weakest
-from autoresearch.router import accepts, objective
+from autoresearch.db import Store, event, population, prune_island, reset_weakest, trim_island_top_k
 from autoresearch.metrics import Direction
+from autoresearch.router import accepts, objective
 from autoresearch.task import CandidateError, Task
 
 
@@ -17,23 +17,54 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
     with store.connection(write=True) as conn:
         island = conn.execute("SELECT * FROM islands WHERE id=?", (job["island"],)).fetchone()
         parent = conn.execute("SELECT * FROM programs WHERE id=?", (job["parent_id"],)).fetchone()
+        baseline = conn.execute("SELECT * FROM programs WHERE job_id IS NULL").fetchone()
         status = result["status"]
         complete = status == "evaluated"
         delta = result["primary_metric"] - parent["primary_metric"] if complete else None
         current = island["generation"] == job["generation"]
-        accepted = complete and current and accepts(result, parent, search, direction)
-        result["disposition"] = "keep" if accepted else "stale_generation" if not current else "revert"
+
+        pop = population(conn, island, direction)
+        prev_best = pop[0]
+        active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
+
+        def beats_obj(cand_obj: float, ref_obj: float) -> bool:
+            adjusted = cand_obj + direction.sign * search.acceptance_epsilon
+            return direction.sign * adjusted < direction.sign * ref_obj
+
+        cand_obj = objective(result, search, direction) if complete else None
+        improves_best = complete and beats_obj(cand_obj, prev_best["objective"])
+        beats_parent = complete and accepts(result, parent, search, direction)
+        beats_baseline = complete and baseline is not None and beats_obj(cand_obj, baseline["objective"])
+
+        if complete:
+            if current:
+                if len(active_non_seed) < search.island_top_k:
+                    accepted = beats_parent or beats_baseline
+                else:
+                    kth = active_non_seed[search.island_top_k - 1]
+                    accepted = beats_parent or beats_obj(cand_obj, kth["objective"])
+            else:
+                # Never discard a strong late-finishing candidate after a concurrent reset.
+                accepted = improves_best
+        else:
+            accepted = False
+
+        stored_generation = island["generation"] if (accepted and not current) else job["generation"]
+        result["disposition"] = "keep" if accepted else ("stale_generation" if not current else "revert")
         artifact_dir = f"evaluations/{job_id}"
         conn.execute(
             """INSERT INTO programs(job_id, island, generation, parent_id, solution_path, diagnostics_path,
                oof_path, primary_metric, mean_metric, fold_std, objective, accepted, active)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (job_id, job["island"], job["generation"], job["parent_id"], job["solution_path"],
+            (job_id, job["island"], stored_generation, job["parent_id"], job["solution_path"],
              f"{artifact_dir}/diagnostics.json" if complete else None,
              f"{artifact_dir}/oof_preds.npy" if complete else None, result.get("primary_metric"),
-             result.get("mean_metric"), result.get("fold_std"), objective(result, search, direction) if complete else None,
+             result.get("mean_metric"), result.get("fold_std"), cand_obj,
              accepted, accepted),
         )
+        if accepted:
+            trim_island_top_k(conn, job["island"], island["generation"], search.island_top_k, direction)
+
         completed = conn.execute("SELECT COUNT(*) + 1 FROM jobs WHERE state='done'").fetchone()[0]
         updated = conn.execute(
             """UPDATE jobs SET state='done', status=?, accepted=?, result=?, finished_order=?
@@ -44,20 +75,36 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
             raise RuntimeError(f"Job {job_id} is not running")
         hypothesis = json.loads(job["hypothesis"])
         conn.execute("INSERT INTO beliefs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                     (job_id, job["island"], job["generation"], hypothesis["axis"], hypothesis["hypothesis"],
+                     (job_id, job["island"], stored_generation, hypothesis["axis"], hypothesis["hypothesis"],
                       status, accepted, delta))
         event(conn, "evaluation", {"status": status, "disposition": result["disposition"], "order": completed}, job_id)
-        if current:
+        if current or accepted:
+            next_stagnation = 0 if improves_best else island["stagnation"] + 1
             conn.execute("UPDATE islands SET stagnation=?, last_status=? WHERE id=?",
-                         (0 if accepted else island["stagnation"] + 1, status, job["island"]))
+                         (next_stagnation, status, job["island"]))
             if search.prune_every and completed % search.prune_every == 0:
                 prune_island(conn, job["island"], job_id, direction)
         if search.reset_every and completed % search.reset_every == 0:
             reset_weakest(conn, job_id, direction)
 
 
+def build_stage1_pruner(job, parent: dict, baseline_fold0: float | None,
+                        search: SearchConfig, direction: Direction) -> Callable[[float], bool] | None:
+    if baseline_fold0 is None:
+        return None
+    parent_folds = parent.get("fold_metrics") if isinstance(parent, dict) else None
+    parent_fold0 = float(parent_folds[0]) if parent_folds else baseline_fold0
+    sign = direction.sign
+    if job["reason"] == "routine":
+        anchor = parent_fold0
+    else:
+        anchor = parent_fold0 if sign * parent_fold0 >= sign * baseline_fold0 else baseline_fold0
+    threshold = anchor + sign * search.stage1_margin
+    return lambda score: sign * score > sign * threshold
+
+
 def consume(store: Store, config: Config, task: Task, data: object,
-            prune_stage1: Callable[[float], bool] | None, changed: Condition, stop: Event) -> None:
+            baseline_fold0: float | None, changed: Condition, stop: Event) -> None:
     execution = config.execution
     while True:
         with changed:
@@ -78,6 +125,8 @@ def consume(store: Store, config: Config, task: Task, data: object,
                 parent_path = conn.execute("SELECT diagnostics_path FROM programs WHERE id=?",
                                            (job["parent_id"],)).fetchone()[0]
             parent = json.loads((store.root / parent_path).read_text())
+            prune_stage1 = (build_stage1_pruner(job, parent, baseline_fold0, config.search, task.direction)
+                            if config.ablation.enable_cascade else None)
             output = store.root / "evaluations" / str(job["id"])
             if output.exists():
                 shutil.rmtree(output)

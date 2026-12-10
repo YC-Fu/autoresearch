@@ -48,27 +48,66 @@ def accepts(scores, parent, search: SearchConfig, direction: Direction | str) ->
     return direction.sign * adjusted < direction.sign * parent["objective"]
 
 
-def render_brief(route: Route, parent, *, metric_name: str, memory: list[dict], diagnostics: dict | None,
-                 partner_source: str | None, ablation: AblationConfig) -> str:
+def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
+                 diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
+                 charter: str | None = None, island_archive: list[dict] | None = None,
+                 partner_blend: tuple[float, float] | None = None,
+                 has_check_script: bool = False) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
-             f"Parent program {route.parent_id}.", "Test one hypothesis in workspace/solution.py."]
+             f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
+    if charter:
+        lines.extend(["", "## Island direction", "", charter,
+                      "Stay faithful to this island's research direction so the population maintains genuinely "
+                      "distinct solution families across islands."])
+    lines.extend(["", "## Submission contract", "",
+                  "Modify only workspace/solution.py and workspace/hypothesis.json.",
+                  "You may replace the entire solution with a structurally different approach. "
+                  "If the evidence points to a different method, route reconstruction, target, or model family, "
+                  "propose that instead of a small feature patch; the diff may be large.",
+                  "workspace/hypothesis.json must be a JSON object with exactly these four non-empty string fields:",
+                  "hypothesis, last_round_diagnosis, axis, expected_slice_impact.",
+                  "Do not create any other file in the sandbox."])
+    if has_check_script:
+        lines.extend([
+            "Write workspace/solution.py and workspace/hypothesis.json, then run `python check_solution.py` "
+            "to verify the contract, check for degenerate outputs, and inspect the bounded internal dev score.",
+            "Do not write or run other test scripts, full cross-validation, parameter sweeps, or "
+            "multi-process training. The engine runs the authoritative validation.",
+        ])
+    if island_archive and len(island_archive) > 1:
+        lines.extend(["", "## Island archive", "",
+                      "Active programs currently maintained on this island (ordered by objective):",
+                      json.dumps(island_archive, ensure_ascii=False)])
     if ablation.enable_memory:
-        lines.extend(["", "## Experiment memory", "",
-                      json.dumps(memory, ensure_ascii=False) if memory else "No completed proposals in this generation."])
+        if isinstance(memory, dict):
+            has_mem = bool(memory.get("island_recent") or memory.get("global_confirmed"))
+            payload = json.dumps(memory, ensure_ascii=False) if has_mem else "No completed proposals yet."
+        else:
+            payload = json.dumps(memory, ensure_ascii=False) if memory else "No completed proposals yet."
+        lines.extend(["", "## Experiment memory", "", payload])
     if ablation.enable_feedback:
-        lines.extend(["", "## Evaluation feedback", "", f"Parent validation {metric_name}: {parent['primary_metric']:.6f}.",
+        lines.extend(["", "## Evaluation feedback", "",
+                      f"Parent validation {metric_name}: {parent['primary_metric']:.6f}.",
                       json.dumps(diagnostics, ensure_ascii=False) if diagnostics else "No slice diagnostics available."])
     if ablation.enable_planning:
-        lines.extend(["", "## Planning", "", "Choose one feature or modeling change, name its expected slice impact, "
-                      "and use the sample inputs to check the solution contract before submission."])
+        lines.extend(["", "## Planning", "",
+                      "Choose one modeling change, feature improvement, or structurally different approach; "
+                      "name its expected slice impact and verify the contract before submission."])
     if ablation.enable_complementarity and partner_source is not None:
-        lines.extend(["", "## Complementary program", "", f"Program {route.partner_id} has complementary validation residuals.",
+        blend_note = ""
+        if partner_blend is not None:
+            weight, gain = partner_blend
+            blend_note = (f" An optimal convex residual blend ({weight:.0%} parent + {1.0 - weight:.0%} partner) "
+                          f"reduces OOF residual error by {gain:.5f}. Consider combining their distinct strengths "
+                          f"or ensembling both model families.")
+        lines.extend(["", "## Complementary program", "",
+                      f"Program {route.partner_id} has complementary validation residuals.{blend_note}",
                       "```python", partner_source.rstrip(), "```"])
     return "\n".join(lines) + "\n"
 
 
 def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: AblationConfig,
-                 task: Task, data: object) -> tuple[Route, str, str]:
+                 task: Task, data: object, *, has_check_script: bool = False) -> tuple[Route, str, str]:
     rng = np.random.default_rng(job_id)
     direction = task.direction
     island_id = (job_id - 1) % search.islands
@@ -76,28 +115,74 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
         island = islands[island_id]
         programs = population(conn, island, direction)
-        losses = direction.sign * np.array([program["objective"] for program in programs])
-        weights = np.exp(-(losses - losses.min()) / 0.035)
+        losses = direction.sign * np.array([program["objective"] for program in programs], dtype=np.float64)
+        weights = np.exp(-(losses - losses.min()) / search.sampling_temperature)
         parent = programs[rng.choice(len(programs), p=weights / weights.sum())]
+
         partner = None
-        if ablation.enable_complementarity and search.islands > 1:
-            other = {program["id"]: program for candidate in islands if candidate["id"] != island_id
-                     for program in population(conn, candidate, direction)[:3]}
-            partner = store.complementary(parent, list(other.values()), partial(task.compute_residuals, data), direction)
+        partner_blend = None
+        if ablation.enable_complementarity and search.islands > 1 and island["last_status"] is not None:
+            prev_job = conn.execute(
+                "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (island_id, job_id),
+            ).fetchone()
+            if prev_job is None or prev_job["reason"] != "crossover":
+                other = {program["id"]: program for candidate in islands if candidate["id"] != island_id
+                         for program in population(conn, candidate, direction)[:3]}
+                match = store.complementary(
+                    parent, list(other.values()), partial(task.compute_residuals, data), direction,
+                    min_gain=search.complementarity_gain,
+                )
+                if match is not None:
+                    partner = match.program
+                    partner_blend = (match.weight, match.gain)
+
         partner_id = partner["id"] if partner is not None else None
         tier, reason = model_route(island, partner_id, search, ablation)
         route = Route(island_id, island["generation"], parent["id"], partner_id, tier, reason)
-        memory = []
+
+        island_archive = []
+        for program in programs[:search.island_top_k]:
+            entry = {
+                "program_id": program["id"],
+                "primary_metric": round(float(program["primary_metric"]), 6),
+                "fold_std": round(float(program["fold_std"]), 6) if program["fold_std"] is not None else None,
+                "is_parent": program["id"] == parent["id"],
+            }
+            if program["job_id"] is not None:
+                belief = conn.execute(
+                    "SELECT axis, hypothesis FROM beliefs WHERE job_id=?", (program["job_id"],)
+                ).fetchone()
+                if belief is not None:
+                    entry["axis"] = belief["axis"]
+                    entry["hypothesis"] = belief["hypothesis"][:180]
+            else:
+                entry["axis"] = "baseline"
+            island_archive.append(entry)
+
+        memory: dict[str, list[dict]] = {}
         if ablation.enable_memory:
-            memory = [dict(row) for row in conn.execute(
-                """SELECT axis, hypothesis, status, accepted, delta FROM beliefs
-                   WHERE island=? AND generation=? ORDER BY job_id DESC LIMIT 5""",
-                (island_id, island["generation"]),
+            island_recent = [dict(row) for row in conn.execute(
+                """SELECT generation, axis, hypothesis, status, accepted, delta FROM beliefs
+                   WHERE island=? ORDER BY job_id DESC LIMIT 6""",
+                (island_id,),
             )]
+            order = direction.sql_order
+            global_confirmed = [dict(row) for row in conn.execute(
+                f"""SELECT island, axis, hypothesis, delta FROM beliefs
+                    WHERE accepted=1 AND delta IS NOT NULL
+                    ORDER BY delta {order}, job_id DESC LIMIT 5"""
+            )]
+            memory = {"island_recent": island_recent, "global_confirmed": global_confirmed}
+
     diagnostics = None
-    if ablation.enable_feedback:
+    if ablation.enable_feedback and parent["diagnostics_path"]:
         diagnostics = json.loads((store.root / parent["diagnostics_path"]).read_text())
     partner_source = (store.root / partner["solution_path"]).read_text() if partner is not None else None
-    brief = render_brief(route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
-                         partner_source=partner_source, ablation=ablation)
+    charter = search.island_charters[island_id] if search.island_charters else None
+    brief = render_brief(
+        route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
+        partner_source=partner_source, ablation=ablation, charter=charter,
+        island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
+    )
     return route, parent["solution_path"], brief

@@ -73,6 +73,11 @@ class Task:
     def baseline_solution_path(self) -> Path:
         return self.directory / "baseline" / "solution.py"
 
+    @property
+    def check_script_path(self) -> Path | None:
+        path = self.directory / "check_solution.py"
+        return path if path.is_file() else None
+
     def metadata(self) -> dict[str, str]:
         return {"task": self.name, "metric_name": self.metric_name, "direction": self.direction.value}
 

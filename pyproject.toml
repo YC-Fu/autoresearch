@@ -3,7 +3,7 @@ name = "autoresearch"
 version = "0.1.0"
 description = "Reproducible model search with pluggable research tasks"
 requires-python = ">=3.11"
-dependencies = ["numpy", "pandas", "scikit-learn", "pyyaml", "matplotlib"]
+dependencies = ["numpy", "pandas", "scikit-learn", "lightgbm", "xgboost", "pyyaml", "matplotlib"]
 
 [dependency-groups]
 dev = ["pytest"]
