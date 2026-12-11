@@ -80,7 +80,8 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     ]
     assert "--model" in captured["cmd"] and "custom/ninfer/Qwen4-35B-A3B-NVFP4" in captured["cmd"]
     strong = load_config(ROOT / "configs/default.yaml", path).models.strong
-    assert strong.reasoning_effort == "high"
+    assert strong.model_id == "auto/claude-opus-5-5"
+    assert strong.reasoning_effort == "medium"
     assert strong.max_tokens == 32768
 
     monkeypatch.delenv("FAST_LLM_API_KEY")
@@ -162,6 +163,10 @@ def test_config_invalid_and_presets(tmp_path):
     assert (config.search.num_samplers, config.search.num_evaluators, config.search.max_pending_jobs) == (2, 2, 2)
     pool = load_config(ROOT / "configs/pool.yaml", tmp_path / ".env")
     assert len(pool.search.island_charters) == pool.search.islands == 3
+    pool4 = load_config(ROOT / "configs/pool4_50.yaml", tmp_path / ".env")
+    assert (pool4.search.islands, pool4.search.num_samplers, pool4.search.num_evaluators,
+            pool4.search.max_evaluations, pool4.search.reset_every) == (4, 4, 4, 50, 25)
+    assert len(pool4.search.island_charters) == 4
     assert load_config(ROOT / "configs/ablation_single_island.yaml", tmp_path / ".env").search.islands == 1
     for axis in ("memory", "feedback", "planning"):
         config = load_config(ROOT / f"configs/ablation_no_{axis}.yaml", tmp_path / ".env")

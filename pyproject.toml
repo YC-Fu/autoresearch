@@ -6,7 +6,10 @@ requires-python = ">=3.11"
 dependencies = ["numpy", "pandas", "scikit-learn", "lightgbm", "xgboost", "pyyaml", "matplotlib"]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "pytest",
+    "pytest-xdist>=3.8.0",
+]
 
 [build-system]
 requires = ["hatchling"]

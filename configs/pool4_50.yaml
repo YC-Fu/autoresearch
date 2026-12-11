@@ -1,0 +1,13 @@
+extends: default.yaml
+search:
+  islands: 4
+  num_samplers: 4
+  num_evaluators: 4
+  max_pending_jobs: 5
+  max_evaluations: 50
+  reset_every: 25
+  island_charters:
+    - "Gradient-boosted tree family (LightGBM / XGBoost / HistGradientBoosting) with full-corpus trajectory kinematics, traversed-cell survival priors, and origin/stand/driver statistics."
+    - "Spatial trajectory retrieval and non-parametric estimation (cKDTree / BallTree prefix similarity, local-linear or kernel-weighted historical route priors, destination clustering, or retrieval-augmented predictors)."
+    - "Probabilistic and alternative target/loss modeling (remaining-time censoring-aware survival or quantile expectations, destination-mixture expectations, or specialized multi-regime predictors)."
+    - "Neural and smooth continuous model families (MLP / residual tabular-trajectory networks, spline/GAM or kernel ridge models, and smooth spatial basis regressors trained directly for RMSLE)."

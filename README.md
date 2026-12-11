@@ -27,13 +27,16 @@ uv run python scripts/analyze.py runs/demo
 - **岛内 Top-K 与严格准入**：候选需严格优于父代或刷新岛内最优才记为保留（冷启动首轮破冰除外），每座岛维持最多 `island_top_k` 个活跃非种子程序；并发重置后延迟完成的强候选若优于新代最优，直接并入当前代而不丢弃。配置 `island_charters` 时，弱岛重置从基线干净重启本岛方向，避免跨岛代码克隆。
 - **跨岛融合互补**：按残差凸组合最优 OOF 增益（`complementarity_gain`）匹配跨岛伙伴，在简报中给出最优融合权重与预期误差降幅。
 - **动态首折级联剪枝**：常规微调按父代首折分数收紧剪枝门槛，冷启动与结构探索按基线与父代中较宽松者留出探索空间。
-- **并发与续跑扩展**：每座岛同一时刻最多保留 1 个在途任务，确保停滞计数和升档判断基于最新反馈；`configs/pool.yaml` 运行 2 路采样与 3 路评估，并预设 3 座异构岛屿方向。已完成实验可在任务、数据和搜索策略不变时用 `--extend` 扩大 `max_evaluations` 或调整并发线程数；交付时支持 `--ensemble` 按各岛冠军的折外残差凸组合融合输出 `submission.csv`。
+- **并发与续跑扩展**：每座岛同一时刻最多保留 1 个在途任务，确保停滞计数和升档判断基于最新反馈；`configs/pool.yaml` 运行 3 岛 2 路采样与 3 路评估，`configs/pool4_50.yaml` 运行 4 座异构岛、4 路采样与 4 路评估（50 轮）。已完成实验可在任务、数据和搜索策略不变时用 `--extend` 扩大 `max_evaluations` 或调整并发线程数；交付时支持 `--ensemble` 按各岛冠军的折外残差凸组合融合输出 `submission.csv`。
 
 ```bash
-uv run python -m autoresearch.main --config configs/pool.yaml --exp-id pool --adapter pi
+uv run python -m autoresearch.main --config configs/pool4_50.yaml --exp-id pool4-50 --adapter pi
 uv run python -m autoresearch.main --config configs/ablation_no_feedback.yaml --exp-id no-feedback
-uv run python scripts/analyze.py runs/demo runs/pool runs/no-feedback
+uv run python scripts/analyze.py runs/demo runs/pool4-50 runs/no-feedback
+uv run pytest -n auto
 ```
+
+在 WSL 下如果仓库位于 `/mnt/*` 挂载盘，可将 `UV_PROJECT_ENVIRONMENT` 指向 Linux 原生文件系统路径（例如 `export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/autoresearch"` 后重新 `uv sync`），能显著降低子进程 Python 导入开销并加快测试与评估。
 
 ## 配置代理
 
