@@ -12,7 +12,7 @@ from autoresearch.manifest import input_hashes, read_manifest
 from autoresearch.task import load_task
 
 
-def final_test(run: Path, raw_dir: Path, private_dir: Path) -> dict:
+def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = False) -> dict:
     with (run / ".campaign.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = read_manifest(run)
@@ -27,17 +27,39 @@ def final_test(run: Path, raw_dir: Path, private_dir: Path) -> dict:
             raise ValueError("Campaign database metadata differ from the frozen task contract")
         if store.completed() != config["search"]["max_evaluations"]:
             raise ValueError("Finish the campaign before running the final test")
-        winner = store.winner()
         prepared = Path(execution["prepared_dir"])
         if input_hashes(prepared) != manifest["prepared_hashes"]:
             raise ValueError("Prepared inputs differ from the campaign manifest")
         output = run / "final_eval"
         output.mkdir(exist_ok=True)
-        result = task.final_test(run / winner["solution_path"], prepared, output, raw_dir=raw_dir,
-                                 private_dir=private_dir, timeout_s=execution["timeout_s"],
-                                 use_docker=execution["use_docker"], docker_image=execution["docker_image"])
-        task.verify_integrity()
-        report = {**result, **metadata, "program_id": winner["id"]}
+        if ensemble:
+            if task.final_test_ensemble is None:
+                raise ValueError(f"Task {task.name!r} does not implement final_test_ensemble")
+            champions = store.island_champions()
+            candidates = [
+                {
+                    "program_id": int(row["id"]),
+                    "island": row["island"],
+                    "solution_path": run / row["solution_path"],
+                    "oof_path": run / row["oof_path"],
+                    "primary_metric": float(row["primary_metric"]),
+                }
+                for row in champions
+            ]
+            result = task.final_test_ensemble(
+                candidates, prepared, output, raw_dir=raw_dir, private_dir=private_dir,
+                timeout_s=execution["timeout_s"], use_docker=execution["use_docker"],
+                docker_image=execution["docker_image"],
+            )
+            task.verify_integrity()
+            report = {**result, **metadata, "program_ids": [m["program_id"] for m in result["members"]]}
+        else:
+            winner = store.winner()
+            result = task.final_test(run / winner["solution_path"], prepared, output, raw_dir=raw_dir,
+                                     private_dir=private_dir, timeout_s=execution["timeout_s"],
+                                     use_docker=execution["use_docker"], docker_image=execution["docker_image"])
+            task.verify_integrity()
+            report = {**result, **metadata, "program_id": winner["id"]}
         (output / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
         return report
 
@@ -47,8 +69,10 @@ def main() -> None:
     parser.add_argument("run", type=Path)
     parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     parser.add_argument("--private-dir", type=Path, default=Path("private_test"))
+    parser.add_argument("--ensemble", action="store_true",
+                        help="Blend top island champions using OOF convex weights")
     args = parser.parse_args()
-    print(json.dumps(final_test(args.run, args.raw_dir, args.private_dir), indent=2))
+    print(json.dumps(final_test(args.run, args.raw_dir, args.private_dir, ensemble=args.ensemble), indent=2))
 
 
 if __name__ == "__main__":

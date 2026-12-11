@@ -7,13 +7,15 @@ models:
     model_id: ninfer/Qwen4-35B-A3B-NVFP4
     reasoning_effort: xhigh
     timeout_s: 1800
+    max_tokens: 32768
   strong:
     provider: pi
     base_url_env: STRONG_LLM_BASE_URL
     api_key_env: STRONG_LLM_API_KEY
     model_id: "auto/deepseek-v4.1-flash"
-    reasoning_effort: max
+    reasoning_effort: high
     timeout_s: 1800
+    max_tokens: 32768
 search:
   islands: 3
   max_evaluations: 8

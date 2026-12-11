@@ -1,6 +1,6 @@
 # 任务宪章
 
-目标竞赛为 ECML/PKDD 15: Taxi Trip Time Prediction (II)，使用葡萄牙波尔图的出租车 GPS 轨迹。官方指标为 `RMSLE = sqrt(mean((log1p(y_pred) - log1p(y_true))**2))`，越低越好。Private LB 第 1 名 `0.29083` 是长期参考目标；本地五折验证分数与榜单分数对应不同历史样本。
+目标竞赛为 ECML/PKDD 15: Taxi Trip Time Prediction (II)，使用葡萄牙波尔图的出租车 GPS 轨迹。官方指标为 `RMSLE = sqrt(mean((log1p(y_pred) - log1p(y_true))**2))`，越低越好。Private LB 第 1 名 `0.52528` 是长期参考目标；本地五折验证分数与榜单分数对应不同历史样本。
 
 ## 数据模式与物理边界
 

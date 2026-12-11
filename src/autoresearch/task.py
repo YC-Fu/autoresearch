@@ -64,6 +64,7 @@ class Task:
     compute_residuals: Callable[[object, np.ndarray], np.ndarray]
     final_test: Callable[..., dict]
     mock_proposal: Callable[[str, str, int], tuple[str, dict]] | None
+    final_test_ensemble: Callable[..., dict] | None = None
 
     @property
     def program_md_path(self) -> Path:
@@ -114,4 +115,8 @@ def load_task(name: str, *, expected_hashes: dict[str, str] | None = None) -> Ta
     mock_proposal = getattr(module, "mock_proposal", None)
     if mock_proposal is not None and not callable(mock_proposal):
         raise TypeError(f"Task {name!r} mock_proposal must be callable")
-    return Task(name, directory, hashes, metric_name, direction, mock_proposal=mock_proposal, **hooks)
+    final_test_ensemble = getattr(module, "final_test_ensemble", None)
+    if final_test_ensemble is not None and not callable(final_test_ensemble):
+        raise TypeError(f"Task {name!r} final_test_ensemble must be callable")
+    return Task(name, directory, hashes, metric_name, direction, mock_proposal=mock_proposal,
+                final_test_ensemble=final_test_ensemble, **hooks)

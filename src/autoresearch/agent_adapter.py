@@ -28,6 +28,10 @@ class AgentAdapter(Protocol):
 
 
 class PiAgentAdapter:
+    def __init__(self, *, max_retries: int = 2, retry_delay_s: float = 2.0):
+        self.max_retries = max_retries
+        self.retry_delay_s = retry_delay_s
+
     def validate_endpoint(self, model: ModelSpec) -> None:
         model.resolve_runtime()
 
@@ -41,7 +45,11 @@ class PiAgentAdapter:
                 trace_dir: Path | None = None) -> ProposalResult:
         config = model.resolve_runtime()
         brief = (sandbox / "round_brief.md").read_text()
+        solution_path = sandbox / "workspace" / "solution.py"
+        initial_solution = solution_path.read_bytes() if solution_path.is_file() else None
+        hypothesis_path = sandbox / "workspace" / "hypothesis.json"
         started = time.monotonic()
+        attempts = 0
         with tempfile.TemporaryDirectory(prefix="pi-agent-") as agent_dir:
             models_cfg = {
                 "providers": {
@@ -49,7 +57,7 @@ class PiAgentAdapter:
                         "baseUrl": config["base_url"],
                         "apiKey": config["api_key"],
                         "api": "openai-completions",
-                        "models": [{"id": config["model_id"]}],
+                        "models": [{"id": config["model_id"], "maxTokens": config["max_tokens"]}],
                     }
                 }
             }
@@ -73,8 +81,23 @@ class PiAgentAdapter:
             for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                         "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
                 env[var] = "1"
-            stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
-                                           trace_dir=trace_dir)
+            stdout, stderr = "", ""
+            for attempt in range(1, self.max_retries + 2):
+                attempts = attempt
+                if attempt > 1:
+                    if initial_solution is not None:
+                        solution_path.write_bytes(initial_solution)
+                    if hypothesis_path.exists():
+                        hypothesis_path.unlink()
+                    if self.retry_delay_s > 0:
+                        time.sleep(self.retry_delay_s * (attempt - 1))
+                try:
+                    stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
+                                                   trace_dir=trace_dir)
+                    break
+                except RuntimeError as exc:
+                    if attempt > self.max_retries or "exceeded " in str(exc):
+                        raise
         elapsed_s = round(time.monotonic() - started, 2)
         input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
         if trace_dir is not None:
@@ -86,7 +109,9 @@ class PiAgentAdapter:
                 "round_id": round_id,
                 "model_id": config["model_id"],
                 "reasoning_effort": config["reasoning_effort"],
+                "max_tokens": config["max_tokens"],
                 "base_url": config["base_url"],
+                "attempts": attempts,
                 "elapsed_s": elapsed_s,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,

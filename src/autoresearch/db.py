@@ -133,6 +133,29 @@ class Store:
                 raise ValueError("No validated program in campaign")
             return row
 
+    def island_champions(self) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
+            island_ids = [
+                row["island"]
+                for row in conn.execute(
+                    "SELECT DISTINCT island FROM programs WHERE accepted=1 AND island IS NOT NULL AND oof_path IS NOT NULL ORDER BY island"
+                )
+            ]
+            champions = []
+            for island_id in island_ids:
+                row = conn.execute(
+                    f"""SELECT * FROM programs
+                        WHERE accepted=1 AND island=? AND oof_path IS NOT NULL
+                        ORDER BY primary_metric {order}, id LIMIT 1""",
+                    (island_id,),
+                ).fetchone()
+                if row is not None:
+                    champions.append(row)
+            if champions:
+                return champions
+            return [self.winner()]
+
     def reserve(self, total: int, pending_limit: int, *, islands: int | None = None) -> tuple[str, int | None]:
         with self.connection(write=True) as conn:
             count, queued = conn.execute(
@@ -165,10 +188,11 @@ class Store:
             if cold_idle:
                 chosen = cold_idle[0]
             else:
-                ready = [row["id"] for row in island_rows if row["last_status"] is not None]
-                if not ready:
+                ready_idle = [row["id"] for row in island_rows
+                              if row["last_status"] is not None and inflight.get(row["id"], 0) == 0]
+                if not ready_idle:
                     return "wait", None
-                chosen = min(ready, key=lambda idx: (inflight.get(idx, 0), totals.get(idx, 0), idx))
+                chosen = min(ready_idle, key=lambda idx: (totals.get(idx, 0), idx))
             job = conn.execute(
                 "INSERT INTO jobs(state, island) VALUES ('preparing', ?) RETURNING id", (chosen,)
             ).fetchone()

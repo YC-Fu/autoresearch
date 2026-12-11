@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from threading import Condition, Event
 
-from autoresearch.agent_adapter import AgentAdapter
+from autoresearch.agent_adapter import AgentAdapter, ProposalResult
 from autoresearch.config import Config
 from autoresearch.db import Store
 from autoresearch.log import emit
@@ -21,6 +21,13 @@ PROPOSAL_FAILURE_HYPOTHESIS = {
     "last_round_diagnosis": "The agent did not write a valid hypothesis.json or left an invalid sandbox artifact.",
     "axis": "proposal_contract",
     "expected_slice_impact": "None; the candidate was rejected before evaluation.",
+}
+
+ADAPTER_FAILURE_HYPOTHESIS = {
+    "hypothesis": "The proposal adapter failed before completing the sandbox edit.",
+    "last_round_diagnosis": "The model subprocess timed out or returned an error after retries.",
+    "axis": "proposal_adapter",
+    "expected_slice_impact": "None; the failed proposal was recorded without aborting the campaign.",
 }
 
 
@@ -58,7 +65,21 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
             sandbox = Path(directory) / "sandbox"
             frozen = create_sandbox(sandbox, parent, brief, sample, task.program_md_path,
                                     check_script_path=check_script)
-            metadata = adapter.propose(sandbox, model, round_id=job_id, trace_dir=output)
+            try:
+                metadata = adapter.propose(sandbox, model, round_id=job_id, trace_dir=output)
+            except (RuntimeError, OSError) as exc:
+                propose_s = time.monotonic() - started
+                task.verify_integrity()
+                emit(
+                    store.root,
+                    f"J{job_id} I{route.island} {route.tier} proposal_failed in {propose_s:.1f}s: {exc}",
+                )
+                failed_meta = ProposalResult(0, 0, 0.0, False)
+                with changed:
+                    store.enqueue(job_id, asdict(route), parent_path, ADAPTER_FAILURE_HYPOTHESIS,
+                                  asdict(failed_meta), f"proposal adapter failed: {exc}")
+                    changed.notify_all()
+                continue
             propose_s = time.monotonic() - started
             check_tag = ""
             meta_file = output / "agent_meta.json"

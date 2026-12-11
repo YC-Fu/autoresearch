@@ -1,6 +1,7 @@
 """Run one candidate in a subprocess with only its model inputs staged."""
 
 import importlib.util
+import os
 import resource
 from pathlib import Path
 
@@ -21,7 +22,9 @@ def main() -> None:
     spec = importlib.util.spec_from_file_location("candidate", directory / "solution.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    train = pd.read_pickle(directory / "train.pkl")
+    train_override = os.environ.get("AUTORESEARCH_TRAIN_PKL")
+    train_file = Path(train_override) if train_override else (directory / "train.pkl")
+    train = pd.read_pickle(train_file)
     val = pd.read_pickle(directory / "val.pkl")
     test_path = directory / "test.pkl"
     test = pd.read_pickle(test_path) if test_path.exists() else None

@@ -76,59 +76,63 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
             shutil.rmtree(scratch)
         scratch.mkdir()
         data = task.load_validation(prepared)
-        emit(
-            run,
-            f"START exp={run.name} task={task.name} adapter={execution.adapter} "
-            f"islands={config.search.islands} evals={config.search.max_evaluations} "
-            f"fast={config.models.fast.model_id} strong={config.models.strong.model_id}",
-        )
-        baseline = store.baseline()
-        if baseline is None:
-            emit(run, "BASELINE evaluating...")
-            target = run / "baseline"
-            target.mkdir(exist_ok=True)
-            task.verify_integrity()
-            shutil.copyfile(task.baseline_solution_path, target / "solution.py")
-            result = task.evaluate(target / "solution.py", data, target, timeout_s=execution.timeout_s,
-                                   use_docker=execution.use_docker, docker_image=execution.docker_image)
-            task.verify_integrity()
-            if result["status"] != "evaluated":
-                raise ValueError(f"Baseline must complete all folds, received {result['status']!r}")
-            store.register_baseline(result, objective(result, config.search, task.direction), config.search.islands)
-            baseline = store.baseline()
+        try:
             emit(
                 run,
-                f"BASELINE done {task.metric_name}={baseline['primary_metric']:.5f} "
-                f"std={baseline['fold_std']:.4f} ({result.get('duration_s', 0.0):.1f}s)",
+                f"START exp={run.name} task={task.name} adapter={execution.adapter} "
+                f"islands={config.search.islands} evals={config.search.max_evaluations} "
+                f"fast={config.models.fast.model_id} strong={config.models.strong.model_id}",
             )
-        baseline_fold0 = None
-        if config.ablation.enable_cascade:
-            baseline_stats = json.loads((run / baseline["diagnostics_path"]).read_text())
-            baseline_fold0 = float(baseline_stats["fold_metrics"][0])
-        changed, stop = Condition(), Event()
+            baseline = store.baseline()
+            if baseline is None:
+                emit(run, "BASELINE evaluating...")
+                target = run / "baseline"
+                target.mkdir(exist_ok=True)
+                task.verify_integrity()
+                shutil.copyfile(task.baseline_solution_path, target / "solution.py")
+                result = task.evaluate(target / "solution.py", data, target, timeout_s=execution.timeout_s,
+                                       use_docker=execution.use_docker, docker_image=execution.docker_image)
+                task.verify_integrity()
+                if result["status"] != "evaluated":
+                    raise ValueError(f"Baseline must complete all folds, received {result['status']!r}")
+                store.register_baseline(result, objective(result, config.search, task.direction), config.search.islands)
+                baseline = store.baseline()
+                emit(
+                    run,
+                    f"BASELINE done {task.metric_name}={baseline['primary_metric']:.5f} "
+                    f"std={baseline['fold_std']:.4f} ({result.get('duration_s', 0.0):.1f}s)",
+                )
+            baseline_fold0 = None
+            if config.ablation.enable_cascade:
+                baseline_stats = json.loads((run / baseline["diagnostics_path"]).read_text())
+                baseline_fold0 = float(baseline_stats["fold_metrics"][0])
+            changed, stop = Condition(), Event()
 
-        def worker(action, *args):
-            try:
-                action(*args, changed, stop)
-            except BaseException:
-                with changed:
-                    stop.set()
-                    changed.notify_all()
-                raise
+            def worker(action, *args):
+                try:
+                    action(*args, changed, stop)
+                except BaseException:
+                    with changed:
+                        stop.set()
+                        changed.notify_all()
+                    raise
 
-        search = config.search
-        with ThreadPoolExecutor(max_workers=search.num_samplers + search.num_evaluators) as pool:
-            futures = [pool.submit(worker, produce, store, config, adapter, task, data)
-                       for _ in range(search.num_samplers)]
-            futures.extend(pool.submit(worker, consume, store, config, task, data, baseline_fold0)
-                           for _ in range(search.num_evaluators))
-            try:
-                for future in futures:
-                    future.result()
-            finally:
-                with changed:
-                    stop.set()
-                    changed.notify_all()
+            search = config.search
+            with ThreadPoolExecutor(max_workers=search.num_samplers + search.num_evaluators) as pool:
+                futures = [pool.submit(worker, produce, store, config, adapter, task, data)
+                           for _ in range(search.num_samplers)]
+                futures.extend(pool.submit(worker, consume, store, config, task, data, baseline_fold0)
+                               for _ in range(search.num_evaluators))
+                try:
+                    for future in futures:
+                        future.result()
+                finally:
+                    with changed:
+                        stop.set()
+                        changed.notify_all()
+        finally:
+            if hasattr(data, "close"):
+                data.close()
         completed = store.completed()
         if completed != search.max_evaluations:
             raise RuntimeError(f"Campaign stopped after {completed} of {search.max_evaluations} attempted evaluations")

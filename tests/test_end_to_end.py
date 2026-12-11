@@ -49,11 +49,20 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
     submission_path = runs[0] / "final_eval/submission.csv"
     submission = pd.read_csv(submission_path)
     test = pd.read_pickle(private / "test.pkl")
+    assert final["mode"] == "single"
     assert final["rows"] == len(test) and final["primary_metric"] > 0
     assert list(submission.columns) == ["TRIP_ID", "TRAVEL_TIME"]
     assert submission["TRIP_ID"].tolist() == test["TRIP_ID"].tolist()
     assert (submission["TRAVEL_TIME"] >= elapsed_time(test)).all()
     assert (runs[0] / "final_eval/metrics.json").is_file()
+
+    ens = final_test(runs[0], tmp_path / "raw", private, ensemble=True)
+    ens_sub = pd.read_csv(submission_path)
+    assert ens["mode"] == "ensemble"
+    assert ens["rows"] == len(test) and ens["primary_metric"] > 0
+    assert ens["ensemble_oof_metric"] <= ens["single_winner_oof_metric"] + 1e-12
+    assert pytest.approx(sum(m["weight"] for m in ens["members"]), abs=1e-4) == 1.0
+    assert (ens_sub["TRAVEL_TIME"] >= elapsed_time(test)).all()
 
     output = analyze(runs)
     for name in ("best_metric", "island_evolution", "model_cost", "ablation_comparison"):
@@ -148,3 +157,35 @@ def mock_proposal(code, brief, round_id):
     assert final_test(run, tmp_path / "raw", tmp_path / "private")["primary_metric"] == 0.9
     assert (run / "final_eval/holdout.txt").read_text() == "0.9"
     assert "验证指标为 AUC（越高越好）" in (analyze([run]) / "summary.md").read_text()
+
+
+def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared, monkeypatch):
+    from autoresearch.agent_adapter import MockAgentAdapter
+    from autoresearch import main as main_mod
+
+    data, sample, _ = prepared
+    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    config = replace(
+        config,
+        search=replace(config.search, islands=2, max_evaluations=3, reset_every=0),
+        execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)),
+    )
+
+    class FlakyMockAdapter(MockAgentAdapter):
+        def propose(self, sandbox, model, *, round_id, trace_dir=None):
+            if round_id == 1:
+                raise RuntimeError("Simulated 502 upstream gateway error")
+            return super().propose(sandbox, model, round_id=round_id, trace_dir=trace_dir)
+
+    monkeypatch.setattr(main_mod, "MockAgentAdapter", FlakyMockAdapter)
+    run = tmp_path / "resilient"
+    summary = run_campaign(config, run)
+    assert summary["completed"] == 3
+    store = Store(run / "state.db")
+    with store.connection() as conn:
+        jobs = list(conn.execute("SELECT id, status, smoke_error FROM jobs ORDER BY id"))
+        assert jobs[0]["status"] == "smoke_failed"
+        assert "Simulated 502" in jobs[0]["smoke_error"]
+        assert any(j["status"] == "evaluated" for j in jobs[1:])
+        belief0 = conn.execute("SELECT axis FROM beliefs WHERE job_id=1").fetchone()
+        assert belief0["axis"] == "proposal_adapter"

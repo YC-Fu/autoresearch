@@ -156,6 +156,19 @@ def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
     with store.connection() as conn:
         assert conn.execute("SELECT island FROM jobs WHERE id=?", (job4,)).fetchone()[0] == 1
 
+    # While island 1 now has 1 in-flight job (and islands 0, 2 are still busy), a 5th reserve waits
+    # instead of fanning out a second concurrent job onto island 1.
+    assert store.reserve(10, 10, islands=3) == ("wait", None)
+
+    # Once island 0 finishes, reservation picks island 0 immediately.
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE island=0")
+        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=0")
+    state, job5 = store.reserve(10, 10, islands=3)
+    assert state == "reserved"
+    with store.connection() as conn:
+        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job5,)).fetchone()[0] == 0
+
 
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     task = load_task("pkdd15_taxi")

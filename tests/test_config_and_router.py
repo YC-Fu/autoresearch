@@ -63,6 +63,8 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     assert (trace_dir / "agent_trace.jsonl").is_file()
     meta = json.loads((trace_dir / "agent_meta.json").read_text())
     assert meta["model_id"] == "ninfer/Qwen4-35B-A3B-NVFP4"
+    assert meta["max_tokens"] == 32768
+    assert meta["attempts"] == 1
     assert meta["used_check_solution"] is True
     assert captured["cwd"] == tmp_path
     assert captured["timeout"] == 1800
@@ -73,13 +75,68 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     assert captured["env"]["MKL_NUM_THREADS"] == "1"
     assert captured["models_json"]["providers"]["custom"]["baseUrl"] == "https://os.example/v1"
     assert captured["models_json"]["providers"]["custom"]["apiKey"] == "local-key"
+    assert captured["models_json"]["providers"]["custom"]["models"] == [
+        {"id": "ninfer/Qwen4-35B-A3B-NVFP4", "maxTokens": 32768}
+    ]
     assert "--model" in captured["cmd"] and "custom/ninfer/Qwen4-35B-A3B-NVFP4" in captured["cmd"]
+    strong = load_config(ROOT / "configs/default.yaml", path).models.strong
+    assert strong.reasoning_effort == "high"
+    assert strong.max_tokens == 32768
 
     monkeypatch.delenv("FAST_LLM_API_KEY")
     with pytest.raises(ValueError, match="FAST_LLM_API_KEY"):
         model.resolve_runtime()
     with pytest.raises(ValueError, match="Invalid environment"):
         replace(model, base_url_env="invalid-name")
+    with pytest.raises(ValueError, match="max_tokens"):
+        replace(model, max_tokens=0)
+
+
+def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAST_LLM_BASE_URL", "https://os.example/v1")
+    monkeypatch.setenv("FAST_LLM_API_KEY", "local-key")
+    model = load_config(ROOT / "configs/default.yaml", tmp_path / ".env").models.fast
+    (tmp_path / "round_brief.md").write_text("Improve baseline")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "solution.py").write_text("# original\n")
+    calls = {"count": 0, "saw_original_on_retry": False}
+
+    class FlakyPopen:
+        def __init__(self, cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+            calls["count"] += 1
+            self.pid = 99990 + calls["count"]
+            if calls["count"] == 1:
+                (cwd / "workspace" / "solution.py").write_text("# corrupted partial edit\n")
+                (cwd / "workspace" / "hypothesis.json").write_text("{broken")
+                self.returncode = 1
+            else:
+                calls["saw_original_on_retry"] = (
+                    (cwd / "workspace" / "solution.py").read_text() == "# original\n"
+                    and not (cwd / "workspace" / "hypothesis.json").exists()
+                )
+                self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, timeout=None):
+            if self.returncode:
+                return ("", "502 Bad Gateway")
+            return ('{"usage": {"input_tokens": 50, "output_tokens": 20, "cost_usd": 0.001}}\n', "")
+
+    monkeypatch.setattr(subprocess, "Popen", FlakyPopen)
+    adapter = PiAgentAdapter(max_retries=2, retry_delay_s=0.0)
+    trace_dir = tmp_path / "trace"
+    result = adapter.propose(tmp_path, model, round_id=7, trace_dir=trace_dir)
+    assert calls["count"] == 2
+    assert calls["saw_original_on_retry"] is True
+    assert result.output_tokens == 20
+    meta = json.loads((trace_dir / "agent_meta.json").read_text())
+    assert meta["attempts"] == 2
 
 
 def test_config_invalid_and_presets(tmp_path):
@@ -289,6 +346,39 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     assert route_b.parent_id == p0
     assert route_b.partner_id is None
     assert route_b.reason == "routine"
+
+
+def test_memory_truncation_and_reset_charter_guidance(tmp_path):
+    task = load_task("pkdd15_taxi")
+    store = Store(tmp_path / "state.db")
+    store.initialize(**task.metadata())
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline/solution.py").write_text("# base\n")
+    long_hyp = "A" * 100 + "\n\n" + "B" * 300
+    with store.connection(write=True) as conn:
+        jid = conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine') RETURNING id").fetchone()[0]
+        conn.execute(
+            """INSERT INTO programs(job_id, island, generation, solution_path, primary_metric, mean_metric,
+               fold_std, objective, accepted, active) VALUES (?, 0, 0, 'baseline/solution.py', 0.45, 0.45, 0.0, 0.45, 1, 1)""",
+            (jid,),
+        )
+        conn.execute(
+            "INSERT INTO beliefs VALUES (?, 0, 0, 'features', ?, 'evaluated', 1, -0.15)",
+            (jid, long_hyp),
+        )
+        conn.execute("UPDATE islands SET generation=1, last_status='reset' WHERE id=0")
+
+    search = SearchConfig(islands=2, island_charters=("Tree charter", "Retrieval charter"))
+    _, job_reset = store.reserve(10, 10, islands=2)
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_reset,))
+    route, _, brief = choose_route(store, job_reset, search, AblationConfig(enable_feedback=False), task, None)
+    assert route.reason == "reset"
+    assert "just reset from another island's champion" in brief
+    assert "Tree charter" in brief
+    assert "B" * 250 not in brief
+    assert "..." in brief
 
 
 @pytest.mark.parametrize("name", ["../pkdd15_taxi", "/pkdd15_taxi", "pkdd15.taxi", "PKDD15", "", None])

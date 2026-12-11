@@ -139,3 +139,17 @@ def test_candidate_timeout(tmp_path, prepared):
     with pytest.raises(CandidateError, match="wall-clock timeout"):
         run_candidate(source, train, val, None, timeout_s=0.5, scratch_dir=tmp_path)
     assert not list(tmp_path.glob("candidate-*"))
+
+
+def test_validation_data_fold_pickle_cache_and_cleanup(tmp_path, prepared):
+    data = ValidationData(prepared[0])
+    path0, probe0, targets0 = data.fold_inputs(0)
+    assert path0.is_file()
+    assert (path0.stat().st_mode & 0o777) == 0o444
+    path0_again, probe0_again, targets0_again = data.fold_inputs(0)
+    assert path0_again == path0
+    assert np.array_equal(targets0, targets0_again)
+    assert len(probe0) == len(probe0_again) > 0
+    cache_dir = path0.parent
+    data.close()
+    assert not cache_dir.exists()

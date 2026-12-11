@@ -48,6 +48,15 @@ def accepts(scores, parent, search: SearchConfig, direction: Direction | str) ->
     return direction.sign * adjusted < direction.sign * parent["objective"]
 
 
+def _summarize_text(text: str | None, limit: int = 220) -> str:
+    if not text:
+        return ""
+    collapsed = " ".join(str(text).split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3].rstrip() + "..."
+
+
 def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
                  charter: str | None = None, island_archive: list[dict] | None = None,
@@ -59,6 +68,12 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         lines.extend(["", "## Island direction", "", charter,
                       "Stay faithful to this island's research direction so the population maintains genuinely "
                       "distinct solution families across islands."])
+        if route.reason == "reset":
+            lines.append(
+                "This island was just reset from another island's champion as a starting seed. "
+                "Do not keep cloning the donor's paradigm; rebuild or adapt the solution toward "
+                "this island's own direction above so the population regains distinct model families."
+            )
     lines.extend(["", "## Submission contract", "",
                   "Modify only workspace/solution.py and workspace/hypothesis.json.",
                   "You may replace the entire solution with a structurally different approach. "
@@ -182,25 +197,44 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                 ).fetchone()
                 if belief is not None:
                     entry["axis"] = belief["axis"]
-                    entry["hypothesis"] = belief["hypothesis"][:180]
+                    entry["hypothesis"] = _summarize_text(belief["hypothesis"], 180)
             else:
                 entry["axis"] = "baseline"
             island_archive.append(entry)
 
         memory: dict[str, list[dict]] = {}
         if ablation.enable_memory:
-            island_recent = [dict(row) for row in conn.execute(
-                """SELECT generation, axis, hypothesis, status, accepted, delta FROM beliefs
-                   WHERE island=? ORDER BY job_id DESC LIMIT 6""",
-                (island_id,),
-            )]
+            island_recent = [
+                {
+                    "generation": row["generation"],
+                    "axis": row["axis"],
+                    "hypothesis": _summarize_text(row["hypothesis"], 220),
+                    "status": row["status"],
+                    "accepted": row["accepted"],
+                    "delta": round(float(row["delta"]), 6) if row["delta"] is not None else None,
+                }
+                for row in conn.execute(
+                    """SELECT generation, axis, hypothesis, status, accepted, delta FROM beliefs
+                       WHERE island=? ORDER BY job_id DESC LIMIT 6""",
+                    (island_id,),
+                )
+            ]
             order = direction.sql_order
-            global_confirmed = [dict(row) for row in conn.execute(
-                f"""SELECT b.island, b.axis, b.hypothesis, p.primary_metric, b.delta
-                    FROM beliefs b JOIN programs p ON p.job_id = b.job_id
-                    WHERE b.accepted=1 AND p.primary_metric IS NOT NULL
-                    ORDER BY p.objective {order}, b.job_id DESC LIMIT 5"""
-            )]
+            global_confirmed = [
+                {
+                    "island": row["island"],
+                    "axis": row["axis"],
+                    "hypothesis": _summarize_text(row["hypothesis"], 220),
+                    "primary_metric": round(float(row["primary_metric"]), 6),
+                    "delta": round(float(row["delta"]), 6) if row["delta"] is not None else None,
+                }
+                for row in conn.execute(
+                    f"""SELECT b.island, b.axis, b.hypothesis, p.primary_metric, b.delta
+                        FROM beliefs b JOIN programs p ON p.job_id = b.job_id
+                        WHERE b.accepted=1 AND p.primary_metric IS NOT NULL
+                        ORDER BY p.objective {order}, b.job_id DESC LIMIT 5"""
+                )
+            ]
             memory = {"island_recent": island_recent, "global_confirmed": global_confirmed}
 
     diagnostics = None

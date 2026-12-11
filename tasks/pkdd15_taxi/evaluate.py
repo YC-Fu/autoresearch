@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -38,23 +39,30 @@ def rmsle(targets: np.ndarray, predictions: np.ndarray) -> float:
     return float(np.sqrt(np.mean(log_residuals(targets, predictions) ** 2)))
 
 
-def run_candidate(solution: Path, train: pd.DataFrame, val: pd.DataFrame, test: pd.DataFrame | None,
+def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame, test: pd.DataFrame | None,
                   *, timeout_s: float, use_docker: bool = False,
-                  docker_image: str = "autoresearch:local", scratch_dir: Path) -> tuple[np.ndarray, np.ndarray | None, int]:
+                  docker_image: str = "autoresearch:local", scratch_dir: Path,
+                  train_path: Path | None = None) -> tuple[np.ndarray, np.ndarray | None, int]:
     scratch_dir.mkdir(parents=True, exist_ok=True)
     if timeout_s <= 0:
         raise CandidateError("Candidate wall-clock budget exhausted")
     deadline = time.monotonic() + timeout_s
+    resolved_train = Path(train_path).resolve() if train_path is not None else None
+    if resolved_train is None and train is None:
+        raise ValueError("run_candidate requires either train DataFrame or train_path")
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=scratch_dir) as directory:
         stage = Path(directory).resolve()
         shutil.copyfile(solution, stage / "solution.py")
         shutil.copyfile(TASK_DIR / "worker.py", stage / "worker.py")
-        train.to_pickle(stage / "train.pkl")
+        if resolved_train is None:
+            train.to_pickle(stage / "train.pkl")
         val.to_pickle(stage / "val.pkl")
         if test is not None:
             test.to_pickle(stage / "test.pkl")
         env = {"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1",
                "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        if resolved_train is not None and not use_docker:
+            env["AUTORESEARCH_TRAIN_PKL"] = str(resolved_train)
         docker_name = f"autoresearch-{uuid.uuid4().hex}"
         command = [sys.executable, "-I", "worker.py"]
         process_env = env
@@ -62,6 +70,8 @@ def run_candidate(solution: Path, train: pd.DataFrame, val: pd.DataFrame, test: 
             command = ["docker", "run", "--rm", "--name", docker_name, "--network", "none",
                        "--user", f"{os.getuid()}:{os.getgid()}", "--volume", f"{stage}:/io",
                        "--workdir", "/io"]
+            if resolved_train is not None:
+                command.extend(["--volume", f"{resolved_train}:/io/train.pkl:ro"])
             for key, value in env.items():
                 if key != "PATH":
                     command.extend(["--env", f"{key}={value}"])
@@ -149,9 +159,38 @@ class ValidationData:
         self.folds = [(pd.read_pickle(directory / f"val_{index}.pkl"),
                        np.load(directory / f"targets_{index}.npy", allow_pickle=False))
                       for index in range(len(self.cutoffs))]
+        self._cache_lock = threading.Lock()
+        self._cache_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._fold_train_paths: dict[int, Path] = {}
+        self._probe_cache: dict[int, tuple[pd.DataFrame, np.ndarray]] = {}
 
     def training(self, fold: int) -> pd.DataFrame:
         return self.corpus.loc[self.corpus["TIMESTAMP"] + self.corpus[TARGET] < self.cutoffs[fold]].reset_index(drop=True)
+
+    def fold_inputs(self, fold: int) -> tuple[Path, pd.DataFrame, np.ndarray]:
+        with self._cache_lock:
+            if fold not in self._fold_train_paths:
+                if self._cache_dir is None:
+                    self._cache_dir = tempfile.TemporaryDirectory(prefix="autoresearch-folds-")
+                cache_root = Path(self._cache_dir.name)
+                train = self.training(fold)
+                tmp_path = cache_root / f".train_fold_{fold}.tmp.pkl"
+                target_path = cache_root / f"train_fold_{fold}.pkl"
+                train.to_pickle(tmp_path)
+                os.chmod(tmp_path, 0o444)
+                os.replace(tmp_path, target_path)
+                self._fold_train_paths[fold] = target_path
+                self._probe_cache[fold] = training_probe(train, fold)
+            probe, probe_targets = self._probe_cache[fold]
+            return self._fold_train_paths[fold], probe, probe_targets
+
+    def close(self) -> None:
+        with self._cache_lock:
+            self._fold_train_paths.clear()
+            self._probe_cache.clear()
+            if self._cache_dir is not None:
+                self._cache_dir.cleanup()
+                self._cache_dir = None
 
     def targets(self) -> np.ndarray:
         return np.concatenate([targets for _, targets in self.folds])
@@ -169,11 +208,11 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
     vals, targets, predictions, train_targets, train_predictions, scores = [], [], [], [], [], []
     peak_rss = 0
     for index, (val, truth) in enumerate(data.folds):
-        train = data.training(index)
-        probe, probe_targets = training_probe(train, index)
+        train_path, probe, probe_targets = data.fold_inputs(index)
         val_preds, probe_preds, rss = run_candidate(
-            solution, train, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
+            solution, None, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
             use_docker=use_docker, docker_image=docker_image, scratch_dir=output_dir,
+            train_path=train_path,
         )
         scores.append(rmsle(truth, val_preds))
         peak_rss = max(peak_rss, rss)

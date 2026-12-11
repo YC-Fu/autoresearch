@@ -15,6 +15,7 @@ uv sync
 uv run python tasks/pkdd15_taxi/prepare_data.py --synthetic
 uv run python -m autoresearch.main --config configs/default.yaml --exp-id demo
 uv run python scripts/final_test.py runs/demo
+uv run python scripts/final_test.py runs/demo --ensemble
 uv run python scripts/analyze.py runs/demo
 ```
 
@@ -26,7 +27,7 @@ uv run python scripts/analyze.py runs/demo
 - **岛内 Top-K 与无陈旧丢失**：每座岛维持最多 `island_top_k` 个活跃非种子程序，为新方法族提供孵化窗口；并发重置后延迟完成的强候选若优于新代最优，直接并入当前代而不丢弃。
 - **跨岛融合互补**：按残差凸组合最优 OOF 增益（`complementarity_gain`）匹配跨岛伙伴，在简报中给出最优融合权重与预期误差降幅。
 - **动态首折级联剪枝**：常规微调按父代首折分数收紧剪枝门槛，冷启动与结构探索按基线与父代中较宽松者留出探索空间。
-- **并发与续跑扩展**：默认配置运行一个采样器和一个评估器；`configs/pool.yaml` 运行 2 路采样与 3 路评估，并预设 3 座异构岛屿方向。已完成实验可在任务、数据和搜索策略不变时用 `--extend` 扩大 `max_evaluations` 或调整并发线程数。
+- **并发与续跑扩展**：每座岛同一时刻最多保留 1 个在途任务，确保停滞计数和升档判断基于最新反馈；`configs/pool.yaml` 运行 2 路采样与 3 路评估，并预设 3 座异构岛屿方向。已完成实验可在任务、数据和搜索策略不变时用 `--extend` 扩大 `max_evaluations` 或调整并发线程数；交付时支持 `--ensemble` 按各岛冠军的折外残差凸组合融合输出 `submission.csv`。
 
 ```bash
 uv run python -m autoresearch.main --config configs/pool.yaml --exp-id pool --adapter pi
@@ -38,7 +39,7 @@ uv run python scripts/analyze.py runs/demo runs/pool runs/no-feedback
 
 复制 `.env.example` 为 `.env`，填写 `FAST_LLM_BASE_URL`、`FAST_LLM_API_KEY`、`STRONG_LLM_BASE_URL` 和 `STRONG_LLM_API_KEY`。系统环境变量优先。YAML 保存任务、模型 ID、推理强度、超时和执行参数，并通过变量名引用端点和密钥。默认 Mock 代理无需端点。
 
-真实执行入口是 `PiAgentAdapter.propose()`，在隔离进程组中以单线程环境调用 `pi`，超时或中断时清理整个子进程组。使用 `--adapter pi` 启动真实搜索。候选评估可通过 `execution.use_docker` 启用无网络容器执行。
+真实执行入口是 `PiAgentAdapter.propose()`，在隔离进程组中以单线程环境调用 `pi`（通过 `max_tokens` 控制输出上限并对瞬态失败自动退避重试），超时或中断时清理整个子进程组；单次提议失败会记为失败轮次而不会中断整场实验。使用 `--adapter pi` 启动真实搜索。候选评估可通过 `execution.use_docker` 启用无网络容器执行。
 
 ## 接入新任务
 

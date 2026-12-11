@@ -39,13 +39,14 @@ class ModelSpec:
     model_id: str
     reasoning_effort: str
     timeout_s: int
+    max_tokens: int = 32768
 
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.name == "timeout_s":
+            if field.name in {"timeout_s", "max_tokens"}:
                 if type(value) is not int or value <= 0:
-                    raise ValueError("model timeout_s must be a positive integer")
+                    raise ValueError(f"model {field.name} must be a positive integer")
             elif not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field.name} must be a non-empty string")
         for name in (self.base_url_env, self.api_key_env):
@@ -62,7 +63,7 @@ class ModelSpec:
             raise ValueError(f"Invalid endpoint URL in {self.base_url_env}")
         return dict(base_url=base_url, api_key=os.environ[self.api_key_env],
                     model_id=self.model_id, reasoning_effort=self.reasoning_effort,
-                    timeout_s=self.timeout_s)
+                    timeout_s=self.timeout_s, max_tokens=self.max_tokens)
 
 
 @dataclass(frozen=True)
