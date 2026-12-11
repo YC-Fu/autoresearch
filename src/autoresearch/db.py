@@ -295,7 +295,8 @@ def trim_island_top_k(conn: sqlite3.Connection, island_id: int, generation: int,
     return removed
 
 
-def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -> dict | None:
+def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *,
+                  preserve_charters: bool = False) -> dict | None:
     islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
     if len(islands) < 2:
         return None
@@ -304,13 +305,21 @@ def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction) -
     strongest, source = ranked[0]
     _, weakest = ranked[-1]
     generation = weakest["generation"] + 1
+    seed_id = strongest["id"]
+    clean_restart = False
+    if preserve_charters:
+        baseline = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()
+        if baseline is not None:
+            seed_id = baseline["id"]
+            clean_restart = True
     conn.execute(
         """UPDATE islands SET generation=generation+1, seed_id=?, stagnation=0,
         last_status='reset' WHERE id=?""",
-        (strongest["id"], weakest["id"]),
+        (seed_id, weakest["id"]),
     )
     payload = {"island": weakest["id"], "source_island": source["id"],
-               "seed_id": strongest["id"], "generation": generation}
+               "seed_id": seed_id, "donor_id": strongest["id"],
+               "generation": generation, "clean_restart": clean_restart}
     event(conn, "island_reset", payload, job_id)
     return payload
 

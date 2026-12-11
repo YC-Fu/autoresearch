@@ -82,6 +82,14 @@ def test_reset_and_residual_complementarity(tmp_path, direction):
         assert weakest["seed_id"] == candidates[0]["id"]
         assert [row["id"] for row in population(conn, weakest, direction)] == [candidates[0]["id"]]
 
+        # With preserve_charters=True, reset restarts cleanly from baseline instead of cloning donor code.
+        baseline_id = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()["id"]
+        payload = reset_weakest(conn, job, direction, preserve_charters=True)
+        assert payload["clean_restart"] is True
+        assert payload["seed_id"] == baseline_id
+        restarted = conn.execute("SELECT * FROM islands WHERE id=?", (payload["island"],)).fetchone()
+        assert restarted["seed_id"] == baseline_id and restarted["last_status"] == "reset"
+
 
 def test_island_top_k_admission_and_late_rescue(tmp_path):
     store = Store(tmp_path / "state.db")
@@ -101,23 +109,24 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
         record_result(store, job, result, search, Direction.MINIMIZE)
         return job_id
 
-    # 1. Best program on island 0 (0.45 beats baseline 0.60)
-    run_job(0, 0, 1, 0.45)
-    # 2. Diverse stepping stone (0.52 worse than parent 0.45, better than baseline 0.60) -> admitted into Top-2!
-    run_job(0, 0, 2, 0.52)
-    # 3. Better stepping stone (0.48) -> enters Top-2 and evicts 0.52
+    # 1. First improving program on island 0 (0.52 beats baseline 0.60)
+    run_job(0, 0, 1, 0.52)
+    # 2. Better improvement from baseline/parent (0.48 beats 0.52) -> enters Top-2
     run_job(0, 0, 2, 0.48)
-    # 4. Bad regression (0.58) fails midpoint gate (midpoint=(0.60+0.45)/2=0.525) -> rejected
-    run_job(0, 0, 2, 0.58)
+    # 3. Stronger improvement (0.45 beats 0.48) -> enters Top-2 and evicts 0.52
+    run_job(0, 0, 3, 0.45)
+    # 4. Regression from parent 0.45 (0.50 worse than parent & island best) -> rejected!
+    reg_job = run_job(0, 0, 4, 0.50)
     # 5. Worse than baseline (0.70) -> rejected
-    run_job(0, 0, 2, 0.70)
+    run_job(0, 0, 4, 0.70)
     with store.connection() as conn:
         isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
         active_scores = [p["primary_metric"] for p in population(conn, isl0, Direction.MINIMIZE) if p["id"] != 1]
         assert active_scores == [0.45, 0.48]
-        assert isl0["stagnation"] == 4  # None of 0.52, 0.48, 0.58, 0.70 improved island best (0.45)
+        assert isl0["stagnation"] == 2  # 0.50 and 0.70 failed to beat island best 0.45
+        assert conn.execute("SELECT accepted FROM jobs WHERE id=?", (reg_job,)).fetchone()[0] == 0
         # Simulate a concurrent reset on island 0 (generation -> 1, seed -> 0.45)
-        conn.execute("UPDATE islands SET generation=1, seed_id=2, stagnation=0 WHERE id=0")
+        conn.execute("UPDATE islands SET generation=1, seed_id=4, stagnation=0 WHERE id=0")
 
     # 5. Late-finishing job from generation 0 with score 0.40 beats new generation's seed (0.45) -> rescued!
     run_job(0, 0, 1, 0.40)

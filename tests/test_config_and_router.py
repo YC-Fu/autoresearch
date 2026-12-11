@@ -375,10 +375,22 @@ def test_memory_truncation_and_reset_charter_guidance(tmp_path):
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_reset,))
     route, _, brief = choose_route(store, job_reset, search, AblationConfig(enable_feedback=False), task, None)
     assert route.reason == "reset"
-    assert "just reset from another island's champion" in brief
+    assert "restart cleanly under its own direction" in brief
     assert "Tree charter" in brief
     assert "B" * 250 not in brief
     assert "..." in brief
+    stag_brief = render_brief(
+        Route(0, 1, 1, None, "strong", "stagnation"),
+        {"primary_metric": 0.45, "objective": 0.45},
+        metric_name="RMSLE",
+        memory={"island_recent": [], "global_confirmed": []},
+        diagnostics=None,
+        partner_source=None,
+        ablation=AblationConfig(),
+        charter="Tree charter",
+    )
+    assert "## Stagnation guidance" in stag_brief
+    assert "Final cross-family ensembling" in stag_brief
 
 
 @pytest.mark.parametrize("name", ["../pkdd15_taxi", "/pkdd15_taxi", "pkdd15.taxi", "PKDD15", "", None])

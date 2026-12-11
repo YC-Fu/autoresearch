@@ -37,22 +37,13 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
         improves_best = complete and beats_obj(cand_obj, prev_best["objective"])
         beats_parent = complete and accepts(result, parent, search, direction)
         beats_baseline = complete and baseline is not None and beats_obj(cand_obj, baseline["objective"])
-        midpoint = (
-            0.5 * (baseline["objective"] + prev_best["objective"])
-            if baseline is not None
-            else prev_best["objective"]
-        )
-        closes_half_gap = complete and beats_obj(cand_obj, midpoint)
 
         if complete:
             if current:
                 if not active_non_seed:
                     accepted = beats_parent or beats_baseline
-                elif len(active_non_seed) < search.island_top_k:
-                    accepted = beats_parent or closes_half_gap
                 else:
-                    kth = active_non_seed[search.island_top_k - 1]
-                    accepted = beats_parent or (closes_half_gap and beats_obj(cand_obj, kth["objective"]))
+                    accepted = beats_parent or improves_best
             else:
                 # Never discard a strong late-finishing candidate after a concurrent reset.
                 accepted = improves_best
@@ -101,7 +92,7 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
                 prune_island(conn, job["island"], job_id, direction)
         reset_info = None
         if search.reset_every and completed % search.reset_every == 0:
-            reset_info = reset_weakest(conn, job_id, direction)
+            reset_info = reset_weakest(conn, job_id, direction, preserve_charters=bool(search.island_charters))
         best_row = conn.execute(
             f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
         ).fetchone()

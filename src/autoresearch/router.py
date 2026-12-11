@@ -67,13 +67,26 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
     if charter:
         lines.extend(["", "## Island direction", "", charter,
                       "Stay faithful to this island's research direction so the population maintains genuinely "
-                      "distinct solution families across islands."])
+                      "distinct solution families across islands. Final cross-family ensembling is handled "
+                      "separately by the engine across islands, so prioritize deepening this island's own "
+                      "paradigm (higher data coverage, stronger features/priors, better target or regularization) "
+                      "instead of bolting many unrelated sub-models onto one script."])
         if route.reason == "reset":
             lines.append(
-                "This island was just reset from another island's champion as a starting seed. "
-                "Do not keep cloning the donor's paradigm; rebuild or adapt the solution toward "
-                "this island's own direction above so the population regains distinct model families."
+                "This island was just reset to restart cleanly under its own direction above. "
+                "Use Experiment memory as benchmark context, and build a fresh, strong implementation "
+                "for this island's paradigm rather than cloning another island's stack."
             )
+    if route.reason == "stagnation":
+        lines.extend([
+            "",
+            "## Stagnation guidance",
+            "",
+            "Recent iterations on this island did not improve the island best. Avoid mechanically appending "
+            "yet another weak sub-model to an already complex stack. Consider simplifying or pruning low-impact "
+            "components to free compute budget for larger training coverage, stronger full-corpus priors, or a "
+            "structural change in features, target, or model architecture.",
+        ])
     lines.extend(["", "## Submission contract", "",
                   "Modify only workspace/solution.py and workspace/hypothesis.json.",
                   "You may replace the entire solution with a structurally different approach. "
@@ -113,8 +126,9 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         if partner_blend is not None:
             weight, gain = partner_blend
             blend_note = (f" An optimal convex residual blend ({weight:.0%} parent + {1.0 - weight:.0%} partner) "
-                          f"reduces OOF residual error by {gain:.5f}. Consider combining their distinct strengths "
-                          f"or ensembling both model families.")
+                          f"reduces OOF residual error by {gain:.5f}. Borrow the partner's strongest feature, "
+                          f"target, or data-representation ideas into this island's own family rather than "
+                          f"blindly stacking many full model families inside one script.")
         lines.extend(["", "## Complementary program", "",
                       f"Program {route.partner_id} has complementary validation residuals.{blend_note}",
                       "```python", partner_source.rstrip(), "```"])
