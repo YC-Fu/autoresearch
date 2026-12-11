@@ -61,7 +61,8 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
                  charter: str | None = None, island_archive: list[dict] | None = None,
                  partner_blend: tuple[float, float] | None = None,
-                 has_check_script: bool = False) -> str:
+                 has_check_script: bool = False,
+                 other_islands: list[dict] | None = None) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
              f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
     if charter:
@@ -77,6 +78,28 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                 "Use Experiment memory as benchmark context, and build a fresh, strong implementation "
                 "for this island's paradigm rather than cloning another island's stack."
             )
+    elif other_islands:
+        lines.extend(["", "## Other islands' active approaches", "",
+                      json.dumps(other_islands, ensure_ascii=False)])
+        if route.reason in {"cold_start", "reset"}:
+            lines.append(
+                "The sibling islands above are already pursuing these directions. Autonomously design a "
+                "structurally distinct modeling paradigm, representation, or target formulation for this "
+                "island rather than duplicating an existing island. Final cross-island ensembling is handled "
+                "separately by the engine, so build a focused, deep implementation for your chosen paradigm."
+            )
+        else:
+            lines.append(
+                "Maintain a distinct solution family on this island relative to the sibling islands above. "
+                "Final cross-island ensembling is handled separately by the engine across islands, so "
+                "prioritize deepening this island's own paradigm (higher data coverage, stronger features, "
+                "better target or regularization) instead of bolting many unrelated sub-models onto one script."
+            )
+    elif route.reason in {"cold_start", "reset"}:
+        lines.extend(["", "## Island direction", "",
+                      "Autonomously choose a strong, clean modeling paradigm for this island. Other islands will "
+                      "select distinct paradigms relative to yours, and final cross-island ensembling is handled "
+                      "separately by the engine across islands."])
     if route.reason == "stagnation":
         lines.extend([
             "",
@@ -251,6 +274,44 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
             ]
             memory = {"island_recent": island_recent, "global_confirmed": global_confirmed}
 
+        other_islands: list[dict] = []
+        if search.islands > 1:
+            for sib in islands:
+                if sib["id"] == island_id:
+                    continue
+                sib_non_base = [p for p in population(conn, sib, direction) if p["job_id"] is not None]
+                if sib_non_base:
+                    top = sib_non_base[0]
+                    belief = conn.execute(
+                        "SELECT axis, hypothesis FROM beliefs WHERE job_id=?", (top["job_id"],)
+                    ).fetchone()
+                    if belief is not None:
+                        other_islands.append({
+                            "island": sib["id"],
+                            "primary_metric": round(float(top["primary_metric"]), 6),
+                            "axis": belief["axis"],
+                            "hypothesis": _summarize_text(belief["hypothesis"], 220),
+                        })
+                        continue
+                inflight_job = conn.execute(
+                    """SELECT hypothesis FROM jobs
+                       WHERE island=? AND hypothesis IS NOT NULL
+                       ORDER BY id DESC LIMIT 1""",
+                    (sib["id"],),
+                ).fetchone()
+                if inflight_job is not None:
+                    try:
+                        hyp = json.loads(inflight_job["hypothesis"])
+                    except json.JSONDecodeError:
+                        hyp = {}
+                    if isinstance(hyp, dict) and hyp.get("hypothesis"):
+                        other_islands.append({
+                            "island": sib["id"],
+                            "status": "in_flight",
+                            "axis": hyp.get("axis", ""),
+                            "hypothesis": _summarize_text(hyp.get("hypothesis"), 220),
+                        })
+
     diagnostics = None
     if ablation.enable_feedback and parent["diagnostics_path"]:
         diagnostics = json.loads((store.root / parent["diagnostics_path"]).read_text())
@@ -260,5 +321,6 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
         partner_source=partner_source, ablation=ablation, charter=charter,
         island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
+        other_islands=other_islands,
     )
     return route, parent["solution_path"], brief

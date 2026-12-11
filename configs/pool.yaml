@@ -5,7 +5,3 @@ search:
   max_pending_jobs: 4
   max_evaluations: 20
   reset_every: 20
-  island_charters:
-    - "Gradient-boosted tree family (LightGBM / XGBoost / HistGradientBoosting) with domain trajectory kinematics, origin/stand/driver priors, and full-corpus training."
-    - "Spatial trajectory retrieval and non-parametric estimation (cKDTree / BallTree prefix similarity, destination clustering, kernel-weighted historical route priors, or retrieval-augmented predictors)."
-    - "Alternative target/loss and model families (probabilistic remaining-time or destination-mixture expectations, regularized linear/spline/MLP models, or multi-head specialized predictors for short vs long prefixes)."

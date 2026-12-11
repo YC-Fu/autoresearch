@@ -82,9 +82,9 @@ def test_reset_and_residual_complementarity(tmp_path, direction):
         assert weakest["seed_id"] == candidates[0]["id"]
         assert [row["id"] for row in population(conn, weakest, direction)] == [candidates[0]["id"]]
 
-        # With preserve_charters=True, reset restarts cleanly from baseline instead of cloning donor code.
+        # With clean_restart=True, reset restarts cleanly from baseline instead of cloning donor code.
         baseline_id = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()["id"]
-        payload = reset_weakest(conn, job, direction, preserve_charters=True)
+        payload = reset_weakest(conn, job, direction, clean_restart=True)
         assert payload["clean_restart"] is True
         assert payload["seed_id"] == baseline_id
         restarted = conn.execute("SELECT * FROM islands WHERE id=?", (payload["island"],)).fetchone()

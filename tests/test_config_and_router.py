@@ -162,11 +162,11 @@ def test_config_invalid_and_presets(tmp_path):
     assert config.task == "pkdd15_taxi"
     assert (config.search.num_samplers, config.search.num_evaluators, config.search.max_pending_jobs) == (2, 2, 2)
     pool = load_config(ROOT / "configs/pool.yaml", tmp_path / ".env")
-    assert len(pool.search.island_charters) == pool.search.islands == 3
+    assert pool.search.islands == 3 and pool.search.island_charters == ()
     pool4 = load_config(ROOT / "configs/pool4_50.yaml", tmp_path / ".env")
     assert (pool4.search.islands, pool4.search.num_samplers, pool4.search.num_evaluators,
             pool4.search.max_evaluations, pool4.search.reset_every) == (4, 4, 4, 50, 25)
-    assert len(pool4.search.island_charters) == 4
+    assert pool4.search.island_charters == ()
     assert load_config(ROOT / "configs/ablation_single_island.yaml", tmp_path / ".env").search.islands == 1
     for axis in ("memory", "feedback", "planning"):
         config = load_config(ROOT / f"configs/ablation_no_{axis}.yaml", tmp_path / ".env")
@@ -338,7 +338,8 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     assert route_a.reason == "crossover"
     assert '"axis": "baseline"' not in brief_a
     # global_confirmed should put best objective (0.42, delta=-0.005) ahead of larger early jump (0.44, delta=-0.16)
-    assert brief_a.index('"best_gbt"') < brief_a.index('"retrieval"')
+    mem_section = brief_a.split("## Experiment memory", 1)[1]
+    assert mem_section.index('"best_gbt"') < mem_section.index('"retrieval"')
 
     # Mark job_a done and a routine job in between so consecutive-crossover guard clears; same (p0, p1) must NOT repeat
     with store.connection(write=True) as conn:
@@ -396,6 +397,44 @@ def test_memory_truncation_and_reset_charter_guidance(tmp_path):
     )
     assert "## Stagnation guidance" in stag_brief
     assert "Final cross-family ensembling" in stag_brief
+
+
+def test_autonomous_sibling_visibility_during_staggered_cold_start(tmp_path):
+    task = load_task("pkdd15_taxi")
+    store = Store(tmp_path / "state.db")
+    store.initialize(**task.metadata())
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline/solution.py").write_text("# base\n")
+
+    # Reserve I0 in staggered cold-start mode; I1 must wait until I0 writes its hypothesis.
+    state0, job0 = store.reserve(10, 10, islands=3, stagger_cold_start=True)
+    assert state0 == "reserved"
+    assert store.reserve(10, 10, islands=3, stagger_cold_start=True) == ("wait", None)
+
+    search = SearchConfig(islands=3)
+    route0, _, brief0 = choose_route(store, job0, search, AblationConfig(enable_feedback=False), task, None)
+    assert route0.island == 0 and route0.reason == "cold_start"
+    assert "Autonomously choose a strong, clean modeling paradigm" in brief0
+
+    store.enqueue(
+        job0,
+        {"island": 0, "generation": 0, "parent_id": 1, "partner_id": None, "tier": "strong", "reason": "cold_start"},
+        "baseline/solution.py",
+        {"axis": "tree_family", "hypothesis": "Gradient boosted tree over spatial features",
+         "last_round_diagnosis": "baseline", "expected_slice_impact": "all"},
+        {"input_tokens": 10, "output_tokens": 10, "cost_usd": 0.0, "simulated": True},
+        None,
+    )
+    # Once I0 is enqueued (still pending, not yet evaluated), I1 can reserve and sees I0's approach!
+    state1, job1 = store.reserve(10, 10, islands=3, stagger_cold_start=True)
+    assert state1 == "reserved"
+    route1, _, brief1 = choose_route(store, job1, search, AblationConfig(enable_feedback=False), task, None)
+    assert route1.island == 1 and route1.reason == "cold_start"
+    assert "## Other islands' active approaches" in brief1
+    assert '"axis": "tree_family"' in brief1
+    assert '"status": "in_flight"' in brief1
+    assert "structurally distinct modeling paradigm" in brief1
 
 
 @pytest.mark.parametrize("name", ["../pkdd15_taxi", "/pkdd15_taxi", "pkdd15.taxi", "PKDD15", "", None])

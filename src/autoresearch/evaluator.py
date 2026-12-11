@@ -92,7 +92,7 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
                 prune_island(conn, job["island"], job_id, direction)
         reset_info = None
         if search.reset_every and completed % search.reset_every == 0:
-            reset_info = reset_weakest(conn, job_id, direction, preserve_charters=bool(search.island_charters))
+            reset_info = reset_weakest(conn, job_id, direction, clean_restart=True)
         best_row = conn.execute(
             f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
         ).fetchone()

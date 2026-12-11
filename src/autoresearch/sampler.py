@@ -40,7 +40,10 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         with changed:
             if stop.is_set():
                 return
-            state, job_id = store.reserve(search.max_evaluations, search.max_pending_jobs, islands=search.islands)
+            state, job_id = store.reserve(
+                search.max_evaluations, search.max_pending_jobs, islands=search.islands,
+                stagger_cold_start=(search.islands > 1 and not search.island_charters),
+            )
             if state == "exhausted":
                 return
             if state in {"full", "wait"}:

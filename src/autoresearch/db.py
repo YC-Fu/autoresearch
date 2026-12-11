@@ -156,7 +156,8 @@ class Store:
                 return champions
             return [self.winner()]
 
-    def reserve(self, total: int, pending_limit: int, *, islands: int | None = None) -> tuple[str, int | None]:
+    def reserve(self, total: int, pending_limit: int, *, islands: int | None = None,
+                stagger_cold_start: bool = False) -> tuple[str, int | None]:
         with self.connection(write=True) as conn:
             count, queued = conn.execute(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) FROM jobs"
@@ -186,6 +187,13 @@ class Store:
             cold_idle = [row["id"] for row in island_rows
                          if row["last_status"] is None and inflight.get(row["id"], 0) == 0]
             if cold_idle:
+                if stagger_cold_start:
+                    cold_preparing = conn.execute(
+                        """SELECT COUNT(*) FROM jobs j JOIN islands i ON i.id = j.island
+                           WHERE j.state='preparing' AND i.last_status IS NULL"""
+                    ).fetchone()[0]
+                    if cold_preparing > 0:
+                        return "wait", None
                 chosen = cold_idle[0]
             else:
                 ready_idle = [row["id"] for row in island_rows
@@ -296,7 +304,7 @@ def trim_island_top_k(conn: sqlite3.Connection, island_id: int, generation: int,
 
 
 def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *,
-                  preserve_charters: bool = False) -> dict | None:
+                  clean_restart: bool = False) -> dict | None:
     islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
     if len(islands) < 2:
         return None
@@ -306,12 +314,12 @@ def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *
     _, weakest = ranked[-1]
     generation = weakest["generation"] + 1
     seed_id = strongest["id"]
-    clean_restart = False
-    if preserve_charters:
+    did_clean_restart = False
+    if clean_restart:
         baseline = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()
         if baseline is not None:
             seed_id = baseline["id"]
-            clean_restart = True
+            did_clean_restart = True
     conn.execute(
         """UPDATE islands SET generation=generation+1, seed_id=?, stagnation=0,
         last_status='reset' WHERE id=?""",
@@ -319,7 +327,7 @@ def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *
     )
     payload = {"island": weakest["id"], "source_island": source["id"],
                "seed_id": seed_id, "donor_id": strongest["id"],
-               "generation": generation, "clean_restart": clean_restart}
+               "generation": generation, "clean_restart": did_clean_restart}
     event(conn, "island_reset", payload, job_id)
     return payload
 
