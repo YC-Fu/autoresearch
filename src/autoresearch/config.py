@@ -11,6 +11,7 @@ from autoresearch.task import validate_task_name
 
 
 ROOT = Path(__file__).resolve().parents[2]
+ROUTING_MODES = ("standard", "fast_first", "fast_only")
 
 
 def load_env(path: Path) -> None:
@@ -89,6 +90,8 @@ class SearchConfig:
     sampling_temperature: float = 0.015
     complementarity_gain: float = 0.002
     island_charters: tuple[str, ...] = ()
+    routing_mode: str = "standard"
+    strong_cooldown: int = 4
 
     def __post_init__(self) -> None:
         from math import isfinite
@@ -99,13 +102,15 @@ class SearchConfig:
             not isinstance(item, str) or not item.strip() for item in self.island_charters
         ):
             raise ValueError("Invalid island_charters: expected sequence of non-empty strings")
+        if self.routing_mode not in ROUTING_MODES:
+            raise ValueError(f"Invalid routing_mode: expected one of {', '.join(ROUTING_MODES)}")
 
         for field in fields(self):
-            if field.name == "island_charters":
+            if field.name in {"island_charters", "routing_mode"}:
                 continue
             value = getattr(self, field.name)
             if field.type == "int":
-                minimum = 0 if field.name in {"reset_every", "prune_every"} else 1
+                minimum = 0 if field.name in {"reset_every", "prune_every", "strong_cooldown"} else 1
                 if type(value) is not int or value < minimum:
                     raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
             elif field.name == "sampling_temperature":

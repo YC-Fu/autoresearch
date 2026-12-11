@@ -12,7 +12,16 @@ from autoresearch.db import Store
 from autoresearch.evaluator import build_stage1_pruner
 from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
-from autoresearch.router import Route, accepts, choose_route, model_route, objective, render_brief
+from autoresearch.router import (
+    Route,
+    accepts,
+    choose_route,
+    effective_routing_mode,
+    model_route,
+    objective,
+    render_brief,
+    uses_strong_model,
+)
 from autoresearch.task import load_task
 
 
@@ -155,6 +164,11 @@ def test_config_invalid_and_presets(tmp_path):
         SearchConfig(islands=3, island_charters=("only one",))
     with pytest.raises(ValueError, match="island_charters"):
         SearchConfig(islands=1, island_charters=("  ",))
+    with pytest.raises(ValueError, match="routing_mode"):
+        SearchConfig(routing_mode="turbo")
+    with pytest.raises(ValueError, match="strong_cooldown"):
+        SearchConfig(strong_cooldown=-1)
+    assert SearchConfig(strong_cooldown=0).strong_cooldown == 0
     with pytest.raises(ValueError, match="enable_memory"):
         AblationConfig(enable_memory="false")
 
@@ -182,7 +196,7 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     new = deepcopy(old)
     new["search"].update(max_evaluations=50, num_evaluators=3)
     validate_extension(old, new)
-    for key, value in (("islands", 2), ("stagnation_threshold", 4)):
+    for key, value in (("islands", 2), ("stagnation_threshold", 4), ("routing_mode", "fast_first")):
         invalid = deepcopy(new)
         invalid["search"][key] = value
         with pytest.raises(ValueError, match="Only max_evaluations"):
@@ -205,10 +219,45 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     ("evaluated", 0, 5, ("strong", "crossover")),
     ("evaluated", 0, None, ("fast", "routine")),
 ])
-def test_model_routes(status, stagnation, partner, expected):
+def test_model_routes_standard(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
-    assert model_route(island, partner, SearchConfig(), AblationConfig()) == expected
-    assert model_route(island, partner, SearchConfig(), AblationConfig(strong_model_escalation=False)) == ("fast", "fast_only")
+    assert model_route(island, partner, SearchConfig(routing_mode="standard"), AblationConfig()) == expected
+
+
+@pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
+    (None, 0, None, ("strong", "cold_start")),
+    ("reset", 0, None, ("strong", "reset")),
+    ("stage1_pruned", 1, None, ("fast", "routine")),
+    ("prune", 1, 5, ("fast", "crossover")),
+    ("evaluated", 0, 5, ("fast", "crossover")),
+    ("evaluated", 2, None, ("fast", "routine")),
+    ("evaluated", 3, None, ("strong", "stagnation")),
+    ("evaluated", 3, 5, ("strong", "stagnation")),
+    ("evaluated", 4, None, ("fast", "routine")),
+    ("evaluated", 5, 5, ("fast", "crossover")),
+    ("evaluated", 7, None, ("fast", "routine")),
+    ("evaluated", 8, None, ("strong", "stagnation")),
+])
+def test_model_routes_fast_first_and_fast_only(status, stagnation, partner, expected):
+    island = {"last_status": status, "stagnation": stagnation}
+    fast_first = SearchConfig(routing_mode="fast_first", stagnation_threshold=3, strong_cooldown=4)
+    assert model_route(island, partner, fast_first, AblationConfig()) == expected
+
+    # fast_only via routing_mode or strong_model_escalation=False pins tier to fast while keeping real reason
+    expected_fast_only = ("fast", expected[1])
+    fast_only = SearchConfig(routing_mode="fast_only", stagnation_threshold=3, strong_cooldown=4)
+    assert model_route(island, partner, fast_only, AblationConfig()) == expected_fast_only
+    assert model_route(island, partner, fast_first, AblationConfig(strong_model_escalation=False)) == expected_fast_only
+
+    assert effective_routing_mode(fast_first, AblationConfig()) == "fast_first"
+    assert effective_routing_mode(fast_first, AblationConfig(strong_model_escalation=False)) == "fast_only"
+    assert uses_strong_model(fast_first, AblationConfig()) is True
+    assert uses_strong_model(fast_only, AblationConfig()) is False
+    assert uses_strong_model(SearchConfig(), AblationConfig(strong_model_escalation=False)) is False
+
+    # Zero cooldown escalates every stagnant round in fast_first
+    no_cooldown = SearchConfig(routing_mode="fast_first", stagnation_threshold=3, strong_cooldown=0)
+    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown, AblationConfig()) == ("strong", "stagnation")
 
 
 def test_ablation_removes_blocks():
@@ -332,10 +381,18 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
 
     search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002)
     _, job_a = store.reserve(20, 20, islands=2)
+    route_fast_xover, _, _ = choose_route(
+        store, job_a, replace(search, routing_mode="fast_first"), AblationConfig(enable_feedback=False), task, None,
+    )
+    assert route_fast_xover.parent_id == p0
+    assert route_fast_xover.partner_id == p1
+    assert route_fast_xover.tier == "fast" and route_fast_xover.reason == "crossover"
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET partner_id=NULL, tier=NULL, reason=NULL WHERE id=?", (job_a,))
     route_a, _, brief_a = choose_route(store, job_a, search, AblationConfig(enable_feedback=False), task, None)
     assert route_a.parent_id == p0
     assert route_a.partner_id == p1
-    assert route_a.reason == "crossover"
+    assert route_a.tier == "strong" and route_a.reason == "crossover"
     assert '"axis": "baseline"' not in brief_a
     # global_confirmed should put best objective (0.42, delta=-0.005) ahead of larger early jump (0.44, delta=-0.16)
     mem_section = brief_a.split("## Experiment memory", 1)[1]

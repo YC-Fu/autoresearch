@@ -189,3 +189,104 @@ def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared, mo
         assert any(j["status"] == "evaluated" for j in jobs[1:])
         belief0 = conn.execute("SELECT axis FROM beliefs WHERE job_id=1").fetchone()
         assert belief0["axis"] == "proposal_adapter"
+
+
+def test_fast_first_and_fast_only_routing_modes_end_to_end(tmp_path, monkeypatch):
+    registry = tmp_path / "tasks"
+    task_dir = registry / "routing_example"
+    (task_dir / "baseline").mkdir(parents=True)
+    monkeypatch.setattr(tasks, "__file__", str(registry / "__init__.py"))
+    monkeypatch.setattr(tasks, "__path__", [str(registry)])
+    (task_dir / "baseline/solution.py").write_text("SCORE = 0.5\n")
+    (task_dir / "program.md").write_text("# Routing mode test\n")
+    (task_dir / "__init__.py").write_text('''
+import json
+import numpy as np
+
+metric_name = "ACC"
+direction = "maximize"
+
+def load_validation(prepared_dir):
+    return np.load(prepared_dir / "labels.npy", allow_pickle=False)
+
+def score(solution):
+    return float(solution.read_text().split("=")[1])
+
+def evaluate(solution, data, output_dir, *, prune_stage1=None, **kwargs):
+    value = score(solution)
+    output_dir.mkdir(exist_ok=True)
+    report = {"primary_metric": value, "mean_metric": value, "fold_std": 0.0, "fold_metrics": [value]}
+    (output_dir / "diagnostics.json").write_text(json.dumps(report))
+    np.save(output_dir / "oof_preds.npy", np.full_like(data, value), allow_pickle=False)
+    return {"status": "evaluated", **report}
+
+def smoke_test(solution, sample_dir, **kwargs):
+    assert 0 <= score(solution) <= 1
+
+def compute_residuals(data, predictions):
+    return predictions - data
+
+def final_test(solution, prepared_dir, output_dir, **kwargs):
+    return {"primary_metric": score(solution)}
+
+def mock_proposal(code, brief, round_id):
+    hypothesis = {"hypothesis": f"attempt {round_id}", "axis": "tune",
+                  "expected_slice_impact": "all", "last_round_diagnosis": "none"}
+    # Round 1 beats baseline (0.6), all subsequent rounds stagnate (0.55) to exercise cooldown
+    val = 0.6 if round_id == 1 else 0.55
+    return f"SCORE = {val}\\n", hypothesis
+''')
+    data, sample = tmp_path / "data", tmp_path / "sample"
+    data.mkdir()
+    sample.mkdir()
+    np.save(data / "labels.npy", [0.0, 1.0], allow_pickle=False)
+
+    base_cfg = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    # 1 island, stagnation_threshold=2, strong_cooldown=2, 8 evals:
+    # R1: cold_start (strong, improves best -> stag=0)
+    # R2: routine (fast, stag->1)
+    # R3: routine (fast, stag->2)
+    # R4: stagnation (strong, stag->3)
+    # R5: routine (fast cooldown 1, stag->4)
+    # R6: routine (fast cooldown 2, stag->5)
+    # R7: stagnation (strong, stag->6)
+    # R8: routine (fast cooldown 1, stag->7)
+    fast_first_cfg = replace(
+        base_cfg,
+        task="routing_example",
+        search=replace(
+            base_cfg.search,
+            islands=1,
+            max_evaluations=8,
+            reset_every=0,
+            stagnation_threshold=2,
+            routing_mode="fast_first",
+            strong_cooldown=2,
+        ),
+        execution=replace(base_cfg.execution, prepared_dir=str(data), sample_dir=str(sample)),
+    )
+    run_ff = tmp_path / "fast_first"
+    run_campaign(fast_first_cfg, run_ff)
+    assert "routing=fast_first" in (run_ff / "campaign.log").read_text()
+    with Store(run_ff / "state.db").connection() as conn:
+        routes = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
+    assert routes == [
+        ("strong", "cold_start"),
+        ("fast", "routine"),
+        ("fast", "routine"),
+        ("strong", "stagnation"),
+        ("fast", "routine"),
+        ("fast", "routine"),
+        ("strong", "stagnation"),
+        ("fast", "routine"),
+    ]
+
+    # Same setup in fast_only never calls strong and preserves real reasons
+    fast_only_cfg = replace(fast_first_cfg, search=replace(fast_first_cfg.search, routing_mode="fast_only"))
+    run_fo = tmp_path / "fast_only"
+    run_campaign(fast_only_cfg, run_fo)
+    assert "routing=fast_only" in (run_fo / "campaign.log").read_text()
+    with Store(run_fo / "state.db").connection() as conn:
+        routes_fo = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
+    assert all(tier == "fast" for tier, _ in routes_fo)
+    assert [reason for _, reason in routes_fo] == [reason for _, reason in routes]

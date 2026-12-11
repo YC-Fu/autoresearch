@@ -22,19 +22,46 @@ class Route:
     reason: str
 
 
-def model_route(island, partner_id: int | None, search: SearchConfig, ablation: AblationConfig) -> tuple[str, str]:
+def effective_routing_mode(search: SearchConfig, ablation: AblationConfig) -> str:
     if not ablation.strong_model_escalation:
-        return "fast", "fast_only"
+        return "fast_only"
+    return search.routing_mode
+
+
+def uses_strong_model(search: SearchConfig, ablation: AblationConfig) -> bool:
+    return effective_routing_mode(search, ablation) != "fast_only"
+
+
+def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
+    if stagnation < search.stagnation_threshold:
+        return False
+    return (stagnation - search.stagnation_threshold) % (search.strong_cooldown + 1) == 0
+
+
+def model_route(island, partner_id: int | None, search: SearchConfig, ablation: AblationConfig) -> tuple[str, str]:
+    mode = effective_routing_mode(search, ablation)
+    if mode == "standard":
+        if island["last_status"] is None:
+            return "strong", "cold_start"
+        if island["last_status"] == "reset":
+            return "strong", "reset"
+        if island["last_status"] in {"stage1_pruned", "prune"}:
+            return "strong", "prune"
+        if island["stagnation"] >= search.stagnation_threshold:
+            return "strong", "stagnation"
+        if partner_id is not None:
+            return "strong", "crossover"
+        return "fast", "routine"
+
+    escalate_tier = "strong" if mode == "fast_first" else "fast"
     if island["last_status"] is None:
-        return "strong", "cold_start"
+        return escalate_tier, "cold_start"
     if island["last_status"] == "reset":
-        return "strong", "reset"
-    if island["last_status"] in {"stage1_pruned", "prune"}:
-        return "strong", "prune"
-    if island["stagnation"] >= search.stagnation_threshold:
-        return "strong", "stagnation"
+        return escalate_tier, "reset"
+    if _stagnation_due(island["stagnation"], search):
+        return escalate_tier, "stagnation"
     if partner_id is not None:
-        return "strong", "crossover"
+        return "fast", "crossover"
     return "fast", "routine"
 
 

@@ -11,12 +11,12 @@ from pathlib import Path
 from threading import Condition, Event
 
 from autoresearch.agent_adapter import MockAgentAdapter, PiAgentAdapter
-from autoresearch.config import Config, ROOT, load_config
+from autoresearch.config import Config, ROOT, ROUTING_MODES, load_config
 from autoresearch.db import Store
 from autoresearch.evaluator import consume
 from autoresearch.log import emit
 from autoresearch.manifest import MANIFEST_VERSION, input_hashes, read_manifest, validate_extension
-from autoresearch.router import objective
+from autoresearch.router import effective_routing_mode, objective, uses_strong_model
 from autoresearch.sampler import produce
 from autoresearch.task import load_task
 
@@ -37,7 +37,7 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
         if execution.adapter == "pi":
             adapter = PiAgentAdapter()
             adapter.validate_endpoint(config.models.fast)
-            if config.ablation.strong_model_escalation:
+            if uses_strong_model(config.search, config.ablation):
                 adapter.validate_endpoint(config.models.strong)
         else:
             if task.mock_proposal is None:
@@ -77,9 +77,10 @@ def run_campaign(config: Config, run: Path, *, crash_rounds: tuple[int, ...] = (
         scratch.mkdir()
         data = task.load_validation(prepared)
         try:
+            mode = effective_routing_mode(config.search, config.ablation)
             emit(
                 run,
-                f"START exp={run.name} task={task.name} adapter={execution.adapter} "
+                f"START exp={run.name} task={task.name} adapter={execution.adapter} routing={mode} "
                 f"islands={config.search.islands} evals={config.search.max_evaluations} "
                 f"fast={config.models.fast.model_id} strong={config.models.strong.model_id}",
             )
@@ -158,6 +159,7 @@ def main() -> None:
     parser.add_argument("--sample-dir")
     parser.add_argument("--runs-dir")
     parser.add_argument("--max-evaluations", type=int)
+    parser.add_argument("--routing-mode", choices=ROUTING_MODES)
     parser.add_argument("--extend", action="store_true",
                         help="Extend an existing campaign's evaluation budget and worker counts")
     parser.add_argument("--mock-crash-round", action="append", type=int, default=[])
@@ -168,8 +170,13 @@ def main() -> None:
     overrides = {key: getattr(args, key) for key in ("adapter", "prepared_dir", "sample_dir", "runs_dir")
                  if getattr(args, key) is not None}
     config = replace(config, execution=replace(config.execution, **overrides))
+    search_overrides = {}
     if args.max_evaluations is not None:
-        config = replace(config, search=replace(config.search, max_evaluations=args.max_evaluations))
+        search_overrides["max_evaluations"] = args.max_evaluations
+    if args.routing_mode is not None:
+        search_overrides["routing_mode"] = args.routing_mode
+    if search_overrides:
+        config = replace(config, search=replace(config.search, **search_overrides))
     if any(round_id < 1 for round_id in args.mock_crash_round) or (args.mock_crash_round and config.execution.adapter != "mock"):
         parser.error("--mock-crash-round requires positive round IDs and the mock adapter")
     run = Path(config.execution.runs_dir) / args.exp_id

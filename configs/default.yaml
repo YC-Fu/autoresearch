@@ -32,6 +32,8 @@ search:
   sampling_temperature: 0.015
   complementarity_gain: 0.002
   island_charters: []
+  routing_mode: standard
+  strong_cooldown: 4
 ablation:
   enable_memory: true
   enable_feedback: true

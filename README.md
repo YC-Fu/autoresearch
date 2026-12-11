@@ -27,10 +27,15 @@ uv run python scripts/analyze.py runs/demo
 - **岛内 Top-K 与严格准入**：候选需严格优于父代或刷新岛内最优才记为保留（冷启动首轮破冰除外），每座岛维持最多 `island_top_k` 个活跃非种子程序；并发重置后延迟完成的强候选若优于新代最优，直接并入当前代而不丢弃。弱岛重置默认从基线干净重启并参考其他岛活跃方向，避免跨岛代码克隆。
 - **跨岛融合互补**：按残差凸组合最优 OOF 增益（`complementarity_gain`）匹配跨岛伙伴，在简报中给出最优融合权重与预期误差降幅。
 - **动态首折级联剪枝**：常规微调按父代首折分数收紧剪枝门槛，冷启动与结构探索按基线与父代中较宽松者留出探索空间。
+- **可选模型路由模式（`search.routing_mode` / `--routing-mode`）**：
+  - `standard`（默认）：强模型负责冷启动、重置、剪枝后恢复、停滞与跨岛交叉，快速模型负责常规迭代；
+  - `fast_first`（FunSearch 风格高通量探索）：快速模型承担常规探索、跨岛交叉和停滞冷却期（约 85%–90%+ 评估），强模型仅负责冷启动、弱岛重置及带冷却期的低频停滞破局（单次强模型停滞破局未创新高后自动退回快速模型 `strong_cooldown` 轮，默认 4 轮）；
+  - `fast_only`：全程使用快速模型（等价于 `ablation.strong_model_escalation: false`，但仍完整保留冷启动分化、停滞引导、交叉去重与首折剪枝策略，且无需配置强模型端点）。
 - **并发与续跑扩展**：每座岛同一时刻最多保留 1 个在途任务，确保停滞计数和升档判断基于最新反馈；`configs/pool.yaml` 运行 3 岛 2 路采样与 3 路评估，`configs/pool4_50.yaml` 运行 4 岛 4 路采样与 4 路评估（50 轮）。已完成实验可在任务、数据和搜索策略不变时用 `--extend` 扩大 `max_evaluations` 或调整并发线程数；交付时支持 `--ensemble` 按各岛冠军的折外残差凸组合融合输出 `submission.csv`。
 
 ```bash
 uv run python -m autoresearch.main --config configs/pool4_50.yaml --exp-id pool4-50 --adapter pi
+uv run python -m autoresearch.main --config configs/pool4_50.yaml --routing-mode fast_first --exp-id pool4-fast --adapter pi
 uv run python -m autoresearch.main --config configs/ablation_no_feedback.yaml --exp-id no-feedback
 uv run python scripts/analyze.py runs/demo runs/pool4-50 runs/no-feedback
 uv run pytest -n auto
