@@ -42,6 +42,8 @@ def capture_sandbox(path: Path, parent: Path, frozen: dict[str, str], output: Pa
     found = set()
     for entry in path.rglob("*"):
         name = entry.relative_to(path).as_posix()
+        if "__pycache__" in entry.parts or entry.suffix == ".pyc":
+            continue
         if entry.is_symlink() or not ((entry.is_dir() and name in allowed_dirs)
                                       or (entry.is_file() and name in allowed_files)):
             raise ValueError(f"Sandbox file is outside the allowlist: {name}")
