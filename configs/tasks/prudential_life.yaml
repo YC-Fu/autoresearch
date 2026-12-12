@@ -1,10 +1,5 @@
-extends: ../default.yaml
-task: prudential_life
-search:
-  stage1_margin: 0.08
-  sampling_temperature: 0.01
-execution:
-  timeout_s: 300
-  smoke_timeout_s: 60
-  prepared_dir: data/prudential/prepared
-  sample_dir: data/prudential/sample
+prepared_dir: data/prudential/prepared
+sample_dir: data/prudential/sample
+timeout_s: 300
+stage1_margin: 0.08
+sampling_temperature: 0.01

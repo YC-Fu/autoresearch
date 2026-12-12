@@ -330,12 +330,3 @@ def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *
                "generation": generation, "clean_restart": did_clean_restart}
     event(conn, "island_reset", payload, job_id)
     return payload
-
-
-def prune_island(conn: sqlite3.Connection, island_id: int, job_id: int, direction: Direction) -> None:
-    island = conn.execute("SELECT * FROM islands WHERE id=?", (island_id,)).fetchone()
-    programs = [program for program in population(conn, island, direction) if program["id"] != island["seed_id"]]
-    removed = [program["id"] for program in programs[(len(programs) + 1) // 2:]]
-    conn.executemany("UPDATE programs SET active=0 WHERE id=?", [(pid,) for pid in removed])
-    conn.execute("UPDATE islands SET last_status='prune' WHERE id=?", (island_id,))
-    event(conn, "island_prune", {"island": island_id, "removed": removed}, job_id)

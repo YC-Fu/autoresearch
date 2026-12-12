@@ -70,11 +70,11 @@ def _fit_log_convex_weights(log_preds: np.ndarray, log_targets: np.ndarray) -> n
 
 
 def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, private_dir: Path,
-               timeout_s: float, use_docker: bool, docker_image: str) -> dict:
+               timeout_s: float) -> dict:
     train_path, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
     _, estimates, rss = run_candidate(
-        solution, None, test.iloc[:1], test, timeout_s=timeout_s, use_docker=use_docker,
-        docker_image=docker_image, scratch_dir=output, train_path=train_path,
+        solution, None, test.iloc[:1], test, timeout_s=timeout_s,
+        scratch_dir=output, train_path=train_path,
     )
     violations = int((estimates < elapsed_time(test)).sum())
     if violations:
@@ -87,7 +87,7 @@ def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, p
 
 
 def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *, raw_dir: Path,
-                        private_dir: Path, timeout_s: float, use_docker: bool, docker_image: str,
+                        private_dir: Path, timeout_s: float,
                         min_weight: float = 0.05) -> dict:
     if not candidates:
         raise ValueError("Ensemble final test requires at least one candidate")
@@ -122,8 +122,8 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     peak_rss = 0
     for member in kept:
         _, estimates, rss = run_candidate(
-            member["solution_path"], None, test.iloc[:1], test, timeout_s=timeout_s, use_docker=use_docker,
-            docker_image=docker_image, scratch_dir=output, train_path=train_path,
+            member["solution_path"], None, test.iloc[:1], test, timeout_s=timeout_s,
+            scratch_dir=output, train_path=train_path,
         )
         violations = int((estimates < min_elapsed).sum())
         if violations:

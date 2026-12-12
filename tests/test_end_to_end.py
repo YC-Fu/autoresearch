@@ -7,9 +7,19 @@ import pytest
 import tasks
 from PIL import Image
 
-from autoresearch.config import ROOT, load_config
+from autoresearch.agent_adapter import MockAgentAdapter
+from autoresearch.config import (
+    AblationConfig,
+    Config,
+    ExecutionConfig,
+    ModelsConfig,
+    SearchConfig,
+    build_config,
+    load_model_spec,
+)
 from autoresearch.db import Store
 from autoresearch.main import run_campaign
+from autoresearch.task import load_task
 from tasks.pkdd15_taxi.prepare_data import elapsed_time
 from scripts.analyze import analyze, campaign
 from scripts.final_test import final_test
@@ -17,19 +27,31 @@ from scripts.final_test import final_test
 
 def test_mock_campaigns_and_exports(tmp_path, prepared):
     data, sample, private = prepared
+    task = load_task("pkdd15_taxi")
     runs = []
     for name, workers, crashes in [("serial", 1, ()), ("parallel", 2, (3,))]:
-        config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-        config = replace(config, search=replace(config.search, max_evaluations=3, reset_every=2, prune_every=2,
-                                                num_samplers=workers, num_evaluators=workers, max_pending_jobs=workers),
-                         execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)))
+        config = build_config(
+            task="pkdd15_taxi",
+            flash_model="qwen4_35b_a3b",
+            pro_model="claude_opus_5_5",
+            routing_mode="standard",
+            islands=3,
+            num_agents=workers,
+            num_evaluators=workers,
+            max_evaluations=3,
+            reset_every=2,
+            prepared_dir=str(data),
+            sample_dir=str(sample),
+            env_path=tmp_path / ".env",
+        )
+        adapter = MockAgentAdapter(task.mock_proposal, crashes)
         run = tmp_path / name
-        summary = run_campaign(config, run, crash_rounds=crashes)
+        summary = run_campaign(config, run, adapter=adapter)
         assert summary["completed"] == 3
         assert summary["task"] == "pkdd15_taxi" and summary["direction"] == "minimize"
         assert summary["metric_name"] == "RMSLE"
         assert summary["winner_metric"] <= summary["baseline_metric"]
-        assert run_campaign(config, run, crash_rounds=crashes) == summary
+        assert run_campaign(config, run, adapter=adapter) == summary
         store = Store(run / "state.db")
         with store.connection() as conn:
             jobs = list(conn.execute("SELECT * FROM jobs ORDER BY id"))
@@ -146,10 +168,15 @@ def mock_proposal(code, brief, round_id):
     np.save(data / "labels.npy", [0.0, 1.0], allow_pickle=False)
     (sample / "examples").mkdir(parents=True)
     (sample / "examples/input.csv").write_text("value\n1\n")
-    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    config = replace(config, task="auc_example", search=replace(config.search, islands=1, max_evaluations=3),
-                     execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)))
-    summary = run_campaign(config, run)
+    config = Config(
+        task="auc_example",
+        models=ModelsConfig(flash=load_model_spec("qwen4_35b_a3b"), pro=load_model_spec("claude_opus_5_5")),
+        search=SearchConfig(islands=1, max_evaluations=3, num_agents=1, num_evaluators=1),
+        ablation=AblationConfig(),
+        execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
+    )
+    task = load_task("auc_example")
+    summary = run_campaign(config, run, adapter=MockAgentAdapter(task.mock_proposal))
     assert summary["baseline_metric"] == 0.7
     assert summary["winner_metric"] == 0.9
     result = campaign(run)
@@ -160,16 +187,22 @@ def mock_proposal(code, brief, round_id):
     assert "验证指标为 AUC（越高越好）" in (analyze([run]) / "summary.md").read_text()
 
 
-def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared, monkeypatch):
-    from autoresearch.agent_adapter import MockAgentAdapter
-    from autoresearch import main as main_mod
-
+def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared):
     data, sample, _ = prepared
-    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    config = replace(
-        config,
-        search=replace(config.search, islands=2, max_evaluations=3, reset_every=0),
-        execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)),
+    task = load_task("pkdd15_taxi")
+    config = build_config(
+        task="pkdd15_taxi",
+        flash_model="qwen4_35b_a3b",
+        pro_model="claude_opus_5_5",
+        routing_mode="standard",
+        islands=2,
+        num_agents=1,
+        num_evaluators=1,
+        max_evaluations=3,
+        reset_every=0,
+        prepared_dir=str(data),
+        sample_dir=str(sample),
+        env_path=tmp_path / ".env",
     )
 
     class FlakyMockAdapter(MockAgentAdapter):
@@ -178,9 +211,8 @@ def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared, mo
                 raise RuntimeError("Simulated 502 upstream gateway error")
             return super().propose(sandbox, model, round_id=round_id, trace_dir=trace_dir)
 
-    monkeypatch.setattr(main_mod, "MockAgentAdapter", FlakyMockAdapter)
     run = tmp_path / "resilient"
-    summary = run_campaign(config, run)
+    summary = run_campaign(config, run, adapter=FlakyMockAdapter(task.mock_proposal))
     assert summary["completed"] == 3
     store = Store(run / "state.db")
     with store.connection() as conn:
@@ -242,7 +274,9 @@ def mock_proposal(code, brief, round_id):
     sample.mkdir()
     np.save(data / "labels.npy", [0.0, 1.0], allow_pickle=False)
 
-    base_cfg = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    flash_model = load_model_spec("qwen4_35b_a3b")
+    pro_model = load_model_spec("claude_opus_5_5")
+    task = load_task("routing_example")
     # 1 island, stagnation_threshold=2, pro_cooldown=2, 8 evals:
     # R1: cold_start (pro, improves best -> stag=0)
     # R2: routine (flash, stag->1)
@@ -252,22 +286,24 @@ def mock_proposal(code, brief, round_id):
     # R6: routine (flash cooldown 2, stag->5)
     # R7: stagnation (pro, stag->6)
     # R8: routine (flash cooldown 1, stag->7)
-    flash_first_cfg = replace(
-        base_cfg,
+    flash_first_cfg = Config(
         task="routing_example",
-        search=replace(
-            base_cfg.search,
+        models=ModelsConfig(flash=flash_model, pro=pro_model),
+        search=SearchConfig(
             islands=1,
             max_evaluations=8,
+            num_agents=1,
+            num_evaluators=1,
             reset_every=0,
             stagnation_threshold=2,
             routing_mode="flash_first",
             pro_cooldown=2,
         ),
-        execution=replace(base_cfg.execution, prepared_dir=str(data), sample_dir=str(sample)),
+        ablation=AblationConfig(),
+        execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
     run_ff = tmp_path / "flash_first"
-    run_campaign(flash_first_cfg, run_ff)
+    run_campaign(flash_first_cfg, run_ff, adapter=MockAgentAdapter(task.mock_proposal))
     assert "routing=flash_first" in (run_ff / "campaign.log").read_text()
     with Store(run_ff / "state.db").connection() as conn:
         routes = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
@@ -282,10 +318,14 @@ def mock_proposal(code, brief, round_id):
         ("flash", "routine"),
     ]
 
-    # Same setup in flash_only never calls pro and preserves real reasons
-    flash_only_cfg = replace(flash_first_cfg, search=replace(flash_first_cfg.search, routing_mode="flash_only"))
+    # Same setup in flash_only works with pro=None, never calls pro, and preserves real reasons
+    flash_only_cfg = replace(
+        flash_first_cfg,
+        models=ModelsConfig(flash=flash_model, pro=None),
+        search=replace(flash_first_cfg.search, routing_mode="flash_only"),
+    )
     run_fo = tmp_path / "flash_only"
-    run_campaign(flash_only_cfg, run_fo)
+    run_campaign(flash_only_cfg, run_fo, adapter=MockAgentAdapter(task.mock_proposal))
     assert "routing=flash_only" in (run_fo / "campaign.log").read_text()
     with Store(run_fo / "state.db").connection() as conn:
         routes_fo = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
@@ -297,14 +337,23 @@ def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
     import fcntl
 
     data, sample, private = prepared
-    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    config = replace(
-        config,
-        search=replace(config.search, islands=1, max_evaluations=1, reset_every=0),
-        execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)),
+    task = load_task("pkdd15_taxi")
+    config = build_config(
+        task="pkdd15_taxi",
+        flash_model="qwen4_35b_a3b",
+        pro_model="claude_opus_5_5",
+        routing_mode="standard",
+        islands=1,
+        num_agents=1,
+        num_evaluators=1,
+        max_evaluations=1,
+        reset_every=0,
+        prepared_dir=str(data),
+        sample_dir=str(sample),
+        env_path=tmp_path / ".env",
     )
     run = tmp_path / "incomplete"
-    run_campaign(config, run)
+    run_campaign(config, run, adapter=MockAgentAdapter(task.mock_proposal))
 
     # Simulate an in-progress campaign whose target max_evaluations exceeds completed jobs.
     manifest_path = run / "manifest.json"

@@ -22,14 +22,8 @@ class Route:
     reason: str
 
 
-def effective_routing_mode(search: SearchConfig, ablation: AblationConfig) -> str:
-    if not ablation.pro_model_escalation:
-        return "flash_only"
-    return search.routing_mode
-
-
-def uses_pro_model(search: SearchConfig, ablation: AblationConfig) -> bool:
-    return effective_routing_mode(search, ablation) != "flash_only"
+def uses_pro_model(search: SearchConfig) -> bool:
+    return search.routing_mode != "flash_only"
 
 
 def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
@@ -38,14 +32,14 @@ def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
     return (stagnation - search.stagnation_threshold) % (search.pro_cooldown + 1) == 0
 
 
-def model_route(island, partner_id: int | None, search: SearchConfig, ablation: AblationConfig) -> tuple[str, str]:
-    mode = effective_routing_mode(search, ablation)
+def model_route(island, partner_id: int | None, search: SearchConfig) -> tuple[str, str]:
+    mode = search.routing_mode
     if mode == "standard":
         if island["last_status"] is None:
             return "pro", "cold_start"
         if island["last_status"] == "reset":
             return "pro", "reset"
-        if island["last_status"] in {"stage1_pruned", "prune"}:
+        if island["last_status"] == "stage1_pruned":
             return "pro", "prune"
         if island["stagnation"] >= search.stagnation_threshold:
             return "pro", "stagnation"
@@ -71,8 +65,7 @@ def objective(scores, search: SearchConfig, direction: Direction | str) -> float
 
 def accepts(scores, parent, search: SearchConfig, direction: Direction | str) -> bool:
     direction = Direction(direction)
-    adjusted = objective(scores, search, direction) + direction.sign * search.acceptance_epsilon
-    return direction.sign * adjusted < direction.sign * parent["objective"]
+    return direction.sign * objective(scores, search, direction) < direction.sign * parent["objective"]
 
 
 def _summarize_text(text: str | None, limit: int = 220) -> str:
@@ -114,27 +107,14 @@ def _sanitize_other_islands(entries: list[dict] | None, ablation: AblationConfig
 
 def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
-                 charter: str | None = None, island_archive: list[dict] | None = None,
+                 island_archive: list[dict] | None = None,
                  partner_blend: tuple[float, float] | None = None,
                  has_check_script: bool = False,
                  other_islands: list[dict] | None = None) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
              f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
     visible_other_islands = _sanitize_other_islands(other_islands, ablation)
-    if charter:
-        lines.extend(["", "## Island direction", "", charter,
-                      "Stay faithful to this island's research direction so the population maintains genuinely "
-                      "distinct solution families across islands. Final cross-family ensembling is handled "
-                      "separately by the engine across islands, so prioritize deepening this island's own "
-                      "paradigm (higher data coverage, stronger features/priors, better target or regularization) "
-                      "instead of bolting many unrelated sub-models onto one script."])
-        if route.reason == "reset":
-            lines.append(
-                "This island was just reset to restart cleanly under its own direction above. "
-                "Use Experiment memory as benchmark context, and build a fresh, strong implementation "
-                "for this island's paradigm rather than cloning another island's stack."
-            )
-    elif visible_other_islands:
+    if visible_other_islands:
         lines.extend(["", "## Other islands' active approaches", "",
                       json.dumps(visible_other_islands, ensure_ascii=False)])
         if route.reason in {"cold_start", "reset"}:
@@ -201,7 +181,7 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         lines.extend(["", "## Planning", "",
                       "Choose one modeling change, feature improvement, or structurally different approach; "
                       "name its expected slice impact and verify the contract before submission."])
-    if ablation.enable_planning and ablation.enable_complementarity and partner_source is not None:
+    if ablation.enable_planning and partner_source is not None:
         blend_note = ""
         if partner_blend is not None:
             weight, gain = partner_blend
@@ -238,7 +218,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         partner = None
         partner_blend = None
         top_ids = {program["id"] for program in eligible[:2]}
-        if (ablation.enable_planning and ablation.enable_complementarity and search.islands > 1
+        if (ablation.enable_planning and search.islands > 1
                 and island["last_status"] is not None and parent["id"] in top_ids):
             prev_job = conn.execute(
                 "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT 1",
@@ -269,7 +249,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                     partner_blend = (match.weight, match.gain)
 
         partner_id = partner["id"] if partner is not None else None
-        tier, reason = model_route(island, partner_id, search, ablation)
+        tier, reason = model_route(island, partner_id, search)
         route = Route(island_id, island["generation"], parent["id"], partner_id, tier, reason)
         conn.execute(
             """UPDATE jobs SET island=?, generation=?, parent_id=?, partner_id=?, tier=?, reason=?
@@ -377,10 +357,9 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
     if ablation.enable_feedback and parent["diagnostics_path"]:
         diagnostics = json.loads((store.root / parent["diagnostics_path"]).read_text())
     partner_source = (store.root / partner["solution_path"]).read_text() if partner is not None else None
-    charter = search.island_charters[island_id] if search.island_charters else None
     brief = render_brief(
         route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
-        partner_source=partner_source, ablation=ablation, charter=charter,
+        partner_source=partner_source, ablation=ablation,
         island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
         other_islands=other_islands,
     )

@@ -7,7 +7,7 @@ from autoresearch.task import file_hash
 
 
 MANIFEST_VERSION = 2
-RUNTIME_SEARCH_FIELDS = frozenset({"max_evaluations", "num_samplers", "num_evaluators", "max_pending_jobs"})
+RUNTIME_SEARCH_FIELDS = frozenset({"max_evaluations", "num_agents", "num_evaluators"})
 
 
 def read_manifest(run: Path) -> dict:
@@ -37,7 +37,7 @@ def validate_extension(old: dict, new: dict) -> None:
                           if name not in RUNTIME_SEARCH_FIELDS}
             if old_search != new_search:
                 raise ValueError(
-                    "Only max_evaluations, num_samplers, num_evaluators and max_pending_jobs "
+                    "Only max_evaluations, num_agents and num_evaluators "
                     "may change when extending a campaign"
                 )
             if new[key]["max_evaluations"] < old[key]["max_evaluations"]:

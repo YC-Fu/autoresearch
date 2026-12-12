@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from autoresearch.agent_adapter import MockAgentAdapter
-from autoresearch.config import ROOT, SearchConfig, load_config
+from autoresearch.config import SearchConfig, load_model_spec
 from autoresearch.db import Store, population, reset_weakest
 from autoresearch.evaluator import record_result
 from autoresearch.metrics import Direction
@@ -95,7 +95,7 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
     store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
-    search = SearchConfig(islands=2, island_top_k=2, reset_every=0, prune_every=0)
+    search = SearchConfig(islands=2, island_top_k=2, reset_every=0)
 
     def run_job(island, generation, parent_id, score):
         _, job_id = store.reserve(20, 20)
@@ -183,7 +183,7 @@ def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     task = load_task("pkdd15_taxi")
     parent = task.baseline_solution_path
     sandbox = tmp_path / "sandbox"
-    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    flash_model = load_model_spec("qwen4_35b_a3b")
     frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1],
                             task.program_md_path, check_script_path=task.check_script_path)
     assert {item.name for item in sandbox.iterdir()} == {
@@ -202,7 +202,7 @@ def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     assert not (sandbox / "workspace" / "__pycache__").exists()
     assert not (sandbox / "data_sample" / "__pycache__").exists()
 
-    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, config.models.flash, round_id=1)
+    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, flash_model, round_id=1)
     # Full check passes once hypothesis.json is written.
     check_full = subprocess.run([sys.executable, "check_solution.py"],
                                 cwd=sandbox, capture_output=True, text=True)

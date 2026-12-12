@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import fcntl
+import inspect
 import json
 from pathlib import Path
 
@@ -67,18 +68,30 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
                 }
                 for row in champions
             ]
-            result = task.final_test_ensemble(
-                candidates, prepared, output, raw_dir=resolved_raw_dir, private_dir=private_dir,
-                timeout_s=execution["timeout_s"], use_docker=execution["use_docker"],
-                docker_image=execution["docker_image"],
-            )
+            kwargs: dict[str, object] = {
+                "raw_dir": resolved_raw_dir,
+                "private_dir": private_dir,
+                "timeout_s": execution["timeout_s"],
+            }
+            # Temporary while live prudential-flash-first-50 keeps tasks/prudential_life frozen.
+            if "use_docker" in inspect.signature(task.final_test_ensemble).parameters:
+                kwargs["use_docker"] = False
+                kwargs["docker_image"] = ""
+            result = task.final_test_ensemble(candidates, prepared, output, **kwargs)
             task.verify_integrity()
             report = {**result, **metadata, "program_ids": [m["program_id"] for m in result["members"]]}
         else:
             winner = store.winner()
-            result = task.final_test(run / winner["solution_path"], prepared, output, raw_dir=resolved_raw_dir,
-                                     private_dir=private_dir, timeout_s=execution["timeout_s"],
-                                     use_docker=execution["use_docker"], docker_image=execution["docker_image"])
+            kwargs = {
+                "raw_dir": resolved_raw_dir,
+                "private_dir": private_dir,
+                "timeout_s": execution["timeout_s"],
+            }
+            # Temporary while live prudential-flash-first-50 keeps tasks/prudential_life frozen.
+            if "use_docker" in inspect.signature(task.final_test).parameters:
+                kwargs["use_docker"] = False
+                kwargs["docker_image"] = ""
+            result = task.final_test(run / winner["solution_path"], prepared, output, **kwargs)
             task.verify_integrity()
             report = {**result, **metadata, "program_id": winner["id"]}
         if allow_incomplete:

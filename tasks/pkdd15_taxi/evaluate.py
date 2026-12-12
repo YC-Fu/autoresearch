@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import shutil
@@ -11,7 +12,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -40,8 +40,7 @@ def rmsle(targets: np.ndarray, predictions: np.ndarray) -> float:
 
 
 def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame, test: pd.DataFrame | None,
-                  *, timeout_s: float, use_docker: bool = False,
-                  docker_image: str = "autoresearch:local", scratch_dir: Path,
+                  *, timeout_s: float, scratch_dir: Path,
                   train_path: Path | None = None) -> tuple[np.ndarray, np.ndarray | None, int]:
     scratch_dir.mkdir(parents=True, exist_ok=True)
     if timeout_s <= 0:
@@ -61,27 +60,14 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
             test.to_pickle(stage / "test.pkl")
         env = {"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1",
                "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-        if resolved_train is not None and not use_docker:
+        if resolved_train is not None:
             env["AUTORESEARCH_TRAIN_PKL"] = str(resolved_train)
-        docker_name = f"autoresearch-{uuid.uuid4().hex}"
         command = [sys.executable, "-I", "worker.py"]
-        process_env = env
-        if use_docker:
-            command = ["docker", "run", "--rm", "--name", docker_name, "--network", "none",
-                       "--user", f"{os.getuid()}:{os.getgid()}", "--volume", f"{stage}:/io",
-                       "--workdir", "/io"]
-            if resolved_train is not None:
-                command.extend(["--volume", f"{resolved_train}:/io/train.pkl:ro"])
-            for key, value in env.items():
-                if key != "PATH":
-                    command.extend(["--env", f"{key}={value}"])
-            command.extend([docker_image, "python", "-I", "worker.py"])
-            process_env = None  # Docker CLI uses the caller's context. Container env is explicit.
         started = time.monotonic()
         if started >= deadline:
             raise CandidateError(f"Candidate exceeded {timeout_s:g}s wall-clock timeout during input staging")
         with (stage / "worker.log").open("w+", encoding="utf-8", errors="replace") as log:
-            with subprocess.Popen(command, cwd=stage, env=process_env, stdout=log,
+            with subprocess.Popen(command, cwd=stage, env=env, stdout=log,
                                   stderr=subprocess.STDOUT, start_new_session=True) as process:
                 try:
                     process.wait(timeout=deadline - started)
@@ -91,12 +77,13 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
                     except ProcessLookupError:
                         pass  # The process group exited as the timeout expired.
                     process.wait()
-                    if use_docker:
-                        subprocess.run(["docker", "rm", "-f", docker_name], capture_output=True, timeout=10)
                     raise CandidateError(f"Candidate exceeded {timeout_s:g}s wall-clock timeout") from exc
                 if process.returncode:
                     log.seek(max(0, log.tell() - 4096))
-                    raise CandidateError(f"Candidate exited with code {process.returncode}:\n" + log.read())
+                    tail = log.read()
+                    if process.returncode == -signal.SIGKILL:
+                        raise CandidateError(f"Candidate was killed (SIGKILL, likely OOM):\n{tail}")
+                    raise CandidateError(f"Candidate exited with code {process.returncode}:\n{tail}")
         try:
             rss = int((stage / "peak_rss.txt").read_text())
             if rss <= 0:
@@ -155,7 +142,8 @@ def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
 class ValidationData:
     def __init__(self, directory: Path):
         self.cutoffs = json.loads((directory / "metadata.json").read_text())["cutoffs"]
-        self.corpus = pd.read_pickle(directory / "train.pkl")
+        self._train_path = directory / "train.pkl"
+        self._corpus: pd.DataFrame | None = None
         self.folds = [(pd.read_pickle(directory / f"val_{index}.pkl"),
                        np.load(directory / f"targets_{index}.npy", allow_pickle=False))
                       for index in range(len(self.cutoffs))]
@@ -164,8 +152,15 @@ class ValidationData:
         self._fold_train_paths: dict[int, Path] = {}
         self._probe_cache: dict[int, tuple[pd.DataFrame, np.ndarray]] = {}
 
+    @property
+    def corpus(self) -> pd.DataFrame:
+        if self._corpus is None:
+            self._corpus = pd.read_pickle(self._train_path)
+        return self._corpus
+
     def training(self, fold: int) -> pd.DataFrame:
-        return self.corpus.loc[self.corpus["TIMESTAMP"] + self.corpus[TARGET] < self.cutoffs[fold]].reset_index(drop=True)
+        corpus = self.corpus
+        return corpus.loc[corpus["TIMESTAMP"] + corpus[TARGET] < self.cutoffs[fold]].reset_index(drop=True)
 
     def fold_inputs(self, fold: int) -> tuple[Path, pd.DataFrame, np.ndarray]:
         with self._cache_lock:
@@ -181,16 +176,22 @@ class ValidationData:
                 os.replace(tmp_path, target_path)
                 self._fold_train_paths[fold] = target_path
                 self._probe_cache[fold] = training_probe(train, fold)
+                if len(self._fold_train_paths) == len(self.folds):
+                    # Release full training corpus once every fold pickle is materialized on disk.
+                    self._corpus = None
+                    gc.collect()
             probe, probe_targets = self._probe_cache[fold]
             return self._fold_train_paths[fold], probe, probe_targets
 
     def close(self) -> None:
         with self._cache_lock:
+            self._corpus = None
             self._fold_train_paths.clear()
             self._probe_cache.clear()
             if self._cache_dir is not None:
                 self._cache_dir.cleanup()
                 self._cache_dir = None
+            gc.collect()
 
     def targets(self) -> np.ndarray:
         return np.concatenate([targets for _, targets in self.folds])
@@ -201,8 +202,7 @@ def compute_residuals(data: ValidationData, predictions: np.ndarray) -> np.ndarr
 
 
 def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_s: float,
-             prune_stage1: Callable[[float], bool] | None = None, parent: dict | None = None,
-             use_docker: bool = False, docker_image: str = "autoresearch:local") -> dict:
+             prune_stage1: Callable[[float], bool] | None = None, parent: dict | None = None) -> dict:
     started = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
     vals, targets, predictions, train_targets, train_predictions, scores = [], [], [], [], [], []
@@ -211,8 +211,7 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
         train_path, probe, probe_targets = data.fold_inputs(index)
         val_preds, probe_preds, rss = run_candidate(
             solution, None, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
-            use_docker=use_docker, docker_image=docker_image, scratch_dir=output_dir,
-            train_path=train_path,
+            scratch_dir=output_dir, train_path=train_path,
         )
         scores.append(rmsle(truth, val_preds))
         peak_rss = max(peak_rss, rss)
@@ -233,8 +232,6 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
             "duration_s": time.monotonic() - started, **report}
 
 
-def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, use_docker: bool,
-               docker_image: str, scratch_dir: Path) -> None:
+def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, scratch_dir: Path) -> None:
     run_candidate(solution, pd.read_pickle(sample_dir / "train.pkl"), pd.read_pickle(sample_dir / "val.pkl"),
-                  None, timeout_s=timeout_s, use_docker=use_docker, docker_image=docker_image,
-                  scratch_dir=scratch_dir)
+                  None, timeout_s=timeout_s, scratch_dir=scratch_dir)

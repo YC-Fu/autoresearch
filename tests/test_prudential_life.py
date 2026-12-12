@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autoresearch.config import load_model_spec, load_task_config
+from autoresearch.agent_adapter import MockAgentAdapter
+from autoresearch.config import build_config, load_model_spec, load_task_spec
 from autoresearch.db import Store
 from autoresearch.main import run_campaign
 from autoresearch.task import load_task
@@ -42,14 +43,13 @@ def test_qwk_and_fast_qwk_equivalence():
         qwk(np.array([]), np.array([]))
 
 
-def test_prudential_task_and_model_profiles(tmp_path):
-    cfg = load_task_config("prudential_life", tmp_path / ".env")
-    assert cfg.task == "prudential_life"
-    assert cfg.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
-    assert cfg.execution.prepared_dir == "data/prudential/prepared"
-    assert cfg.execution.sample_dir == "data/prudential/sample"
-    assert cfg.execution.timeout_s == 300
-    assert cfg.search.stage1_margin == 0.08
+def test_prudential_task_and_model_profiles():
+    spec = load_task_spec("prudential_life")
+    assert spec.task == "prudential_life"
+    assert spec.prepared_dir == "data/prudential/prepared"
+    assert spec.sample_dir == "data/prudential/sample"
+    assert spec.timeout_s == 300
+    assert spec.stage1_margin == 0.08
     ds = load_model_spec("deepseek_v4_flash")
     assert ds.model_id == "auto/deepseek-v4.1-flash"
     assert ds.reasoning_effort == "high"
@@ -129,28 +129,23 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
 
 def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepared):
     data_dir, sample_dir, private_dir = prudential_prepared
-    base_cfg = load_task_config("prudential_life", tmp_path / ".env")
-    cfg = replace(
-        base_cfg,
-        search=replace(
-            base_cfg.search,
-            islands=2,
-            num_samplers=2,
-            num_evaluators=2,
-            max_pending_jobs=2,
-            max_evaluations=4,
-            reset_every=0,
-            routing_mode="flash_first",
-        ),
-        execution=replace(
-            base_cfg.execution,
-            adapter="mock",
-            prepared_dir=str(data_dir),
-            sample_dir=str(sample_dir),
-        ),
+    task = load_task("prudential_life")
+    cfg = build_config(
+        task="prudential_life",
+        flash_model="qwen4_35b_a3b",
+        pro_model="deepseek_v4_flash",
+        routing_mode="flash_first",
+        islands=2,
+        num_agents=2,
+        num_evaluators=2,
+        max_evaluations=4,
+        reset_every=0,
+        prepared_dir=str(data_dir),
+        sample_dir=str(sample_dir),
+        env_path=tmp_path / ".env",
     )
     run = tmp_path / "prudential-run"
-    summary = run_campaign(cfg, run)
+    summary = run_campaign(cfg, run, adapter=MockAgentAdapter(task.mock_proposal))
     assert summary["completed"] == 4
     assert summary["task"] == "prudential_life"
     assert summary["metric_name"] == "QWK"

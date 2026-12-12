@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, fields, replace
+from math import isfinite
 import os
-from dataclasses import dataclass, fields
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -70,49 +71,60 @@ class ModelSpec:
 
 
 @dataclass(frozen=True)
+class TaskSpec:
+    task: str
+    prepared_dir: str
+    sample_dir: str
+    timeout_s: int
+    stage1_margin: float
+    sampling_temperature: float
+
+    def __post_init__(self) -> None:
+        validate_task_name(self.task)
+        for name in ("prepared_dir", "sample_dir"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        if type(self.timeout_s) is not int or self.timeout_s <= 0:
+            raise ValueError("timeout_s must be a positive integer")
+        if type(self.stage1_margin) not in {int, float} or not isfinite(self.stage1_margin) or self.stage1_margin < 0:
+            raise ValueError("Invalid stage1_margin: expected finite non-negative number")
+        if (type(self.sampling_temperature) not in {int, float}
+                or not isfinite(self.sampling_temperature) or self.sampling_temperature <= 0):
+            raise ValueError("Invalid sampling_temperature: expected positive finite number")
+
+
+@dataclass(frozen=True)
 class ModelsConfig:
     flash: ModelSpec
-    pro: ModelSpec
+    pro: ModelSpec | None = None
 
 
 @dataclass(frozen=True)
 class SearchConfig:
     islands: int = 3
     max_evaluations: int = 8
-    num_samplers: int = 1
+    num_agents: int = 1
     num_evaluators: int = 1
-    max_pending_jobs: int = 1
-    reset_every: int = 18
-    stagnation_threshold: int = 3
-    stage1_margin: float = 0.20
-    acceptance_alpha: float = 0.25
-    acceptance_epsilon: float = 0.0
-    prune_every: int = 0
-    island_top_k: int = 5
-    sampling_temperature: float = 0.015
-    complementarity_gain: float = 0.002
-    island_charters: tuple[str, ...] = ()
     routing_mode: str = "standard"
+    reset_every: int = 25
+    stage1_margin: float = 0.20
+    sampling_temperature: float = 0.015
+    stagnation_threshold: int = 3
     pro_cooldown: int = 4
+    island_top_k: int = 5
+    acceptance_alpha: float = 0.25
+    complementarity_gain: float = 0.002
 
     def __post_init__(self) -> None:
-        from math import isfinite
-
-        if isinstance(self.island_charters, list):
-            object.__setattr__(self, "island_charters", tuple(self.island_charters))
-        if not isinstance(self.island_charters, tuple) or any(
-            not isinstance(item, str) or not item.strip() for item in self.island_charters
-        ):
-            raise ValueError("Invalid island_charters: expected sequence of non-empty strings")
         if self.routing_mode not in ROUTING_MODES:
             raise ValueError(f"Invalid routing_mode: expected one of {', '.join(ROUTING_MODES)}")
-
         for field in fields(self):
-            if field.name in {"island_charters", "routing_mode"}:
+            if field.name == "routing_mode":
                 continue
             value = getattr(self, field.name)
             if field.type == "int":
-                minimum = 0 if field.name in {"reset_every", "prune_every", "pro_cooldown"} else 1
+                minimum = 0 if field.name in {"reset_every", "pro_cooldown"} else 1
                 if type(value) is not int or value < minimum:
                     raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
             elif field.name == "sampling_temperature":
@@ -121,8 +133,9 @@ class SearchConfig:
             elif type(value) not in {int, float} or not isfinite(value) or value < 0:
                 raise ValueError(f"Invalid {field.name}: expected finite non-negative number")
 
-        if self.island_charters and len(self.island_charters) != self.islands:
-            raise ValueError("Invalid island_charters: length must match islands when provided")
+    @property
+    def max_pending_jobs(self) -> int:
+        return 1 if self.islands == 1 else max(self.num_agents, self.num_evaluators) + 1
 
 
 @dataclass(frozen=True)
@@ -130,9 +143,6 @@ class AblationConfig:
     enable_memory: bool = True
     enable_feedback: bool = True
     enable_planning: bool = True
-    pro_model_escalation: bool = True
-    enable_cascade: bool = True
-    enable_complementarity: bool = True
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -142,26 +152,21 @@ class AblationConfig:
 
 @dataclass(frozen=True)
 class ExecutionConfig:
-    adapter: str = "mock"
-    use_docker: bool = False
-    docker_image: str = "autoresearch:local"
     timeout_s: int = 600
-    smoke_timeout_s: int = 30
     prepared_dir: str = "data/prepared"
     sample_dir: str = "data/sample"
-    runs_dir: str = "runs"
 
     def __post_init__(self) -> None:
-        if self.adapter not in {"mock", "pi"} or type(self.use_docker) is not bool:
-            raise ValueError("Expected adapter mock or pi and boolean use_docker")
-        for name in ("timeout_s", "smoke_timeout_s"):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        for name in ("docker_image", "prepared_dir", "sample_dir", "runs_dir"):
+        if type(self.timeout_s) is not int or self.timeout_s <= 0:
+            raise ValueError("timeout_s must be a positive integer")
+        for name in ("prepared_dir", "sample_dir"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-empty string")
+
+    @property
+    def smoke_timeout_s(self) -> int:
+        return min(120, max(30, self.timeout_s // 4))
 
 
 @dataclass(frozen=True)
@@ -174,32 +179,15 @@ class Config:
 
     def __post_init__(self) -> None:
         validate_task_name(self.task)
+        if self.search.routing_mode != "flash_only" and self.models.pro is None:
+            raise ValueError(f"--pro-model is required when --routing-mode is {self.search.routing_mode!r}")
 
 
-def _deep_merge(base: dict, override: dict) -> dict:
-    merged = dict(base)
-    for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def read_yaml(path: Path, stack: tuple[Path, ...] = ()) -> dict:
-    path = path.resolve()
-    if path in stack:
-        raise ValueError(f"Cyclic YAML inheritance: {path}")
+def read_yaml(path: Path) -> dict:
     values = yaml.safe_load(path.read_text())
     if not isinstance(values, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
-    if "extends" not in values:
-        return values
-    parent = values.pop("extends")
-    if not isinstance(parent, str) or not parent:
-        raise ValueError(f"Expected extends path in {path}")
-    base = read_yaml(path.parent / parent, (*stack, path))
-    return _deep_merge(base, values)
+    return values
 
 
 def list_model_profiles(models_dir: Path = MODELS_DIR) -> list[str]:
@@ -208,7 +196,13 @@ def list_model_profiles(models_dir: Path = MODELS_DIR) -> list[str]:
     return sorted(path.stem for path in models_dir.glob("*.yaml") if path.is_file())
 
 
-def load_model_spec(ref: str | Path | dict, *, models_dir: Path = MODELS_DIR) -> ModelSpec:
+def list_task_profiles(tasks_dir: Path = TASKS_DIR) -> list[str]:
+    if not tasks_dir.is_dir():
+        return []
+    return sorted(path.stem for path in tasks_dir.glob("*.yaml") if path.is_file())
+
+
+def load_model_spec(ref: str | Path | dict | ModelSpec, *, models_dir: Path = MODELS_DIR) -> ModelSpec:
     if isinstance(ref, ModelSpec):
         return ref
     if isinstance(ref, dict):
@@ -229,32 +223,67 @@ def load_model_spec(ref: str | Path | dict, *, models_dir: Path = MODELS_DIR) ->
     return ModelSpec(**read_yaml(path))
 
 
-def load_config(path: Path, env_path: Path = ROOT / ".env") -> Config:
-    load_env(env_path)
-    raw = read_yaml(path)
-    if set(raw) != {"task", "models", "search", "ablation", "execution"}:
-        raise ValueError("Configuration requires task, models, search, ablation and execution")
-    raw_models = raw["models"]
-    if not isinstance(raw_models, dict) or set(raw_models) != {"flash", "pro"}:
-        raise ValueError("Configuration models requires exactly 'flash' and 'pro'")
-    return Config(
-        raw["task"],
-        ModelsConfig(
-            flash=load_model_spec(raw_models["flash"]),
-            pro=load_model_spec(raw_models["pro"]),
-        ),
-        SearchConfig(**raw["search"]),
-        AblationConfig(**raw["ablation"]),
-        ExecutionConfig(**raw["execution"]),
-    )
-
-
-def load_task_config(task: str, env_path: Path = ROOT / ".env", *, tasks_dir: Path = TASKS_DIR) -> Config:
+def load_task_spec(task: str, *, tasks_dir: Path = TASKS_DIR) -> TaskSpec:
     validate_task_name(task)
     path = tasks_dir / f"{task}.yaml"
     if not path.is_file():
-        available = sorted(p.stem for p in tasks_dir.glob("*.yaml") if p.is_file()) if tasks_dir.is_dir() else []
-        raise FileNotFoundError(
-            f"Unknown task config {task!r}: expected {path} (available: {', '.join(available) or '(none)'})"
-        )
-    return load_config(path, env_path=env_path)
+        available = ", ".join(list_task_profiles(tasks_dir)) or "(none)"
+        raise FileNotFoundError(f"Unknown task config {task!r}: expected {path} (available: {available})")
+    raw = read_yaml(path)
+    expected = {"prepared_dir", "sample_dir", "timeout_s", "stage1_margin", "sampling_temperature"}
+    if set(raw) != expected:
+        raise ValueError(f"Task config {path} requires exactly {', '.join(sorted(expected))}")
+    return TaskSpec(task=task, **raw)
+
+
+def build_config(
+    *,
+    task: str,
+    flash_model: str | Path | ModelSpec,
+    routing_mode: str,
+    islands: int,
+    num_agents: int,
+    num_evaluators: int,
+    max_evaluations: int,
+    pro_model: str | Path | ModelSpec | None = None,
+    reset_every: int = 25,
+    timeout_s: int | None = None,
+    flash_effort: str | None = None,
+    pro_effort: str | None = None,
+    ablation: AblationConfig | None = None,
+    prepared_dir: str | None = None,
+    sample_dir: str | None = None,
+    env_path: Path = ROOT / ".env",
+    tasks_dir: Path = TASKS_DIR,
+    models_dir: Path = MODELS_DIR,
+) -> Config:
+    load_env(env_path)
+    task_spec = load_task_spec(task, tasks_dir=tasks_dir)
+    flash = load_model_spec(flash_model, models_dir=models_dir)
+    if flash_effort is not None:
+        flash = replace(flash, reasoning_effort=flash_effort)
+    pro = load_model_spec(pro_model, models_dir=models_dir) if pro_model is not None else None
+    if pro_effort is not None:
+        if pro is None:
+            raise ValueError("--pro-effort requires --pro-model")
+        pro = replace(pro, reasoning_effort=pro_effort)
+    return Config(
+        task=task_spec.task,
+        models=ModelsConfig(flash=flash, pro=pro),
+        search=SearchConfig(
+            islands=islands,
+            max_evaluations=max_evaluations,
+            num_agents=num_agents,
+            num_evaluators=num_evaluators,
+            routing_mode=routing_mode,
+            reset_every=reset_every,
+            stage1_margin=task_spec.stage1_margin,
+            sampling_temperature=task_spec.sampling_temperature,
+        ),
+        ablation=ablation if ablation is not None else AblationConfig(),
+        execution=ExecutionConfig(
+            timeout_s=task_spec.timeout_s if timeout_s is None else timeout_s,
+            prepared_dir=task_spec.prepared_dir if prepared_dir is None else prepared_dir,
+            sample_dir=task_spec.sample_dir if sample_dir is None else sample_dir,
+        ),
+    )

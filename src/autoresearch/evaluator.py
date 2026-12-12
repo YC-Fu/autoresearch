@@ -7,7 +7,7 @@ from collections.abc import Callable
 from threading import Condition, Event
 
 from autoresearch.config import Config, SearchConfig
-from autoresearch.db import Store, event, population, prune_island, reset_weakest, trim_island_top_k
+from autoresearch.db import Store, event, population, reset_weakest, trim_island_top_k
 from autoresearch.log import emit
 from autoresearch.metrics import Direction
 from autoresearch.router import accepts, objective
@@ -30,8 +30,7 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
         active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
 
         def beats_obj(cand_obj: float, ref_obj: float) -> bool:
-            adjusted = cand_obj + direction.sign * search.acceptance_epsilon
-            return direction.sign * adjusted < direction.sign * ref_obj
+            return direction.sign * cand_obj < direction.sign * ref_obj
 
         cand_obj = objective(result, search, direction) if complete else None
         improves_best = complete and beats_obj(cand_obj, prev_best["objective"])
@@ -88,8 +87,6 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
             )
             conn.execute("UPDATE islands SET stagnation=?, last_status=? WHERE id=?",
                          (next_stagnation, next_last_status, job["island"]))
-            if search.prune_every and completed % search.prune_every == 0:
-                prune_island(conn, job["island"], job_id, direction)
         reset_info = None
         if search.reset_every and completed % search.reset_every == 0:
             reset_info = reset_weakest(conn, job_id, direction, clean_restart=True)
@@ -145,8 +142,7 @@ def consume(store: Store, config: Config, task: Task, data: object,
                 parent_path = conn.execute("SELECT diagnostics_path FROM programs WHERE id=?",
                                            (job["parent_id"],)).fetchone()[0]
             parent = json.loads((store.root / parent_path).read_text())
-            prune_stage1 = (build_stage1_pruner(job, parent, baseline_fold0, config.search, task.direction)
-                            if config.ablation.enable_cascade else None)
+            prune_stage1 = build_stage1_pruner(job, parent, baseline_fold0, config.search, task.direction)
             output = store.root / "evaluations" / str(job["id"])
             if output.exists():
                 shutil.rmtree(output)
@@ -154,7 +150,7 @@ def consume(store: Store, config: Config, task: Task, data: object,
             try:
                 result = task.evaluate(store.root / job["solution_path"], data, output,
                                        timeout_s=execution.timeout_s, prune_stage1=prune_stage1,
-                                       parent=parent, use_docker=execution.use_docker, docker_image=execution.docker_image)
+                                       parent=parent)
                 if result["status"] not in {"evaluated", "stage1_pruned"}:
                     raise ValueError(f"Invalid task evaluation status: {result['status']!r}")
             except CandidateError as exc:

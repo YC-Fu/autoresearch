@@ -150,6 +150,38 @@ def test_validation_data_fold_pickle_cache_and_cleanup(tmp_path, prepared):
     assert path0_again == path0
     assert np.array_equal(targets0, targets0_again)
     assert len(probe0) == len(probe0_again) > 0
+    # Once all folds are materialized on disk, the full training corpus is released from RAM.
+    for fold in range(1, len(data.folds)):
+        data.fold_inputs(fold)
+    assert data._corpus is None
+    assert len(data.training(0)) > 0
     cache_dir = path0.parent
     data.close()
     assert not cache_dir.exists()
+    assert data._corpus is None
+
+
+def test_candidate_oom_protection_and_sigkill_diagnosis(tmp_path, prepared):
+    train = pd.read_pickle(prepared[1] / "train.pkl")
+    val = pd.read_pickle(prepared[1] / "val.pkl")
+
+    check_oom = tmp_path / "check_oom.py"
+    check_oom.write_text(
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        "def fit_and_predict(train_df, val_df, test_df=None):\n"
+        "    adj = int(Path('/proc/self/oom_score_adj').read_text().strip())\n"
+        "    assert adj == 1000, f'expected oom_score_adj=1000, got {adj}'\n"
+        "    return np.full(len(val_df), 400.0), None\n"
+    )
+    preds, _, _ = run_candidate(check_oom, train, val, None, timeout_s=30, scratch_dir=tmp_path)
+    assert len(preds) == len(val)
+
+    sigkill_sol = tmp_path / "sigkill.py"
+    sigkill_sol.write_text(
+        "import os, signal\n"
+        "def fit_and_predict(train_df, val_df, test_df=None):\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    with pytest.raises(CandidateError, match="SIGKILL, likely OOM"):
+        run_candidate(sigkill_sol, train, val, None, timeout_s=30, scratch_dir=tmp_path)

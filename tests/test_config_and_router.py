@@ -8,12 +8,13 @@ import pytest
 
 from autoresearch.agent_adapter import PiAgentAdapter
 from autoresearch.config import (
-    ROOT,
     AblationConfig,
+    ExecutionConfig,
     SearchConfig,
-    load_config,
+    build_config,
+    load_env,
     load_model_spec,
-    load_task_config,
+    load_task_spec,
 )
 from autoresearch.db import Store
 from autoresearch.evaluator import build_stage1_pruner
@@ -24,7 +25,6 @@ from autoresearch.router import (
     Route,
     accepts,
     choose_route,
-    effective_routing_mode,
     model_route,
     objective,
     render_brief,
@@ -38,7 +38,8 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
     path = tmp_path / ".env"
     path.write_text('FLASH_LLM_BASE_URL=https://dotenv.example/v1\nFLASH_LLM_API_KEY="local-key"\n')
-    model = load_config(ROOT / "configs/default.yaml", path).models.flash
+    load_env(path)
+    model = load_model_spec("qwen4_35b_a3b")
     adapter = PiAgentAdapter()
     assert adapter.validate_endpoint(model) is None
     assert adapter.build_runtime_env(model) == {
@@ -96,7 +97,7 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
         {"id": "ninfer/Qwen4-35B-A3B-NVFP4", "maxTokens": 32768}
     ]
     assert "--model" in captured["cmd"] and "custom/ninfer/Qwen4-35B-A3B-NVFP4" in captured["cmd"]
-    pro = load_config(ROOT / "configs/default.yaml", path).models.pro
+    pro = load_model_spec("claude_opus_5_5")
     assert pro.model_id == "auto/claude-opus-5-5"
     assert pro.reasoning_effort == "medium"
     assert pro.max_tokens == 32768
@@ -113,7 +114,7 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
 def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
     monkeypatch.setenv("FLASH_LLM_API_KEY", "local-key")
-    model = load_config(ROOT / "configs/default.yaml", tmp_path / ".env").models.flash
+    model = load_model_spec("qwen4_35b_a3b")
     (tmp_path / "round_brief.md").write_text("Improve baseline")
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -157,40 +158,40 @@ def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, mon
     assert meta["attempts"] == 2
 
 
-def test_config_models_tasks_and_cli_composition(tmp_path):
+def test_config_models_tasks_and_strict_cli(tmp_path):
     with pytest.raises(ValueError, match="acceptance_alpha"):
         SearchConfig(acceptance_alpha=float("nan"))
-    with pytest.raises(ValueError, match="num_samplers"):
-        SearchConfig(num_samplers=True)
+    with pytest.raises(ValueError, match="num_agents"):
+        SearchConfig(num_agents=True)
     with pytest.raises(ValueError, match="complementarity_gain"):
         SearchConfig(complementarity_gain=-0.1)
     with pytest.raises(ValueError, match="sampling_temperature"):
         SearchConfig(sampling_temperature=0.0)
     with pytest.raises(ValueError, match="island_top_k"):
         SearchConfig(island_top_k=0)
-    with pytest.raises(ValueError, match="island_charters"):
-        SearchConfig(islands=3, island_charters=("only one",))
-    with pytest.raises(ValueError, match="island_charters"):
-        SearchConfig(islands=1, island_charters=("  ",))
     with pytest.raises(ValueError, match="routing_mode"):
         SearchConfig(routing_mode="turbo")
     with pytest.raises(ValueError, match="pro_cooldown"):
         SearchConfig(pro_cooldown=-1)
     assert SearchConfig(pro_cooldown=0).pro_cooldown == 0
+    assert SearchConfig(islands=1, num_agents=4, num_evaluators=2).max_pending_jobs == 1
+    assert SearchConfig(islands=4, num_agents=4, num_evaluators=2).max_pending_jobs == 5
+    assert ExecutionConfig(timeout_s=60).smoke_timeout_s == 30
+    assert ExecutionConfig(timeout_s=300).smoke_timeout_s == 75
+    assert ExecutionConfig(timeout_s=1200).smoke_timeout_s == 120
     with pytest.raises(ValueError, match="enable_memory"):
         AblationConfig(enable_memory="false")
 
-    taxi = load_task_config("pkdd15_taxi", tmp_path / ".env")
+    taxi = load_task_spec("pkdd15_taxi")
     assert taxi.task == "pkdd15_taxi"
-    assert taxi.execution.prepared_dir == "data/prepared"
-    assert taxi.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
-    assert taxi.models.pro.model_id == "auto/claude-opus-5-5"
+    assert taxi.prepared_dir == "data/prepared"
+    assert taxi.timeout_s == 1200
 
-    pru = load_task_config("prudential_life", tmp_path / ".env")
+    pru = load_task_spec("prudential_life")
     assert pru.task == "prudential_life"
-    assert pru.execution.prepared_dir == "data/prudential/prepared"
-    assert pru.execution.timeout_s == 300
-    assert pru.search.stage1_margin == 0.08
+    assert pru.prepared_dir == "data/prudential/prepared"
+    assert pru.timeout_s == 300
+    assert pru.stage1_margin == 0.08
 
     ds = load_model_spec("deepseek_v4_flash")
     assert ds.model_id == "auto/deepseek-v4.1-flash"
@@ -199,25 +200,27 @@ def test_config_models_tasks_and_cli_composition(tmp_path):
         load_model_spec("nonexistent_model")
 
     parser = build_parser()
+    # Missing required flags must fail fast instead of using hidden defaults.
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--task", "prudential_life", "--exp-id", "incomplete"])
+
     args = parser.parse_args([
         "--task", "prudential_life",
+        "--exp-id", "pru-test",
         "--pro-model", "deepseek_v4_flash",
         "--flash-model", "qwen4_35b_a3b",
         "--pro-effort", "medium",
         "--flash-effort", "high",
         "--routing-mode", "flash_first",
-        "--pro-cooldown", "3",
         "--islands", "4",
-        "--workers", "4",
+        "--agents", "4",
+        "--evaluators", "2",
         "--max-evaluations", "50",
         "--reset-every", "25",
         "--timeout-s", "180",
         "--no-memory",
         "--no-feedback",
         "--no-planning",
-        "--no-cascade",
-        "--no-complementarity",
-        "--adapter", "pi",
     ])
     composed = config_from_args(args, env_path=tmp_path / ".env")
     assert composed.task == "prudential_life"
@@ -225,44 +228,85 @@ def test_config_models_tasks_and_cli_composition(tmp_path):
     assert composed.models.pro.reasoning_effort == "medium"
     assert composed.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
     assert composed.models.flash.reasoning_effort == "high"
-    assert (composed.search.islands, composed.search.num_samplers, composed.search.num_evaluators,
+    assert (composed.search.islands, composed.search.num_agents, composed.search.num_evaluators,
             composed.search.max_pending_jobs, composed.search.max_evaluations,
-            composed.search.reset_every, composed.search.pro_cooldown) == (4, 4, 4, 5, 50, 25, 3)
+            composed.search.reset_every) == (4, 4, 2, 5, 50, 25)
     assert composed.search.routing_mode == "flash_first"
-    assert composed.execution.timeout_s == 180 and composed.execution.adapter == "pi"
-    assert composed.ablation == AblationConfig(
-        enable_memory=False, enable_feedback=False, enable_planning=False,
-        pro_model_escalation=True, enable_cascade=False, enable_complementarity=False,
-    )
+    assert composed.execution.timeout_s == 180 and composed.execution.smoke_timeout_s == 45
+    assert composed.ablation == AblationConfig(enable_memory=False, enable_feedback=False, enable_planning=False)
 
-    with pytest.raises(ValueError, match="not both"):
-        config_from_args(
-            parser.parse_args(["--task", "prudential_life", "--config", str(ROOT / "configs/default.yaml")]),
-            env_path=tmp_path / ".env",
-        )
+    # flash_only does not require --pro-model.
+    fo_args = parser.parse_args([
+        "--task", "prudential_life",
+        "--exp-id", "pru-fo",
+        "--flash-model", "qwen4_35b_a3b",
+        "--routing-mode", "flash_only",
+        "--islands", "4",
+        "--agents", "4",
+        "--evaluators", "2",
+        "--max-evaluations", "50",
+    ])
+    fo_cfg = config_from_args(fo_args, env_path=tmp_path / ".env")
+    assert fo_cfg.models.pro is None
+    assert fo_cfg.search.reset_every == 25
 
-    cyclic = tmp_path / "cyclic.yaml"
-    cyclic.write_text("extends: cyclic.yaml\n")
-    with pytest.raises(ValueError, match="Cyclic YAML"):
-        load_config(cyclic, tmp_path / ".env")
+    # standard / flash_first require --pro-model.
+    missing_pro_args = parser.parse_args([
+        "--task", "prudential_life",
+        "--exp-id", "pru-missing-pro",
+        "--flash-model", "qwen4_35b_a3b",
+        "--routing-mode", "flash_first",
+        "--islands", "4",
+        "--agents", "4",
+        "--evaluators", "2",
+        "--max-evaluations", "50",
+    ])
+    with pytest.raises(ValueError, match="--pro-model is required"):
+        config_from_args(missing_pro_args, env_path=tmp_path / ".env")
+
+    # --pro-effort without --pro-model fails cleanly.
+    orphan_effort_args = parser.parse_args([
+        "--task", "prudential_life",
+        "--exp-id", "pru-effort",
+        "--flash-model", "qwen4_35b_a3b",
+        "--pro-effort", "high",
+        "--routing-mode", "flash_only",
+        "--islands", "1",
+        "--agents", "1",
+        "--evaluators", "1",
+        "--max-evaluations", "10",
+    ])
+    with pytest.raises(ValueError, match="--pro-effort requires --pro-model"):
+        config_from_args(orphan_effort_args, env_path=tmp_path / ".env")
 
 
 def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
-    old = json.loads(json.dumps(asdict(load_task_config("pkdd15_taxi", tmp_path / ".env"))))
+    cfg = build_config(
+        task="pkdd15_taxi",
+        flash_model="qwen4_35b_a3b",
+        pro_model="claude_opus_5_5",
+        routing_mode="standard",
+        islands=3,
+        num_agents=1,
+        num_evaluators=1,
+        max_evaluations=8,
+        env_path=tmp_path / ".env",
+    )
+    old = json.loads(json.dumps(asdict(cfg)))
     new = deepcopy(old)
-    new["search"].update(max_evaluations=50, num_evaluators=3)
+    new["search"].update(max_evaluations=50, num_agents=3, num_evaluators=2)
     validate_extension(old, new)
     for key, value in (("islands", 2), ("stagnation_threshold", 4), ("routing_mode", "flash_first")):
         invalid = deepcopy(new)
         invalid["search"][key] = value
-        with pytest.raises(ValueError, match="Only max_evaluations"):
+        with pytest.raises(ValueError, match="Only max_evaluations, num_agents and num_evaluators"):
             validate_extension(old, invalid)
     invalid = deepcopy(new)
     invalid["search"]["max_evaluations"] = 4
     with pytest.raises(ValueError, match="cannot reduce max_evaluations"):
         validate_extension(old, invalid)
     invalid = deepcopy(new)
-    invalid["execution"]["adapter"] = "pi"
+    invalid["execution"]["timeout_s"] = 300
     with pytest.raises(ValueError, match="Campaign config field 'execution' changed"):
         validate_extension(old, invalid)
 
@@ -277,14 +321,13 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
 ])
 def test_model_routes_standard(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
-    assert model_route(island, partner, SearchConfig(routing_mode="standard"), AblationConfig()) == expected
+    assert model_route(island, partner, SearchConfig(routing_mode="standard")) == expected
 
 
 @pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
     (None, 0, None, ("pro", "cold_start")),
     ("reset", 0, None, ("pro", "reset")),
     ("stage1_pruned", 1, None, ("flash", "routine")),
-    ("prune", 1, 5, ("flash", "crossover")),
     ("evaluated", 0, 5, ("flash", "crossover")),
     ("evaluated", 2, None, ("flash", "routine")),
     ("evaluated", 3, None, ("pro", "stagnation")),
@@ -297,23 +340,19 @@ def test_model_routes_standard(status, stagnation, partner, expected):
 def test_model_routes_flash_first_and_flash_only(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
     flash_first = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=4)
-    assert model_route(island, partner, flash_first, AblationConfig()) == expected
+    assert model_route(island, partner, flash_first) == expected
 
-    # flash_only via routing_mode or pro_model_escalation=False pins tier to flash while keeping real reason
+    # flash_only pins tier to flash while keeping real reason
     expected_flash_only = ("flash", expected[1])
     flash_only = SearchConfig(routing_mode="flash_only", stagnation_threshold=3, pro_cooldown=4)
-    assert model_route(island, partner, flash_only, AblationConfig()) == expected_flash_only
-    assert model_route(island, partner, flash_first, AblationConfig(pro_model_escalation=False)) == expected_flash_only
+    assert model_route(island, partner, flash_only) == expected_flash_only
 
-    assert effective_routing_mode(flash_first, AblationConfig()) == "flash_first"
-    assert effective_routing_mode(flash_first, AblationConfig(pro_model_escalation=False)) == "flash_only"
-    assert uses_pro_model(flash_first, AblationConfig()) is True
-    assert uses_pro_model(flash_only, AblationConfig()) is False
-    assert uses_pro_model(SearchConfig(), AblationConfig(pro_model_escalation=False)) is False
+    assert uses_pro_model(flash_first) is True
+    assert uses_pro_model(flash_only) is False
 
     # Zero cooldown escalates every stagnant round in flash_first
     no_cooldown = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=0)
-    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown, AblationConfig()) == ("pro", "stagnation")
+    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown) == ("pro", "stagnation")
 
 
 def test_ablation_removes_blocks_without_leaks():
@@ -358,11 +397,6 @@ def test_ablation_removes_blocks_without_leaks():
     assert "## Complementary program" not in no_plan
     assert "## Experiment memory" in no_plan and "## Evaluation feedback" in no_plan
 
-    # Disabling complementarity alone keeps Planning and Stagnation guidance
-    no_comp = render_brief(route, parent, ablation=AblationConfig(enable_complementarity=False), **inputs)
-    assert "## Complementary program" not in no_comp
-    assert "## Planning" in no_comp and "## Stagnation guidance" in no_comp
-
 
 @pytest.mark.parametrize(("direction", "mean", "expected"), [("minimize", 0.375, 0.4375), ("maximize", 0.625, 0.5625)])
 def test_objective_and_acceptance_in_both_directions(direction, mean, expected):
@@ -371,7 +405,6 @@ def test_objective_and_acceptance_in_both_directions(direction, mean, expected):
     assert objective(candidate, SearchConfig(), direction) == expected
     assert accepts(candidate, parent, SearchConfig(), direction)
     assert not accepts({**candidate, "fold_std": 0.75}, parent, SearchConfig(), direction)
-    assert not accepts(candidate, parent, SearchConfig(acceptance_epsilon=0.0625), direction)
     with pytest.raises(ValueError, match="Direction"):
         objective(candidate, SearchConfig(), "ascending")
 
@@ -501,7 +534,7 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     assert route_b.reason == "routine"
 
 
-def test_memory_truncation_and_reset_charter_guidance(tmp_path):
+def test_memory_truncation_and_reset_guidance(tmp_path):
     task = load_task("pkdd15_taxi")
     store = Store(tmp_path / "state.db")
     store.initialize(**task.metadata())
@@ -522,14 +555,13 @@ def test_memory_truncation_and_reset_charter_guidance(tmp_path):
         )
         conn.execute("UPDATE islands SET generation=1, last_status='reset' WHERE id=0")
 
-    search = SearchConfig(islands=2, island_charters=("Tree charter", "Retrieval charter"))
+    search = SearchConfig(islands=2)
     _, job_reset = store.reserve(10, 10, islands=2)
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_reset,))
     route, _, brief = choose_route(store, job_reset, search, AblationConfig(enable_feedback=False), task, None)
     assert route.reason == "reset"
-    assert "restart cleanly under its own direction" in brief
-    assert "Tree charter" in brief
+    assert "Autonomously choose a strong, clean modeling paradigm" in brief
     assert "B" * 250 not in brief
     assert "..." in brief
     stag_brief = render_brief(
@@ -540,10 +572,8 @@ def test_memory_truncation_and_reset_charter_guidance(tmp_path):
         diagnostics=None,
         partner_source=None,
         ablation=AblationConfig(),
-        charter="Tree charter",
     )
     assert "## Stagnation guidance" in stag_brief
-    assert "Final cross-family ensembling" in stag_brief
 
 
 def test_autonomous_sibling_visibility_during_staggered_cold_start(tmp_path):
