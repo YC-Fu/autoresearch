@@ -42,7 +42,23 @@ CREATE INDEX IF NOT EXISTS job_queue ON jobs(state, id);
 CREATE TABLE IF NOT EXISTS beliefs (
     job_id INTEGER PRIMARY KEY REFERENCES jobs(id), island INTEGER NOT NULL,
     generation INTEGER NOT NULL, axis TEXT NOT NULL, hypothesis TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL, accepted INTEGER NOT NULL, delta REAL
+);
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger TEXT NOT NULL,
+    at_completed INTEGER NOT NULL,
+    tier TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    plan_json TEXT,
+    error TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    simulated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, job_id INTEGER REFERENCES jobs(id), kind TEXT NOT NULL,
@@ -235,6 +251,63 @@ class Store:
     def completed(self) -> int:
         with self.connection() as conn:
             return conn.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0]
+
+    def record_plan(self, *, trigger: str, at_completed: int, tier: str, model_id: str, status: str,
+                    plan: dict | None, error: str | None, input_tokens: int, output_tokens: int,
+                    cost_usd: float, simulated: bool) -> int:
+        plan_text = json.dumps(plan, ensure_ascii=False, allow_nan=False) if plan is not None else None
+        with self.connection(write=True) as conn:
+            plan_id = conn.execute(
+                """INSERT INTO plans(trigger, at_completed, tier, model_id, status, plan_json, error,
+                   input_tokens, output_tokens, cost_usd, simulated)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                (trigger, at_completed, tier, model_id, status, plan_text, error,
+                 input_tokens, output_tokens, cost_usd, int(simulated)),
+            ).fetchone()[0]
+            event(conn, "plan", {"plan_id": plan_id, "trigger": trigger, "at_completed": at_completed,
+                                 "tier": tier, "status": status})
+            return int(plan_id)
+
+    def latest_plan(self, *, ok_only: bool = False) -> sqlite3.Row | None:
+        with self.connection() as conn:
+            if ok_only:
+                return conn.execute("SELECT * FROM plans WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
+            return conn.execute("SELECT * FROM plans ORDER BY id DESC LIMIT 1").fetchone()
+
+    def plans(self) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM plans ORDER BY id").fetchall()
+
+    def has_reset_since(self, finished_order: int) -> bool:
+        with self.connection() as conn:
+            count = conn.execute(
+                """SELECT COUNT(*) FROM events e JOIN jobs j ON j.id = e.job_id
+                   WHERE e.kind='island_reset' AND j.finished_order > ?""",
+                (finished_order,),
+            ).fetchone()[0]
+            return bool(count)
+
+    def global_stagnation(self, direction: Direction) -> int:
+        with self.connection() as conn:
+            baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()
+            if baseline is None:
+                return 0
+            best = float(baseline["primary_metric"])
+            rows = conn.execute(
+                """SELECT j.finished_order, j.accepted, p.primary_metric
+                   FROM jobs j LEFT JOIN programs p ON p.job_id = j.id
+                   WHERE j.state='done' ORDER BY j.finished_order"""
+            ).fetchall()
+            if not rows:
+                return 0
+            last_improved = 0
+            for row in rows:
+                if row["accepted"] and row["primary_metric"] is not None:
+                    metric = float(row["primary_metric"])
+                    if direction.sign * metric < direction.sign * best:
+                        best = metric
+                        last_improved = int(row["finished_order"])
+            return int(rows[-1]["finished_order"]) - last_improved
 
     def complementary(self, reference: sqlite3.Row, candidates: list[sqlite3.Row],
                       compute_residuals: Callable[[np.ndarray], np.ndarray], direction: Direction,

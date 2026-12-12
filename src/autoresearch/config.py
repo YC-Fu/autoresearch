@@ -14,7 +14,6 @@ from autoresearch.task import validate_task_name
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "configs" / "models"
 TASKS_DIR = ROOT / "configs" / "tasks"
-ROUTING_MODES = ("standard", "flash_first", "flash_only")
 
 
 def load_env(path: Path) -> None:
@@ -106,25 +105,23 @@ class SearchConfig:
     max_evaluations: int = 8
     num_agents: int = 1
     num_evaluators: int = 1
-    routing_mode: str = "standard"
+    pro_coding: bool = False
     reset_every: int = 25
     stage1_margin: float = 0.20
     sampling_temperature: float = 0.015
-    stagnation_threshold: int = 3
-    pro_cooldown: int = 4
+    stagnation_threshold: int = 4
     island_top_k: int = 5
     acceptance_alpha: float = 0.25
     complementarity_gain: float = 0.002
 
     def __post_init__(self) -> None:
-        if self.routing_mode not in ROUTING_MODES:
-            raise ValueError(f"Invalid routing_mode: expected one of {', '.join(ROUTING_MODES)}")
         for field in fields(self):
-            if field.name == "routing_mode":
-                continue
             value = getattr(self, field.name)
-            if field.type == "int":
-                minimum = 0 if field.name in {"reset_every", "pro_cooldown"} else 1
+            if field.type == "bool":
+                if type(value) is not bool:
+                    raise ValueError(f"Invalid {field.name}: expected boolean")
+            elif field.type == "int":
+                minimum = 0 if field.name == "reset_every" else 1
                 if type(value) is not int or value < minimum:
                     raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
             elif field.name == "sampling_temperature":
@@ -136,6 +133,18 @@ class SearchConfig:
     @property
     def max_pending_jobs(self) -> int:
         return 1 if self.islands == 1 else max(self.num_agents, self.num_evaluators) + 1
+
+    @property
+    def pro_coding_cap(self) -> int:
+        return max(self.islands, int(self.max_evaluations * 0.20))
+
+    @property
+    def replan_cooldown(self) -> int:
+        return max(8, self.max_evaluations // 5)
+
+    @property
+    def replan_tail_guard(self) -> int:
+        return 4
 
 
 @dataclass(frozen=True)
@@ -179,8 +188,22 @@ class Config:
 
     def __post_init__(self) -> None:
         validate_task_name(self.task)
-        if self.search.routing_mode != "flash_only" and self.models.pro is None:
-            raise ValueError(f"--pro-model is required when --routing-mode is {self.search.routing_mode!r}")
+        if self.search.pro_coding and self.models.pro is None:
+            raise ValueError("--pro-coding requires --pro-model")
+        if self.models.pro is not None and not self.search.pro_coding and not self.ablation.enable_planning:
+            raise ValueError("--pro-model has no active role when --no-planning is set without --pro-coding")
+
+    @property
+    def uses_pro_model(self) -> bool:
+        return self.models.pro is not None and (self.ablation.enable_planning or self.search.pro_coding)
+
+    @property
+    def planner_tier(self) -> str:
+        return "pro" if self.models.pro is not None else "flash"
+
+    @property
+    def planner_model(self) -> ModelSpec:
+        return self.models.pro if self.models.pro is not None else self.models.flash
 
 
 def read_yaml(path: Path) -> dict:
@@ -240,12 +263,12 @@ def build_config(
     *,
     task: str,
     flash_model: str | Path | ModelSpec,
-    routing_mode: str,
     islands: int,
     num_agents: int,
     num_evaluators: int,
     max_evaluations: int,
     pro_model: str | Path | ModelSpec | None = None,
+    pro_coding: bool = False,
     reset_every: int = 25,
     timeout_s: int | None = None,
     flash_effort: str | None = None,
@@ -275,7 +298,7 @@ def build_config(
             max_evaluations=max_evaluations,
             num_agents=num_agents,
             num_evaluators=num_evaluators,
-            routing_mode=routing_mode,
+            pro_coding=pro_coding,
             reset_every=reset_every,
             stage1_margin=task_spec.stage1_margin,
             sampling_temperature=task_spec.sampling_temperature,

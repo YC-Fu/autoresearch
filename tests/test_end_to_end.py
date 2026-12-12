@@ -34,7 +34,7 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
             task="pkdd15_taxi",
             flash_model="qwen4_35b_a3b",
             pro_model="claude_opus_5_5",
-            routing_mode="standard",
+            pro_coding=True,
             islands=3,
             num_agents=workers,
             num_evaluators=workers,
@@ -55,15 +55,20 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
         store = Store(run / "state.db")
         with store.connection() as conn:
             jobs = list(conn.execute("SELECT * FROM jobs ORDER BY id"))
+            plans = list(conn.execute("SELECT * FROM plans ORDER BY id"))
             assert all(job["state"] == "done" and job["cost_usd"] > 0 for job in jobs)
+            assert len(plans) == 1 and plans[0]["trigger"] == "initial" and plans[0]["tier"] == "pro"
+            assert plans[0]["status"] == "ok" and plans[0]["cost_usd"] > 0
             assert {job["status"] for job in jobs} >= {"evaluated", "stage1_pruned"}
             assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='claimed'").fetchone()[0] == 3
             assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='island_reset'").fetchone()[0] == 1
             if crashes:
                 assert jobs[-1]["status"] == "smoke_failed"
                 assert "Scripted mock candidate crash" in json.loads(jobs[-1]["result"])["error"]
+        assert "## Research plan & advisor guidance" in (run / "proposals/1/round_brief.md").read_text()
         assert (run / "proposals/1/proposal.diff").stat().st_size > 0
         assert (run / "proposals/1/agent_meta.json").is_file()
+        assert (run / "plans/1_initial/plan_meta.json").is_file()
         assert (run / "campaign.log").is_file() and "DONE exp=" in (run / "campaign.log").read_text()
         assert not list((run / "scratch").iterdir())
         runs.append(run)
@@ -107,7 +112,6 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
 
 
 def test_independent_maximize_task_runs_all_hooks(tmp_path, monkeypatch):
-    # Make a standalone task available through the same discovery path as pkdd15_taxi.
     registry = tmp_path / "tasks"
     task_dir = registry / "auc_example"
     (task_dir / "baseline").mkdir(parents=True)
@@ -160,7 +164,7 @@ def final_test(solution, prepared_dir, output_dir, **kwargs):
 def mock_proposal(code, brief, round_id):
     assert "Parent validation AUC" in brief
     hypothesis = {"hypothesis": "new model", "axis": "model", "expected_slice_impact": "all rows",
-                  "last_round_diagnosis": "baseline"}
+                  "rationale": "baseline"}
     return f"SCORE = {[0.4, 0.9, 0.8][round_id - 1]}\\n", hypothesis
 ''')
     data, sample, run = [tmp_path / name for name in ("data", "sample", "run")]
@@ -187,14 +191,13 @@ def mock_proposal(code, brief, round_id):
     assert "验证指标为 AUC（越高越好）" in (analyze([run]) / "summary.md").read_text()
 
 
-def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared):
+def test_proposal_and_planner_failures_do_not_abort_campaign(tmp_path, prepared):
     data, sample, _ = prepared
     task = load_task("pkdd15_taxi")
     config = build_config(
         task="pkdd15_taxi",
         flash_model="qwen4_35b_a3b",
         pro_model="claude_opus_5_5",
-        routing_mode="standard",
         islands=2,
         num_agents=1,
         num_evaluators=1,
@@ -211,12 +214,17 @@ def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared):
                 raise RuntimeError("Simulated 502 upstream gateway error")
             return super().propose(sandbox, model, round_id=round_id, trace_dir=trace_dir)
 
+        def plan(self, prompt, model, *, system_prompt, trace_dir=None):
+            raise RuntimeError("Simulated planner failure")
+
     run = tmp_path / "resilient"
     summary = run_campaign(config, run, adapter=FlakyMockAdapter(task.mock_proposal))
     assert summary["completed"] == 3
     store = Store(run / "state.db")
     with store.connection() as conn:
         jobs = list(conn.execute("SELECT id, status, smoke_error FROM jobs ORDER BY id"))
+        plans = list(conn.execute("SELECT trigger, status, error FROM plans ORDER BY id"))
+        assert len(plans) == 1 and plans[0]["status"] == "failed" and "Simulated planner" in plans[0]["error"]
         assert jobs[0]["status"] == "smoke_failed"
         assert "Simulated 502" in jobs[0]["smoke_error"]
         assert any(j["status"] == "evaluated" for j in jobs[1:])
@@ -224,14 +232,14 @@ def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared):
         assert belief0["axis"] == "proposal_adapter"
 
 
-def test_flash_first_and_flash_only_routing_modes_end_to_end(tmp_path, monkeypatch):
+def test_planning_replanning_pro_coding_and_no_planning_end_to_end(tmp_path, monkeypatch):
     registry = tmp_path / "tasks"
     task_dir = registry / "routing_example"
     (task_dir / "baseline").mkdir(parents=True)
     monkeypatch.setattr(tasks, "__file__", str(registry / "__init__.py"))
     monkeypatch.setattr(tasks, "__path__", [str(registry)])
     (task_dir / "baseline/solution.py").write_text("SCORE = 0.5\n")
-    (task_dir / "program.md").write_text("# Routing mode test\n")
+    (task_dir / "program.md").write_text("# Planning and routing test\n")
     (task_dir / "__init__.py").write_text('''
 import json
 import numpy as np
@@ -264,8 +272,8 @@ def final_test(solution, prepared_dir, output_dir, **kwargs):
 
 def mock_proposal(code, brief, round_id):
     hypothesis = {"hypothesis": f"attempt {round_id}", "axis": "tune",
-                  "expected_slice_impact": "all", "last_round_diagnosis": "none"}
-    # Round 1 beats baseline (0.6), all subsequent rounds stagnate (0.55) to exercise cooldown
+                  "expected_slice_impact": "all", "rationale": "testing"}
+    # Round 1 beats baseline (0.6), all subsequent rounds stagnate (0.55) to trigger replanning & pro_coding cap.
     val = 0.6 if round_id == 1 else 0.55
     return f"SCORE = {val}\\n", hypothesis
 ''')
@@ -277,60 +285,63 @@ def mock_proposal(code, brief, round_id):
     flash_model = load_model_spec("qwen4_35b_a3b")
     pro_model = load_model_spec("claude_opus_5_5")
     task = load_task("routing_example")
-    # 1 island, stagnation_threshold=2, pro_cooldown=2, 8 evals:
-    # R1: cold_start (pro, improves best -> stag=0)
-    # R2: routine (flash, stag->1)
-    # R3: routine (flash, stag->2)
-    # R4: stagnation (pro, stag->3)
-    # R5: routine (flash cooldown 1, stag->4)
-    # R6: routine (flash cooldown 2, stag->5)
-    # R7: stagnation (pro, stag->6)
-    # R8: routine (flash cooldown 1, stag->7)
-    flash_first_cfg = Config(
+
+    # 1. Default Pro-Advisor + Flash-only coding over 14 evals (replan_cooldown=8, tail_guard=4):
+    #    - Plan #1 at completed=0 (initial, tier=pro)
+    #    - Plan #2 at completed=8 (stagnation, tier=pro)
+    #    - No Plan #3 at completed=11..14 due to tail guard / cooldown
+    #    - All 14 coding jobs run on flash!
+    adv_cfg = Config(
         task="routing_example",
         models=ModelsConfig(flash=flash_model, pro=pro_model),
         search=SearchConfig(
-            islands=1,
-            max_evaluations=8,
-            num_agents=1,
-            num_evaluators=1,
-            reset_every=0,
-            stagnation_threshold=2,
-            routing_mode="flash_first",
-            pro_cooldown=2,
+            islands=1, max_evaluations=14, num_agents=1, num_evaluators=1,
+            pro_coding=False, reset_every=0, stagnation_threshold=4,
         ),
         ablation=AblationConfig(),
         execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
-    run_ff = tmp_path / "flash_first"
-    run_campaign(flash_first_cfg, run_ff, adapter=MockAgentAdapter(task.mock_proposal))
-    assert "routing=flash_first" in (run_ff / "campaign.log").read_text()
-    with Store(run_ff / "state.db").connection() as conn:
-        routes = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
-    assert routes == [
-        ("pro", "cold_start"),
-        ("flash", "routine"),
-        ("flash", "routine"),
-        ("pro", "stagnation"),
-        ("flash", "routine"),
-        ("flash", "routine"),
-        ("pro", "stagnation"),
-        ("flash", "routine"),
-    ]
+    run_adv = tmp_path / "pro_advisor"
+    run_campaign(adv_cfg, run_adv, adapter=MockAgentAdapter(task.mock_proposal))
+    assert "planning=on(pro) pro_coding=off" in (run_adv / "campaign.log").read_text()
+    with Store(run_adv / "state.db").connection() as conn:
+        plans_adv = [(r["trigger"], r["at_completed"], r["tier"], r["status"])
+                     for r in conn.execute("SELECT trigger, at_completed, tier, status FROM plans ORDER BY id")]
+        routes_adv = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
+    assert plans_adv == [("initial", 0, "pro", "ok"), ("stagnation", 8, "pro", "ok")]
+    assert all(tier == "flash" for tier, _ in routes_adv)
+    # Brief for job 9 (after replan at completed=8) should carry plan #2!
+    assert "plan #2, trigger=stagnation" in (run_adv / "proposals/9/round_brief.md").read_text()
 
-    # Same setup in flash_only works with pro=None, never calls pro, and preserves real reasons
-    flash_only_cfg = replace(
-        flash_first_cfg,
-        models=ModelsConfig(flash=flash_model, pro=None),
-        search=replace(flash_first_cfg.search, routing_mode="flash_only"),
+    # 2. --pro-coding + --no-planning over 14 evals (pro_coding_cap = max(1, int(14 * 0.20)) = 2):
+    #    R1: cold_start -> pro (#1), improves best (stag=0)
+    #    R2..R5: stag 0..3 -> routine (flash)
+    #    R6: stag=4 (4%4==0) -> stagnation -> pro (#2, hits cap=2!)
+    #    R7..R9: routine (flash)
+    #    R10: stag=8 (8%4==0) -> stagnation, but cap=2 reached -> flash!
+    #    Plans: 0 rows (planning disabled).
+    pc_cfg = Config(
+        task="routing_example",
+        models=ModelsConfig(flash=flash_model, pro=pro_model),
+        search=SearchConfig(
+            islands=1, max_evaluations=14, num_agents=1, num_evaluators=1,
+            pro_coding=True, reset_every=0, stagnation_threshold=4,
+        ),
+        ablation=AblationConfig(enable_planning=False),
+        execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
-    run_fo = tmp_path / "flash_only"
-    run_campaign(flash_only_cfg, run_fo, adapter=MockAgentAdapter(task.mock_proposal))
-    assert "routing=flash_only" in (run_fo / "campaign.log").read_text()
-    with Store(run_fo / "state.db").connection() as conn:
-        routes_fo = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
-    assert all(tier == "flash" for tier, _ in routes_fo)
-    assert [reason for _, reason in routes_fo] == [reason for _, reason in routes]
+    run_pc = tmp_path / "pro_coding_no_plan"
+    run_campaign(pc_cfg, run_pc, adapter=MockAgentAdapter(task.mock_proposal))
+    assert "planning=off pro_coding=on" in (run_pc / "campaign.log").read_text()
+    with Store(run_pc / "state.db").connection() as conn:
+        plans_pc = list(conn.execute("SELECT * FROM plans"))
+        routes_pc = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
+    assert plans_pc == []
+    assert "## Research plan & advisor guidance" not in (run_pc / "proposals/1/round_brief.md").read_text()
+    assert sum(1 for tier, _ in routes_pc if tier == "pro") == 2
+    assert routes_pc[0] == ("pro", "cold_start")
+    assert routes_pc[5] == ("pro", "stagnation")
+    assert routes_pc[9] == ("flash", "stagnation")
 
 
 def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
@@ -342,7 +353,6 @@ def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
         task="pkdd15_taxi",
         flash_model="qwen4_35b_a3b",
         pro_model="claude_opus_5_5",
-        routing_mode="standard",
         islands=1,
         num_agents=1,
         num_evaluators=1,
@@ -355,7 +365,6 @@ def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
     run = tmp_path / "incomplete"
     run_campaign(config, run, adapter=MockAgentAdapter(task.mock_proposal))
 
-    # Simulate an in-progress campaign whose target max_evaluations exceeds completed jobs.
     manifest_path = run / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["config"]["search"]["max_evaluations"] = 10
@@ -364,7 +373,6 @@ def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
     with pytest.raises(ValueError, match="Finish the campaign"):
         final_test(run, None, private)
 
-    # Holding the campaign lock must not block allow_incomplete live snapshot export.
     with (run / ".campaign.lock").open("a") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         report = final_test(run, None, private, ensemble=True, allow_incomplete=True)

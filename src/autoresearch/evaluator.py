@@ -74,9 +74,12 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
         if updated.rowcount != 1:
             raise RuntimeError(f"Job {job_id} is not running")
         hypothesis = json.loads(job["hypothesis"])
-        conn.execute("INSERT INTO beliefs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                     (job_id, job["island"], stored_generation, hypothesis["axis"], hypothesis["hypothesis"],
-                      status, accepted, delta))
+        conn.execute(
+            """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (job_id, job["island"], stored_generation, hypothesis["axis"], hypothesis["hypothesis"],
+             hypothesis.get("rationale", ""), status, accepted, delta),
+        )
         event(conn, "evaluation", {"status": status, "disposition": result["disposition"], "order": completed}, job_id)
         if current or accepted:
             next_stagnation = 0 if improves_best else island["stagnation"] + 1

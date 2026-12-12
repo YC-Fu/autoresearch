@@ -101,7 +101,7 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
         _, job_id = store.reserve(20, 20)
         route = {"island": island, "generation": generation, "parent_id": parent_id,
                  "partner_id": None, "tier": "flash", "reason": "routine"}
-        hyp = {"hypothesis": f"h{score}", "last_round_diagnosis": "d", "axis": "model", "expected_slice_impact": "all"}
+        hyp = {"hypothesis": f"h{score}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
         meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
         store.enqueue(job_id, route, f"s{job_id}.py", hyp, meta, None)
         job = store.claim()

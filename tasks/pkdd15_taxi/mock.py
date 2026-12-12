@@ -15,7 +15,7 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
     previous = next(line for line in brief.splitlines() if line.startswith("Parent program "))
     hypothesis = {
         "hypothesis": f"Multiplying unconstrained trip times by {scale} changes RMSLE.",
-        "last_round_diagnosis": f"{previous} used prediction scale {match[1]}.",
+        "rationale": f"{previous} used prediction scale {match[1]}.",
         "axis": "prediction_scale",
         "expected_slice_impact": ("Short-prefix trips receive lower estimates." if change < 0
                                   else "Long trips receive higher estimates before applying the physical bound."),

@@ -9,6 +9,7 @@ import numpy as np
 from autoresearch.config import AblationConfig, SearchConfig
 from autoresearch.db import Store, population
 from autoresearch.metrics import Direction
+from autoresearch.planner import island_plan_for
 from autoresearch.task import Task
 
 
@@ -22,32 +23,14 @@ class Route:
     reason: str
 
 
-def uses_pro_model(search: SearchConfig) -> bool:
-    return search.routing_mode != "flash_only"
-
-
 def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
-    if stagnation < search.stagnation_threshold:
-        return False
-    return (stagnation - search.stagnation_threshold) % (search.pro_cooldown + 1) == 0
+    return stagnation > 0 and stagnation % search.stagnation_threshold == 0
 
 
-def model_route(island, partner_id: int | None, search: SearchConfig) -> tuple[str, str]:
-    mode = search.routing_mode
-    if mode == "standard":
-        if island["last_status"] is None:
-            return "pro", "cold_start"
-        if island["last_status"] == "reset":
-            return "pro", "reset"
-        if island["last_status"] == "stage1_pruned":
-            return "pro", "prune"
-        if island["stagnation"] >= search.stagnation_threshold:
-            return "pro", "stagnation"
-        if partner_id is not None:
-            return "pro", "crossover"
-        return "flash", "routine"
-
-    escalate_tier = "pro" if mode == "flash_first" else "flash"
+def model_route(island, partner_id: int | None, search: SearchConfig,
+                *, pro_used: int = 0) -> tuple[str, str]:
+    can_pro = search.pro_coding and pro_used < search.pro_coding_cap
+    escalate_tier = "pro" if can_pro else "flash"
     if island["last_status"] is None:
         return escalate_tier, "cold_start"
     if island["last_status"] == "reset":
@@ -110,7 +93,8 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                  island_archive: list[dict] | None = None,
                  partner_blend: tuple[float, float] | None = None,
                  has_check_script: bool = False,
-                 other_islands: list[dict] | None = None) -> str:
+                 other_islands: list[dict] | None = None,
+                 advisor_plan: dict | None = None) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
              f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
     visible_other_islands = _sanitize_other_islands(other_islands, ablation)
@@ -152,7 +136,7 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                   "If the evidence points to a different method, route reconstruction, target, or model family, "
                   "propose that instead of a small feature patch; the diff may be large.",
                   "workspace/hypothesis.json must be a JSON object with exactly these four non-empty string fields:",
-                  "hypothesis, last_round_diagnosis, axis, expected_slice_impact.",
+                  "hypothesis, rationale, axis, expected_slice_impact.",
                   "Do not create any other file in the sandbox."])
     if has_check_script:
         lines.extend([
@@ -178,9 +162,24 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                       f"Parent validation {metric_name}: {parent['primary_metric']:.6f}.",
                       json.dumps(diagnostics, ensure_ascii=False) if diagnostics else "No slice diagnostics available."])
     if ablation.enable_planning:
-        lines.extend(["", "## Planning", "",
-                      "Choose one modeling change, feature improvement, or structurally different approach; "
-                      "name its expected slice impact and verify the contract before submission."])
+        lines.extend(["", "## Research plan & advisor guidance", ""])
+        if advisor_plan is not None:
+            if advisor_plan.get("global_lessons"):
+                lines.append("Global lessons: " + json.dumps(advisor_plan["global_lessons"], ensure_ascii=False))
+            if advisor_plan.get("island_plan"):
+                lines.append(
+                    f"Island {route.island} plan (plan #{advisor_plan['plan_id']}, trigger={advisor_plan['trigger']}): "
+                    + json.dumps(advisor_plan["island_plan"], ensure_ascii=False)
+                )
+            lines.append(
+                "Follow this island's assigned paradigm and prioritize the concrete hypotheses above unless "
+                "the latest diagnostics clearly show a higher-impact fix."
+            )
+        else:
+            lines.append(
+                "Choose one modeling change, feature improvement, or structurally different approach; "
+                "name its expected slice impact and verify the contract before submission."
+            )
     if ablation.enable_planning and partner_source is not None:
         blend_note = ""
         if partner_blend is not None:
@@ -249,13 +248,18 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                     partner_blend = (match.weight, match.gain)
 
         partner_id = partner["id"] if partner is not None else None
-        tier, reason = model_route(island, partner_id, search)
+        pro_used = int(conn.execute("SELECT COUNT(*) FROM jobs WHERE tier='pro'").fetchone()[0])
+        tier, reason = model_route(island, partner_id, search, pro_used=pro_used)
         route = Route(island_id, island["generation"], parent["id"], partner_id, tier, reason)
         conn.execute(
             """UPDATE jobs SET island=?, generation=?, parent_id=?, partner_id=?, tier=?, reason=?
                WHERE id=? AND state='preparing'""",
             (route.island, route.generation, route.parent_id, route.partner_id, route.tier, route.reason, job_id),
         )
+        advisor_plan = None
+        if ablation.enable_planning:
+            plan_row = conn.execute("SELECT * FROM plans WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
+            advisor_plan = island_plan_for(plan_row, island_id)
 
         island_archive = []
         for program in eligible[:search.island_top_k]:
@@ -280,8 +284,13 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
 
         memory: dict[str, list[dict]] = {}
         if ablation.enable_memory:
-            island_recent = [
-                {
+            island_recent = []
+            for row in conn.execute(
+                """SELECT generation, axis, hypothesis, rationale, status, accepted, delta FROM beliefs
+                   WHERE island=? ORDER BY job_id DESC LIMIT 6""",
+                (island_id,),
+            ):
+                item: dict[str, object] = {
                     "generation": row["generation"],
                     "axis": row["axis"],
                     "hypothesis": _summarize_text(row["hypothesis"], 220),
@@ -289,12 +298,9 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                     "accepted": row["accepted"],
                     "delta": round(float(row["delta"]), 6) if row["delta"] is not None else None,
                 }
-                for row in conn.execute(
-                    """SELECT generation, axis, hypothesis, status, accepted, delta FROM beliefs
-                       WHERE island=? ORDER BY job_id DESC LIMIT 6""",
-                    (island_id,),
-                )
-            ]
+                if row["rationale"]:
+                    item["rationale"] = _summarize_text(row["rationale"], 160)
+                island_recent.append(item)
             order = direction.sql_order
             global_confirmed = [
                 {
@@ -361,6 +367,6 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
         partner_source=partner_source, ablation=ablation,
         island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
-        other_islands=other_islands,
+        other_islands=other_islands, advisor_plan=advisor_plan,
     )
     return route, parent["solution_path"], brief

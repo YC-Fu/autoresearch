@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -14,8 +15,27 @@ from typing import Protocol
 from autoresearch.config import ModelSpec
 
 
+_RETRYABLE_PROVIDER_ERROR = re.compile(
+    r"upstream stream closed|stream closed|premature close|socket hang up|"
+    r"connection reset|econnreset|econnrefused|etimedout|broken pipe|"
+    r"fetch failed|network error|empty response|bad gateway|"
+    r"service unavailable|gateway timeout|overloaded|rate.?limit|"
+    r"\b(?:429|502|503|504)\b",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class ProposalResult:
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    simulated: bool
+
+
+@dataclass(frozen=True)
+class PlanCallResult:
+    text: str
     input_tokens: int
     output_tokens: int
     cost_usd: float
@@ -26,9 +46,12 @@ class AgentAdapter(Protocol):
     def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
                 trace_dir: Path | None = None) -> ProposalResult: ...
 
+    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
+             trace_dir: Path | None = None) -> PlanCallResult: ...
+
 
 class PiAgentAdapter:
-    def __init__(self, *, max_retries: int = 2, retry_delay_s: float = 2.0):
+    def __init__(self, *, max_retries: int = 4, retry_delay_s: float = 3.0):
         self.max_retries = max_retries
         self.retry_delay_s = retry_delay_s
 
@@ -51,17 +74,7 @@ class PiAgentAdapter:
         started = time.monotonic()
         attempts = 0
         with tempfile.TemporaryDirectory(prefix="pi-agent-") as agent_dir:
-            models_cfg = {
-                "providers": {
-                    "custom": {
-                        "baseUrl": config["base_url"],
-                        "apiKey": config["api_key"],
-                        "api": "openai-completions",
-                        "models": [{"id": config["model_id"], "maxTokens": config["max_tokens"]}],
-                    }
-                }
-            }
-            (Path(agent_dir) / "models.json").write_text(json.dumps(models_cfg, indent=2))
+            _write_models_cfg(Path(agent_dir), config)
             cmd = [
                 "pi",
                 "-p",
@@ -76,11 +89,7 @@ class PiAgentAdapter:
                 str(config["reasoning_effort"]),
                 brief,
             ]
-            env = os.environ.copy()
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-                        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-                env[var] = "1"
+            env = _base_pi_env()
             stdout, stderr = "", ""
             for attempt in range(1, self.max_retries + 2):
                 attempts = attempt
@@ -94,10 +103,17 @@ class PiAgentAdapter:
                 try:
                     stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
                                                    trace_dir=trace_dir)
-                    break
                 except RuntimeError as exc:
                     if attempt > self.max_retries or "exceeded " in str(exc):
                         raise
+                    continue
+                provider_error = _extract_pi_error(stdout)
+                if provider_error is not None:
+                    _write_failure_trace(trace_dir, stdout, stderr)
+                    if attempt <= self.max_retries and _is_retryable_pi_error(provider_error):
+                        continue
+                    raise RuntimeError(f"pi provider error: {provider_error}")
+                break
         elapsed_s = round(time.monotonic() - started, 2)
         input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
         if trace_dir is not None:
@@ -121,9 +137,114 @@ class PiAgentAdapter:
             (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return ProposalResult(input_tokens, output_tokens, cost_usd, False)
 
+    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
+             trace_dir: Path | None = None) -> PlanCallResult:
+        config = model.resolve_runtime()
+        started = time.monotonic()
+        attempts = 0
+        with tempfile.TemporaryDirectory(prefix="pi-plan-") as work_dir:
+            agent_dir = Path(work_dir) / "agent"
+            cwd = Path(work_dir) / "cwd"
+            agent_dir.mkdir()
+            cwd.mkdir()
+            _write_models_cfg(agent_dir, config)
+            cmd = [
+                "pi",
+                "-p",
+                "--mode",
+                "json",
+                "--no-session",
+                "--no-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--system-prompt",
+                system_prompt,
+                "--agent-dir",
+                str(agent_dir),
+                "--model",
+                f"custom/{config['model_id']}",
+                "--thinking",
+                str(config["reasoning_effort"]),
+                prompt,
+            ]
+            env = _base_pi_env()
+            stdout, stderr, text = "", "", ""
+            for attempt in range(1, self.max_retries + 2):
+                attempts = attempt
+                if attempt > 1 and self.retry_delay_s > 0:
+                    time.sleep(self.retry_delay_s * (attempt - 1))
+                try:
+                    stdout, stderr = _run_isolated(cmd, cwd=cwd, env=env, timeout=config["timeout_s"],
+                                                   trace_dir=trace_dir, trace_prefix="plan")
+                except RuntimeError as exc:
+                    if attempt > self.max_retries or "exceeded " in str(exc):
+                        raise
+                    continue
+                provider_error = _extract_pi_error(stdout)
+                if provider_error is not None:
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="plan")
+                    if attempt <= self.max_retries and _is_retryable_pi_error(provider_error):
+                        continue
+                    raise RuntimeError(f"pi plan provider error: {provider_error}")
+                text = _extract_pi_text(stdout).strip()
+                if not text:
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="plan")
+                    if attempt <= self.max_retries:
+                        continue
+                    raise RuntimeError("pi plan returned empty assistant response")
+                break
+        elapsed_s = round(time.monotonic() - started, 2)
+        input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            (trace_dir / "plan_prompt.md").write_text(prompt, encoding="utf-8")
+            (trace_dir / "plan_response.txt").write_text(text, encoding="utf-8")
+            (trace_dir / "plan_trace.jsonl").write_text(stdout, encoding="utf-8")
+            if stderr:
+                (trace_dir / "plan_stderr.log").write_text(stderr, encoding="utf-8")
+            meta = {
+                "model_id": config["model_id"],
+                "reasoning_effort": config["reasoning_effort"],
+                "max_tokens": config["max_tokens"],
+                "base_url": config["base_url"],
+                "attempts": attempts,
+                "elapsed_s": elapsed_s,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+            }
+            (trace_dir / "plan_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return PlanCallResult(text, input_tokens, output_tokens, cost_usd, False)
+
+
+def _write_models_cfg(agent_dir: Path, config: dict) -> None:
+    models_cfg = {
+        "providers": {
+            "custom": {
+                "baseUrl": config["base_url"],
+                "apiKey": config["api_key"],
+                "api": "openai-completions",
+                "models": [{"id": config["model_id"], "maxTokens": config["max_tokens"]}],
+            }
+        }
+    }
+    (agent_dir / "models.json").write_text(json.dumps(models_cfg, indent=2))
+
+
+def _base_pi_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        env[var] = "1"
+    return env
+
 
 def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
-                  trace_dir: Path | None = None) -> tuple[str, str]:
+                  trace_dir: Path | None = None, trace_prefix: str = "agent") -> tuple[str, str]:
     with subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -138,26 +259,26 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: in
         except subprocess.TimeoutExpired as exc:
             _kill_group(proc.pid)
             tail_out, tail_err = proc.communicate()
-            _write_failure_trace(trace_dir, tail_out or exc.stdout, tail_err or exc.stderr)
+            _write_failure_trace(trace_dir, tail_out or exc.stdout, tail_err or exc.stderr, prefix=trace_prefix)
             detail = _format_tail(tail_out or exc.stdout, tail_err or exc.stderr)
-            raise RuntimeError(f"pi proposal exceeded {timeout}s{detail}") from exc
+            raise RuntimeError(f"pi {trace_prefix} exceeded {timeout}s{detail}") from exc
         except BaseException:
             _kill_group(proc.pid)
             proc.wait()
             raise
         if proc.returncode:
-            _write_failure_trace(trace_dir, stdout, stderr)
+            _write_failure_trace(trace_dir, stdout, stderr, prefix=trace_prefix)
             detail = (stderr or stdout or "").strip()[-2000:]
-            raise RuntimeError(f"pi proposal failed with exit code {proc.returncode}: {detail}")
+            raise RuntimeError(f"pi {trace_prefix} failed with exit code {proc.returncode}: {detail}")
         return stdout, stderr
 
 
 def _write_failure_trace(trace_dir: Path | None, stdout: str | bytes | None,
-                         stderr: str | bytes | None) -> None:
+                         stderr: str | bytes | None, *, prefix: str = "agent") -> None:
     if trace_dir is None:
         return
     trace_dir.mkdir(parents=True, exist_ok=True)
-    for name, value in (("agent_trace.jsonl", stdout), ("agent_stderr.log", stderr)):
+    for name, value in ((f"{prefix}_trace.jsonl", stdout), (f"{prefix}_stderr.log", stderr)):
         if value:
             text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
             (trace_dir / name).write_text(text, encoding="utf-8")
@@ -180,10 +301,8 @@ def _format_tail(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
     return detail
 
 
-def _parse_pi_usage(stdout: str) -> tuple[int, int, float]:
-    input_tokens = 0
-    output_tokens = 0
-    cost_usd = 0.0
+def _iter_pi_events(stdout: str) -> list[dict]:
+    events = []
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
@@ -192,24 +311,108 @@ def _parse_pi_usage(stdout: str) -> tuple[int, int, float]:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict):
-            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _last_assistant_message(events: list[dict]) -> dict | None:
+    last: dict | None = None
+    for event in events:
+        msg = event.get("message")
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            last = msg
+        elif event.get("type") == "agent_end" and isinstance(event.get("messages"), list):
+            for item in reversed(event["messages"]):
+                if isinstance(item, dict) and item.get("role") == "assistant":
+                    last = item
+                    break
+    return last
+
+
+def _extract_pi_error(stdout: str) -> str | None:
+    last = _last_assistant_message(_iter_pi_events(stdout))
+    if last is not None and last.get("stopReason") == "error":
+        return str(last.get("errorMessage") or "unknown provider error")
+    return None
+
+
+def _is_retryable_pi_error(message: str) -> bool:
+    return bool(_RETRYABLE_PROVIDER_ERROR.search(message))
+
+
+def _extract_pi_text(stdout: str) -> str:
+    events = _iter_pi_events(stdout)
+    last = _last_assistant_message(events)
+    if last is not None:
+        content = last.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(block["text"])
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+            ]
+            if parts:
+                return "\n".join(parts)
+    # Fallback for simplified mock JSON lines containing top-level "text".
+    for event in reversed(events):
+        if isinstance(event.get("text"), str) and event["text"].strip():
+            return event["text"]
+    return ""
+
+
+def _usage_tuple(usage: dict) -> tuple[int, int, float]:
+    inp = int(usage.get("input_tokens") or usage.get("input") or 0)
+    inp += int(usage.get("cacheRead") or 0) + int(usage.get("cacheWrite") or 0)
+    out = int(usage.get("output_tokens") or usage.get("output") or 0)
+    cost = 0.0
+    if "cost_usd" in usage:
+        cost = float(usage["cost_usd"])
+    elif isinstance(usage.get("cost"), dict) and "total" in usage["cost"]:
+        cost = float(usage["cost"]["total"])
+    return inp, out, cost
+
+
+def _parse_pi_usage(stdout: str) -> tuple[int, int, float]:
+    events = _iter_pi_events(stdout)
+    turn_usages = [
+        _usage_tuple(event["message"]["usage"])
+        for event in events
+        if event.get("type") == "turn_end"
+        and isinstance(event.get("message"), dict)
+        and isinstance(event["message"].get("usage"), dict)
+    ]
+    if turn_usages:
+        return (
+            sum(u[0] for u in turn_usages),
+            sum(u[1] for u in turn_usages),
+            sum(u[2] for u in turn_usages),
+        )
+    input_tokens = 0
+    output_tokens = 0
+    cost_usd = 0.0
+    for event in events:
         usage = event.get("usage")
+        if not isinstance(usage, dict) and isinstance(event.get("message"), dict):
+            usage = event["message"].get("usage")
         if isinstance(usage, dict):
-            input_tokens = max(input_tokens, int(usage.get("input_tokens") or usage.get("input") or 0))
-            output_tokens = max(output_tokens, int(usage.get("output_tokens") or usage.get("output") or 0))
-            if "cost_usd" in usage:
-                cost_usd = float(usage["cost_usd"])
-            elif isinstance(usage.get("cost"), dict) and "total" in usage["cost"]:
-                cost_usd = float(usage["cost"]["total"])
+            inp, out, cost = _usage_tuple(usage)
+            input_tokens = max(input_tokens, inp)
+            output_tokens = max(output_tokens, out)
+            cost_usd = max(cost_usd, cost)
     return input_tokens, output_tokens, cost_usd
 
 
 class MockAgentAdapter:
     def __init__(self, mock_proposal: Callable[[str, str, int], tuple[str, dict]],
-                 crash_rounds: tuple[int, ...] = ()):
+                 crash_rounds: tuple[int, ...] = (),
+                 mock_plan: Callable[[str, str], str] | None = None):
         self.mock_proposal = mock_proposal
         self.crash_rounds = crash_rounds
+        self.mock_plan = mock_plan
+        self.plan_calls: list[dict] = []
 
     def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
                 trace_dir: Path | None = None) -> ProposalResult:
@@ -238,3 +441,55 @@ class MockAgentAdapter:
             }
             (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return ProposalResult(input_tokens, output_tokens, cost_usd, True)
+
+    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
+             trace_dir: Path | None = None) -> PlanCallResult:
+        self.plan_calls.append({"model_id": model.model_id, "prompt": prompt})
+        if self.mock_plan is not None:
+            text = self.mock_plan(prompt, system_prompt)
+        else:
+            match = re.search(r"islands:\s*(\d+)", prompt)
+            islands = int(match.group(1)) if match else 1
+            trig_match = re.search(r"trigger:\s*([A-Za-z0-9_]+)", prompt)
+            trigger = trig_match.group(1) if trig_match else "initial"
+            paradigms = [
+                "Tree-based gradient boosting with rich interaction features",
+                "Ordinal / threshold-calibrated probabilistic model",
+                "Regularized linear + target-encoded representation model",
+                "Rank-based or smooth non-parametric residual model",
+            ]
+            payload = {
+                "global_lessons": [
+                    f"Plan ({trigger}): prioritize generalizable features and monitor fold_std and overfit_gap.",
+                ],
+                "island_plans": [
+                    {
+                        "island": idx,
+                        "paradigm": paradigms[idx % len(paradigms)],
+                        "diagnosis": f"Island {idx} ready for {trigger} exploration under budget.",
+                        "next_hypotheses": [
+                            f"Test focused improvement on island {idx} ({trigger}) targeting weak validation slices.",
+                        ],
+                    }
+                    for idx in range(islands)
+                ],
+            }
+            text = json.dumps(payload, indent=2)
+        input_tokens = max(1, (len(prompt.encode()) + len(system_prompt.encode())) // 4)
+        output_tokens = max(1, len(text.encode()) // 4)
+        input_price, output_price = (0.50, 3.0) if model.reasoning_effort in {"high", "medium"} else (0.12, 0.60)
+        cost_usd = round((input_tokens * input_price + output_tokens * output_price) / 1e6, 8)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            (trace_dir / "plan_prompt.md").write_text(prompt, encoding="utf-8")
+            (trace_dir / "plan_response.txt").write_text(text, encoding="utf-8")
+            meta = {
+                "model_id": model.model_id,
+                "reasoning_effort": model.reasoning_effort,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "simulated": True,
+            }
+            (trace_dir / "plan_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return PlanCallResult(text, input_tokens, output_tokens, cost_usd, True)

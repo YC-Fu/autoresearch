@@ -9,7 +9,7 @@ from autoresearch.config import ROOT
 from autoresearch.task import file_hash
 
 
-HYPOTHESIS_FIELDS = {"hypothesis", "last_round_diagnosis", "axis", "expected_slice_impact"}
+HYPOTHESIS_FIELDS = {"hypothesis", "rationale", "axis", "expected_slice_impact"}
 
 
 def create_sandbox(path: Path, parent: Path, brief: str, sample_dir: Path,

@@ -8,21 +8,21 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from threading import Condition, Event
+from threading import Condition, Event, Lock
 
 from autoresearch.agent_adapter import AgentAdapter, PiAgentAdapter
 from autoresearch.config import (
     AblationConfig,
     Config,
     ROOT,
-    ROUTING_MODES,
     build_config,
 )
 from autoresearch.db import Store
 from autoresearch.evaluator import consume
 from autoresearch.log import emit
 from autoresearch.manifest import MANIFEST_VERSION, input_hashes, read_manifest, validate_extension
-from autoresearch.router import objective, uses_pro_model
+from autoresearch.planner import run_planning
+from autoresearch.router import objective
 from autoresearch.sampler import produce
 from autoresearch.task import load_task
 
@@ -43,7 +43,7 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
         if adapter is None:
             adapter = PiAgentAdapter()
             adapter.validate_endpoint(config.models.flash)
-            if uses_pro_model(config.search):
+            if config.uses_pro_model:
                 adapter.validate_endpoint(config.models.pro)
         frozen_config = json.loads(json.dumps(asdict(config)))
         frozen = {"version": MANIFEST_VERSION, **task.metadata(), "config": frozen_config,
@@ -80,9 +80,11 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
         data = task.load_validation(prepared)
         try:
             pro_id = config.models.pro.model_id if config.models.pro is not None else "none"
+            planning_tag = f"on({config.planner_tier})" if config.ablation.enable_planning else "off"
             emit(
                 run,
-                f"START exp={run.name} task={task.name} routing={config.search.routing_mode} "
+                f"START exp={run.name} task={task.name} planning={planning_tag} "
+                f"pro_coding={'on' if config.search.pro_coding else 'off'} "
                 f"islands={config.search.islands} agents={config.search.num_agents} "
                 f"evaluators={config.search.num_evaluators} evals={config.search.max_evaluations} "
                 f"flash={config.models.flash.model_id} pro={pro_id}",
@@ -107,11 +109,13 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
                 )
             baseline_stats = json.loads((run / baseline["diagnostics_path"]).read_text())
             baseline_fold0 = float(baseline_stats["fold_metrics"][0])
-            changed, stop = Condition(), Event()
+            if config.ablation.enable_planning and store.completed() == 0 and store.latest_plan(ok_only=True) is None:
+                run_planning(store, config, adapter, task, trigger="initial")
+            changed, stop, plan_lock = Condition(), Event(), Lock()
 
-            def worker(action, *args):
+            def worker(action, *args, **kwargs):
                 try:
-                    action(*args, changed, stop)
+                    action(*args, changed, stop, **kwargs)
                 except BaseException:
                     with changed:
                         stop.set()
@@ -120,7 +124,7 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
 
             search = config.search
             with ThreadPoolExecutor(max_workers=search.num_agents + search.num_evaluators) as pool:
-                futures = [pool.submit(worker, produce, store, config, adapter, task, data)
+                futures = [pool.submit(worker, produce, store, config, adapter, task, data, plan_lock=plan_lock)
                            for _ in range(search.num_agents)]
                 futures.extend(pool.submit(worker, consume, store, config, task, data, baseline_fold0)
                                for _ in range(search.num_evaluators))
@@ -157,8 +161,6 @@ def build_parser() -> argparse.ArgumentParser:
     required.add_argument("--exp-id", required=True, help="Experiment directory name under runs/<exp-id>")
     required.add_argument("--flash-model", required=True,
                           help="Flash model profile name in configs/models/ or YAML path")
-    required.add_argument("--routing-mode", required=True, choices=ROUTING_MODES,
-                          help="Model routing strategy")
     required.add_argument("--islands", required=True, type=int, help="Number of evolutionary islands")
     required.add_argument("--agents", required=True, type=int, help="Concurrent agent proposal workers")
     required.add_argument("--evaluators", required=True, type=int, help="Concurrent evaluation workers")
@@ -166,7 +168,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--pro-model", default=None,
                         help="Pro model profile name in configs/models/ or YAML path "
-                             "(required unless --routing-mode is flash_only)")
+                             "(used for planning/advisor when enabled, and structural coding with --pro-coding)")
+    parser.add_argument("--pro-coding", action="store_true",
+                        help="Escalate cold-start, reset, and stagnation code edits to the Pro model "
+                             "(requires --pro-model; capped at 20%% of budget)")
     parser.add_argument("--reset-every", type=int, default=25,
                         help="Reset the weakest island every N completed evaluations (0 disables; default: 25)")
     parser.add_argument("--timeout-s", type=int, default=None,
@@ -182,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     ablation.add_argument("--no-feedback", action="store_true",
                           help="Disable evaluation diagnostics and archive metrics")
     ablation.add_argument("--no-planning", action="store_true",
-                          help="Disable research planning, stagnation guidance, and complementary crossover")
+                          help="Disable initial/replanning advisor, stagnation guidance, and complementary crossover")
     return parser
 
 
@@ -191,7 +196,7 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         task=args.task,
         flash_model=args.flash_model,
         pro_model=args.pro_model,
-        routing_mode=args.routing_mode,
+        pro_coding=args.pro_coding,
         islands=args.islands,
         num_agents=args.agents,
         num_evaluators=args.evaluators,

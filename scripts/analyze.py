@@ -41,11 +41,15 @@ def campaign(run: Path) -> dict:
             """SELECT jobs.finished_order, events.payload FROM events JOIN jobs ON jobs.id=events.job_id
             WHERE events.kind='island_reset' ORDER BY jobs.finished_order"""
         )]
+        has_plans = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plans'"
+        ).fetchone() is not None
+        plans = [dict(row) for row in conn.execute("SELECT * FROM plans ORDER BY id")] if has_plans else []
     direction = Direction(metadata["direction"])
     accepted = [json.loads(job["result"])["primary_metric"] if job["accepted"] else direction.sign * np.inf
                 for job in jobs]
     accumulate = np.minimum.accumulate if direction is Direction.MINIMIZE else np.maximum.accumulate
-    return {"run": run, "jobs": jobs, "resets": resets, "metadata": metadata,
+    return {"run": run, "jobs": jobs, "plans": plans, "resets": resets, "metadata": metadata,
             "best": accumulate([baseline, *accepted])}
 
 
@@ -109,9 +113,15 @@ def export(runs: list[Path]) -> Path:
     save(fig, output, "island_evolution")
 
     fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
-    costs = [sum(job["cost_usd"] for job in jobs if job["tier"] == tier) for tier in ("flash", "pro")]
+    primary_plans = primary["plans"]
+    costs = [
+        sum(job["cost_usd"] for job in jobs if job["tier"] == tier)
+        + sum(plan["cost_usd"] for plan in primary_plans if plan["tier"] == tier)
+        for tier in ("flash", "pro")
+    ]
     ax.bar(["Flash 模型", "Pro 模型"], costs, width=0.45, color=["#26648d", "#158169"])
-    if jobs and all(job["simulated"] for job in jobs):
+    billable = [*jobs, *primary_plans]
+    if billable and all(item["simulated"] for item in billable):
         ax.set_title("模型档位模拟成本")
     save(fig, output, "model_cost")
 
@@ -129,13 +139,13 @@ def export(runs: list[Path]) -> Path:
              f"| 编号 | 实验 | 评估数 | 保留数 | 基线 {metric_column} | 最佳 {metric_column} | 成本（美元） |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for index, item in enumerate(campaigns, start=1):
-        costs = sum(job["cost_usd"] for job in item["jobs"])
+        costs = sum(job["cost_usd"] for job in item["jobs"]) + sum(plan["cost_usd"] for plan in item["plans"])
         kept = sum(job["accepted"] for job in item["jobs"])
         run_name = item["run"].name.replace("|", "\\|")
         lines.append(f"| {index} | {run_name} | {len(item['jobs'])} | {kept} | "
                      f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |")
-    if any(job["simulated"] for item in campaigns for job in item["jobs"]):
-        lines.extend(["", "Mock 提案的 token 与成本为模拟值。"])
+    if any(item["simulated"] for camp in campaigns for item in (*camp["jobs"], *camp["plans"])):
+        lines.extend(["", "Mock 提案与规划的 token 与成本为模拟值。"])
     lines.extend(["", "![最佳验证分数](best_metric.png)", "", "![岛屿演化与候选结果](island_evolution.png)",
                   "", "![模型档位成本](model_cost.png)"])
     if len(campaigns) > 1:

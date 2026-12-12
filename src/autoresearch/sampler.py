@@ -5,12 +5,13 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from threading import Condition, Event
+from threading import Condition, Event, Lock
 
 from autoresearch.agent_adapter import AgentAdapter, ProposalResult
 from autoresearch.config import Config
 from autoresearch.db import Store
 from autoresearch.log import emit
+from autoresearch.planner import maybe_replan
 from autoresearch.router import choose_route
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import CandidateError, Task
@@ -18,21 +19,21 @@ from autoresearch.task import CandidateError, Task
 
 PROPOSAL_FAILURE_HYPOTHESIS = {
     "hypothesis": "The proposal did not satisfy the sandbox contract.",
-    "last_round_diagnosis": "The agent did not write a valid hypothesis.json or left an invalid sandbox artifact.",
+    "rationale": "The agent did not write a valid hypothesis.json or left an invalid sandbox artifact.",
     "axis": "proposal_contract",
     "expected_slice_impact": "None; the candidate was rejected before evaluation.",
 }
 
 ADAPTER_FAILURE_HYPOTHESIS = {
     "hypothesis": "The proposal adapter failed before completing the sandbox edit.",
-    "last_round_diagnosis": "The model subprocess timed out or returned an error after retries.",
+    "rationale": "The model subprocess timed out or returned an error after retries.",
     "axis": "proposal_adapter",
     "expected_slice_impact": "None; the failed proposal was recorded without aborting the campaign.",
 }
 
 
 def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, data: object,
-            changed: Condition, stop: Event) -> None:
+            changed: Condition, stop: Event, *, plan_lock: Lock | None = None) -> None:
     search, execution = config.search, config.execution
     sample = Path(execution.sample_dir)
     check_script = task.check_script_path
@@ -40,15 +41,18 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         with changed:
             if stop.is_set():
                 return
+            has_initial_plan = config.ablation.enable_planning and store.latest_plan(ok_only=True) is not None
             state, job_id = store.reserve(
                 search.max_evaluations, search.max_pending_jobs, islands=search.islands,
-                stagger_cold_start=(search.islands > 1),
+                stagger_cold_start=(search.islands > 1 and not has_initial_plan),
             )
             if state == "exhausted":
                 return
             if state in {"full", "wait"}:
                 changed.wait()
                 continue
+        if plan_lock is not None:
+            maybe_replan(store, config, adapter, task, plan_lock)
         task.verify_integrity()
         route, parent_path, brief = choose_route(
             store, job_id, search, config.ablation, task, data,

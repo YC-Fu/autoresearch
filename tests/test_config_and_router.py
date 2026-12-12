@@ -6,10 +6,12 @@ import subprocess
 
 import pytest
 
-from autoresearch.agent_adapter import PiAgentAdapter
+from autoresearch.agent_adapter import PiAgentAdapter, _parse_pi_usage
 from autoresearch.config import (
     AblationConfig,
+    Config,
     ExecutionConfig,
+    ModelsConfig,
     SearchConfig,
     build_config,
     load_env,
@@ -21,6 +23,7 @@ from autoresearch.evaluator import build_stage1_pruner
 from autoresearch.main import build_parser, config_from_args
 from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
+from autoresearch.planner import parse_plan_json, replan_trigger
 from autoresearch.router import (
     Route,
     accepts,
@@ -28,7 +31,6 @@ from autoresearch.router import (
     model_route,
     objective,
     render_brief,
-    uses_pro_model,
 )
 from autoresearch.task import load_task
 
@@ -102,6 +104,13 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
     assert pro.reasoning_effort == "medium"
     assert pro.max_tokens == 32768
 
+    # Real pi multi-turn usage accumulates input + cacheRead, output, and cost.total across turn_end events.
+    multi_turn = (
+        '{"type":"turn_end","message":{"role":"assistant","usage":{"input":100,"cacheRead":900,"output":50,"cost":{"total":0.01}}}}\n'
+        '{"type":"turn_end","message":{"role":"assistant","usage":{"input":200,"cacheRead":800,"output":70,"cost":{"total":0.02}}}}\n'
+    )
+    assert _parse_pi_usage(multi_turn) == (2000, 120, pytest.approx(0.03))
+
     monkeypatch.delenv("FLASH_LLM_API_KEY")
     with pytest.raises(ValueError, match="FLASH_LLM_API_KEY"):
         model.resolve_runtime()
@@ -111,7 +120,7 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
         replace(model, max_tokens=0)
 
 
-def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, monkeypatch):
+def test_pi_adapter_retries_exit_and_upstream_stream_errors_and_plans(tmp_path, monkeypatch):
     monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
     monkeypatch.setenv("FLASH_LLM_API_KEY", "local-key")
     model = load_model_spec("qwen4_35b_a3b")
@@ -119,18 +128,27 @@ def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, mon
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "solution.py").write_text("# original\n")
-    calls = {"count": 0, "saw_original_on_retry": False}
+    calls = {"count": 0, "saw_original_on_retry": []}
 
     class FlakyPopen:
         def __init__(self, cmd, *, cwd, env, stdout, stderr, text, start_new_session):
             calls["count"] += 1
             self.pid = 99990 + calls["count"]
-            if calls["count"] == 1:
+            self.attempt = calls["count"]
+            if self.attempt == 1:
                 (cwd / "workspace" / "solution.py").write_text("# corrupted partial edit\n")
                 (cwd / "workspace" / "hypothesis.json").write_text("{broken")
                 self.returncode = 1
+            elif self.attempt == 2:
+                calls["saw_original_on_retry"].append(
+                    (cwd / "workspace" / "solution.py").read_text() == "# original\n"
+                    and not (cwd / "workspace" / "hypothesis.json").exists()
+                )
+                (cwd / "workspace" / "solution.py").write_text("# half stream edit\n")
+                # Simulates real pi behavior: exits 0 while emitting stopReason="error" on stream drop!
+                self.returncode = 0
             else:
-                calls["saw_original_on_retry"] = (
+                calls["saw_original_on_retry"].append(
                     (cwd / "workspace" / "solution.py").read_text() == "# original\n"
                     and not (cwd / "workspace" / "hypothesis.json").exists()
                 )
@@ -143,39 +161,124 @@ def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, mon
             return False
 
         def communicate(self, timeout=None):
-            if self.returncode:
+            if self.attempt == 1:
                 return ("", "502 Bad Gateway")
-            return ('{"usage": {"input_tokens": 50, "output_tokens": 20, "cost_usd": 0.001}}\n', "")
+            if self.attempt == 2:
+                return (
+                    json.dumps({
+                        "type": "turn_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "error",
+                            "errorMessage": "upstream stream closed before any chunk carried finish_reason",
+                            "content": [{"type": "thinking", "thinking": "..."}],
+                            "usage": {"input": 0, "output": 0, "cost": {"total": 0}},
+                        },
+                    }) + "\n",
+                    "",
+                )
+            return (
+                json.dumps({
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "done"}],
+                        "usage": {"input": 50, "cacheRead": 100, "output": 20, "cost": {"total": 0.001}},
+                    },
+                }) + "\n",
+                "",
+            )
 
     monkeypatch.setattr(subprocess, "Popen", FlakyPopen)
-    adapter = PiAgentAdapter(max_retries=2, retry_delay_s=0.0)
+    adapter = PiAgentAdapter(max_retries=3, retry_delay_s=0.0)
     trace_dir = tmp_path / "trace"
     result = adapter.propose(tmp_path, model, round_id=7, trace_dir=trace_dir)
-    assert calls["count"] == 2
-    assert calls["saw_original_on_retry"] is True
-    assert result.output_tokens == 20
+    assert calls["count"] == 3
+    assert calls["saw_original_on_retry"] == [True, True]
+    assert result.input_tokens == 150 and result.output_tokens == 20
     meta = json.loads((trace_dir / "agent_meta.json").read_text())
-    assert meta["attempts"] == 2
+    assert meta["attempts"] == 3
+
+    # Verify plan() invokes pi with --no-tools, retries stream drop, and extracts assistant JSON text.
+    plan_calls = {"count": 0, "cmd": None}
+
+    class FlakyPlanPopen:
+        def __init__(self, cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+            plan_calls["count"] += 1
+            plan_calls["cmd"] = cmd
+            self.pid = 88880 + plan_calls["count"]
+            self.attempt = plan_calls["count"]
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, timeout=None):
+            if self.attempt == 1:
+                return (
+                    json.dumps({
+                        "type": "turn_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "error",
+                            "errorMessage": "upstream stream closed before any chunk carried finish_reason",
+                        },
+                    }) + "\n",
+                    "",
+                )
+            body = json.dumps({
+                "global_lessons": ["Avoid duplicate tree stacks"],
+                "island_plans": [{"island": 0, "paradigm": "Ordinal GBDT", "diagnosis": "d", "next_hypotheses": ["h1"]}],
+            })
+            return (
+                json.dumps({
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "stop",
+                        "content": [{"type": "thinking", "thinking": "analyze"}, {"type": "text", "text": body}],
+                        "usage": {"input": 300, "output": 80, "cost": {"total": 0.005}},
+                    },
+                }) + "\n",
+                "",
+            )
+
+    monkeypatch.setattr(subprocess, "Popen", FlakyPlanPopen)
+    plan_trace = tmp_path / "plan_trace"
+    plan_res = adapter.plan("Plan context", model, system_prompt="Be concise", trace_dir=plan_trace)
+    assert plan_calls["count"] == 2
+    assert "--no-tools" in plan_calls["cmd"] and "--system-prompt" in plan_calls["cmd"]
+    assert (plan_res.input_tokens, plan_res.output_tokens, plan_res.cost_usd) == (300, 80, 0.005)
+    parsed = parse_plan_json(plan_res.text, islands=1)
+    assert parsed["island_plans"][0]["paradigm"] == "Ordinal GBDT"
+    assert (plan_trace / "plan_meta.json").is_file()
 
 
-def test_config_models_tasks_and_strict_cli(tmp_path):
+def test_config_models_tasks_and_orthogonal_cli(tmp_path):
     with pytest.raises(ValueError, match="acceptance_alpha"):
         SearchConfig(acceptance_alpha=float("nan"))
     with pytest.raises(ValueError, match="num_agents"):
         SearchConfig(num_agents=True)
+    with pytest.raises(ValueError, match="pro_coding"):
+        SearchConfig(pro_coding="yes")
     with pytest.raises(ValueError, match="complementarity_gain"):
         SearchConfig(complementarity_gain=-0.1)
     with pytest.raises(ValueError, match="sampling_temperature"):
         SearchConfig(sampling_temperature=0.0)
     with pytest.raises(ValueError, match="island_top_k"):
         SearchConfig(island_top_k=0)
-    with pytest.raises(ValueError, match="routing_mode"):
-        SearchConfig(routing_mode="turbo")
-    with pytest.raises(ValueError, match="pro_cooldown"):
-        SearchConfig(pro_cooldown=-1)
-    assert SearchConfig(pro_cooldown=0).pro_cooldown == 0
+    assert SearchConfig().stagnation_threshold == 4
     assert SearchConfig(islands=1, num_agents=4, num_evaluators=2).max_pending_jobs == 1
     assert SearchConfig(islands=4, num_agents=4, num_evaluators=2).max_pending_jobs == 5
+    assert SearchConfig(islands=4, max_evaluations=50).pro_coding_cap == 10
+    assert SearchConfig(islands=4, max_evaluations=10).pro_coding_cap == 4
+    assert SearchConfig(max_evaluations=50).replan_cooldown == 10
+    assert SearchConfig(max_evaluations=100).replan_cooldown == 20
+    assert SearchConfig(max_evaluations=10).replan_cooldown == 8
     assert ExecutionConfig(timeout_s=60).smoke_timeout_s == 30
     assert ExecutionConfig(timeout_s=300).smoke_timeout_s == 75
     assert ExecutionConfig(timeout_s=1200).smoke_timeout_s == 120
@@ -183,101 +286,64 @@ def test_config_models_tasks_and_strict_cli(tmp_path):
         AblationConfig(enable_memory="false")
 
     taxi = load_task_spec("pkdd15_taxi")
-    assert taxi.task == "pkdd15_taxi"
-    assert taxi.prepared_dir == "data/prepared"
-    assert taxi.timeout_s == 1200
-
+    assert taxi.task == "pkdd15_taxi" and taxi.timeout_s == 1200
     pru = load_task_spec("prudential_life")
-    assert pru.task == "prudential_life"
-    assert pru.prepared_dir == "data/prudential/prepared"
-    assert pru.timeout_s == 300
-    assert pru.stage1_margin == 0.08
-
+    assert pru.task == "prudential_life" and pru.timeout_s == 300 and pru.stage1_margin == 0.08
     ds = load_model_spec("deepseek_v4_flash")
-    assert ds.model_id == "auto/deepseek-v4.1-flash"
-    assert ds.reasoning_effort == "high"
+    assert ds.model_id == "auto/deepseek-v4.1-flash" and ds.reasoning_effort == "high"
     with pytest.raises(FileNotFoundError, match="Unknown model profile"):
         load_model_spec("nonexistent_model")
 
     parser = build_parser()
-    # Missing required flags must fail fast instead of using hidden defaults.
     with pytest.raises(SystemExit):
         parser.parse_args(["--task", "prudential_life", "--exp-id", "incomplete"])
 
-    args = parser.parse_args([
-        "--task", "prudential_life",
-        "--exp-id", "pru-test",
-        "--pro-model", "deepseek_v4_flash",
-        "--flash-model", "qwen4_35b_a3b",
-        "--pro-effort", "medium",
-        "--flash-effort", "high",
-        "--routing-mode", "flash_first",
-        "--islands", "4",
-        "--agents", "4",
-        "--evaluators", "2",
-        "--max-evaluations", "50",
-        "--reset-every", "25",
-        "--timeout-s", "180",
-        "--no-memory",
-        "--no-feedback",
-        "--no-planning",
+    # 1. Pro plans/advises, Flash handles all coding (default --pro-coding off).
+    args_adv = parser.parse_args([
+        "--task", "prudential_life", "--exp-id", "pru-adv",
+        "--pro-model", "deepseek_v4_flash", "--flash-model", "qwen4_35b_a3b",
+        "--pro-effort", "medium", "--flash-effort", "high",
+        "--islands", "4", "--agents", "4", "--evaluators", "2", "--max-evaluations", "50",
+        "--reset-every", "25", "--timeout-s", "180",
     ])
-    composed = config_from_args(args, env_path=tmp_path / ".env")
-    assert composed.task == "prudential_life"
-    assert composed.models.pro.model_id == "auto/deepseek-v4.1-flash"
-    assert composed.models.pro.reasoning_effort == "medium"
-    assert composed.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
-    assert composed.models.flash.reasoning_effort == "high"
-    assert (composed.search.islands, composed.search.num_agents, composed.search.num_evaluators,
-            composed.search.max_pending_jobs, composed.search.max_evaluations,
-            composed.search.reset_every) == (4, 4, 2, 5, 50, 25)
-    assert composed.search.routing_mode == "flash_first"
-    assert composed.execution.timeout_s == 180 and composed.execution.smoke_timeout_s == 45
-    assert composed.ablation == AblationConfig(enable_memory=False, enable_feedback=False, enable_planning=False)
+    cfg_adv = config_from_args(args_adv, env_path=tmp_path / ".env")
+    assert cfg_adv.uses_pro_model is True
+    assert cfg_adv.planner_tier == "pro" and cfg_adv.planner_model.model_id == "auto/deepseek-v4.1-flash"
+    assert cfg_adv.models.pro.reasoning_effort == "medium"
+    assert cfg_adv.models.flash.reasoning_effort == "high"
+    assert cfg_adv.search.pro_coding is False
+    assert cfg_adv.execution.timeout_s == 180 and cfg_adv.execution.smoke_timeout_s == 45
 
-    # flash_only does not require --pro-model.
-    fo_args = parser.parse_args([
-        "--task", "prudential_life",
-        "--exp-id", "pru-fo",
+    # 2. Flash only (handles both planning and coding), and Flash only + --no-planning.
+    base_flash = [
+        "--task", "prudential_life", "--exp-id", "pru-f",
         "--flash-model", "qwen4_35b_a3b",
-        "--routing-mode", "flash_only",
-        "--islands", "4",
-        "--agents", "4",
-        "--evaluators", "2",
-        "--max-evaluations", "50",
-    ])
-    fo_cfg = config_from_args(fo_args, env_path=tmp_path / ".env")
-    assert fo_cfg.models.pro is None
-    assert fo_cfg.search.reset_every == 25
+        "--islands", "4", "--agents", "4", "--evaluators", "2", "--max-evaluations", "50",
+    ]
+    cfg_f = config_from_args(parser.parse_args(base_flash), env_path=tmp_path / ".env")
+    assert cfg_f.models.pro is None and cfg_f.uses_pro_model is False and cfg_f.planner_tier == "flash"
+    cfg_f_noplan = config_from_args(parser.parse_args([*base_flash, "--no-planning"]), env_path=tmp_path / ".env")
+    assert cfg_f_noplan.ablation.enable_planning is False and cfg_f_noplan.uses_pro_model is False
 
-    # standard / flash_first require --pro-model.
-    missing_pro_args = parser.parse_args([
-        "--task", "prudential_life",
-        "--exp-id", "pru-missing-pro",
-        "--flash-model", "qwen4_35b_a3b",
-        "--routing-mode", "flash_first",
-        "--islands", "4",
-        "--agents", "4",
-        "--evaluators", "2",
-        "--max-evaluations", "50",
-    ])
-    with pytest.raises(ValueError, match="--pro-model is required"):
-        config_from_args(missing_pro_args, env_path=tmp_path / ".env")
+    # 3. AlphaEvolve contrast: --pro-coding + --no-planning (Pro does structural coding only).
+    cfg_ae = config_from_args(
+        parser.parse_args([*base_flash, "--pro-model", "deepseek_v4_flash", "--pro-coding", "--no-planning"]),
+        env_path=tmp_path / ".env",
+    )
+    assert cfg_ae.uses_pro_model is True and cfg_ae.search.pro_coding is True and cfg_ae.ablation.enable_planning is False
 
-    # --pro-effort without --pro-model fails cleanly.
-    orphan_effort_args = parser.parse_args([
-        "--task", "prudential_life",
-        "--exp-id", "pru-effort",
-        "--flash-model", "qwen4_35b_a3b",
-        "--pro-effort", "high",
-        "--routing-mode", "flash_only",
-        "--islands", "1",
-        "--agents", "1",
-        "--evaluators", "1",
-        "--max-evaluations", "10",
-    ])
+    # 4. Invalid combinations fail fast.
+    with pytest.raises(ValueError, match="--pro-coding requires --pro-model"):
+        config_from_args(parser.parse_args([*base_flash, "--pro-coding"]), env_path=tmp_path / ".env")
+
+    with pytest.raises(ValueError, match="--pro-model has no active role"):
+        config_from_args(
+            parser.parse_args([*base_flash, "--pro-model", "deepseek_v4_flash", "--no-planning"]),
+            env_path=tmp_path / ".env",
+        )
+
     with pytest.raises(ValueError, match="--pro-effort requires --pro-model"):
-        config_from_args(orphan_effort_args, env_path=tmp_path / ".env")
+        config_from_args(parser.parse_args([*base_flash, "--pro-effort", "high"]), env_path=tmp_path / ".env")
 
 
 def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
@@ -285,7 +351,7 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
         task="pkdd15_taxi",
         flash_model="qwen4_35b_a3b",
         pro_model="claude_opus_5_5",
-        routing_mode="standard",
+        pro_coding=True,
         islands=3,
         num_agents=1,
         num_evaluators=1,
@@ -296,7 +362,7 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     new = deepcopy(old)
     new["search"].update(max_evaluations=50, num_agents=3, num_evaluators=2)
     validate_extension(old, new)
-    for key, value in (("islands", 2), ("stagnation_threshold", 4), ("routing_mode", "flash_first")):
+    for key, value in (("islands", 2), ("stagnation_threshold", 5), ("pro_coding", False)):
         invalid = deepcopy(new)
         invalid["search"][key] = value
         with pytest.raises(ValueError, match="Only max_evaluations, num_agents and num_evaluators"):
@@ -311,55 +377,87 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
         validate_extension(old, invalid)
 
 
-@pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
-    (None, 0, None, ("pro", "cold_start")),
-    ("evaluated", 3, None, ("pro", "stagnation")),
-    ("stage1_pruned", 0, None, ("pro", "prune")),
-    ("reset", 0, None, ("pro", "reset")),
-    ("evaluated", 0, 5, ("pro", "crossover")),
-    ("evaluated", 0, None, ("flash", "routine")),
+@pytest.mark.parametrize(("status", "stagnation", "partner", "pro_used", "expected"), [
+    (None, 0, None, 0, ("pro", "cold_start")),
+    ("reset", 0, None, 0, ("pro", "reset")),
+    ("stage1_pruned", 1, None, 0, ("flash", "routine")),
+    ("evaluated", 0, 5, 0, ("flash", "crossover")),
+    ("evaluated", 3, None, 0, ("flash", "routine")),
+    ("evaluated", 4, None, 0, ("pro", "stagnation")),
+    ("evaluated", 4, 5, 0, ("pro", "stagnation")),
+    ("evaluated", 5, None, 0, ("flash", "routine")),
+    ("evaluated", 7, None, 0, ("flash", "routine")),
+    ("evaluated", 8, None, 0, ("pro", "stagnation")),
+    # Once 20% budget cap (10 for 50 evals) is reached, structural turns stay on flash.
+    (None, 0, None, 10, ("flash", "cold_start")),
+    ("evaluated", 4, None, 10, ("flash", "stagnation")),
 ])
-def test_model_routes_standard(status, stagnation, partner, expected):
+def test_model_routes_pro_coding_and_budget_cap(status, stagnation, partner, pro_used, expected):
     island = {"last_status": status, "stagnation": stagnation}
-    assert model_route(island, partner, SearchConfig(routing_mode="standard")) == expected
+    pro_on = SearchConfig(islands=4, max_evaluations=50, pro_coding=True, stagnation_threshold=4)
+    assert model_route(island, partner, pro_on, pro_used=pro_used) == expected
+
+    # With pro_coding=False, tier stays flash while preserving exact reason.
+    pro_off = replace(pro_on, pro_coding=False)
+    assert model_route(island, partner, pro_off, pro_used=0) == ("flash", expected[1])
 
 
-@pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
-    (None, 0, None, ("pro", "cold_start")),
-    ("reset", 0, None, ("pro", "reset")),
-    ("stage1_pruned", 1, None, ("flash", "routine")),
-    ("evaluated", 0, 5, ("flash", "crossover")),
-    ("evaluated", 2, None, ("flash", "routine")),
-    ("evaluated", 3, None, ("pro", "stagnation")),
-    ("evaluated", 3, 5, ("pro", "stagnation")),
-    ("evaluated", 4, None, ("flash", "routine")),
-    ("evaluated", 5, 5, ("flash", "crossover")),
-    ("evaluated", 7, None, ("flash", "routine")),
-    ("evaluated", 8, None, ("pro", "stagnation")),
-])
-def test_model_routes_flash_first_and_flash_only(status, stagnation, partner, expected):
-    island = {"last_status": status, "stagnation": stagnation}
-    flash_first = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=4)
-    assert model_route(island, partner, flash_first) == expected
+def test_parse_plan_json_and_replan_triggers(tmp_path):
+    fenced = 'Sure, here is the plan:\n```json\n{"global_lessons": ["Keep features compact"], "island_plans": [{"island": "0", "paradigm": "GBDT", "diagnosis": "baseline", "next_hypotheses": ["Add BMI*Age"]}, {"island": 99, "paradigm": "ignored", "next_hypotheses": ["x"]}]}\n```'
+    parsed = parse_plan_json(fenced, islands=2)
+    assert parsed["global_lessons"] == ["Keep features compact"]
+    assert len(parsed["island_plans"]) == 1 and parsed["island_plans"][0]["island"] == 0
 
-    # flash_only pins tier to flash while keeping real reason
-    expected_flash_only = ("flash", expected[1])
-    flash_only = SearchConfig(routing_mode="flash_only", stagnation_threshold=3, pro_cooldown=4)
-    assert model_route(island, partner, flash_only) == expected_flash_only
+    with pytest.raises(ValueError, match="valid JSON object"):
+        parse_plan_json("no json here", islands=2)
 
-    assert uses_pro_model(flash_first) is True
-    assert uses_pro_model(flash_only) is False
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    cfg = Config(
+        task="pkdd15_taxi",
+        models=ModelsConfig(flash=load_model_spec("qwen4_35b_a3b"), pro=load_model_spec("deepseek_v4_flash")),
+        search=SearchConfig(islands=2, max_evaluations=30, stagnation_threshold=4),
+        ablation=AblationConfig(),
+        execution=ExecutionConfig(),
+    )
+    store.record_plan(
+        trigger="initial", at_completed=0, tier="pro", model_id="m", status="ok",
+        plan=parsed, error=None, input_tokens=10, output_tokens=10, cost_usd=0.0, simulated=True,
+    )
+    # Cooldown is max(8, 30//5) = 8; with 0 completed, trigger is None.
+    assert replan_trigger(store, cfg, Direction.MINIMIZE) is None
 
-    # Zero cooldown escalates every stagnant round in flash_first
-    no_cooldown = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=0)
-    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown) == ("pro", "stagnation")
+    # Insert 8 done jobs without beating baseline -> hits cooldown and global_stagnation (>= 4) + stagnation.
+    with store.connection(write=True) as conn:
+        for idx in range(1, 9):
+            conn.execute(
+                "INSERT INTO jobs(state, island, status, accepted, finished_order) VALUES ('done', 0, 'evaluated', 0, ?)",
+                (idx,),
+            )
+        conn.execute("UPDATE islands SET stagnation=4 WHERE id=0")
+    assert replan_trigger(store, cfg, Direction.MINIMIZE) == "stagnation"
+
+    # Reset since last plan takes priority.
+    with store.connection(write=True) as conn:
+        conn.execute("INSERT INTO events(job_id, kind, payload) VALUES (8, 'island_reset', '{}')")
+    assert replan_trigger(store, cfg, Direction.MINIMIZE) == "reset"
+
+    # Tail guard (remaining < 4) blocks replanning near end of budget.
+    near_end = replace(cfg, search=replace(cfg.search, max_evaluations=11))
+    assert replan_trigger(store, near_end, Direction.MINIMIZE) is None
+
+    # Disabling planning disables replanning.
+    no_plan = replace(cfg, models=ModelsConfig(flash=cfg.models.flash, pro=None),
+                      ablation=AblationConfig(enable_planning=False))
+    assert replan_trigger(store, no_plan, Direction.MINIMIZE) is None
 
 
 def test_ablation_removes_blocks_without_leaks():
     route = Route(0, 0, 1, 2, "pro", "stagnation")
     inputs = dict(
         metric_name="RMSLE",
-        memory={"island_recent": [{"hypothesis": "memory sentinel"}], "global_confirmed": []},
+        memory={"island_recent": [{"hypothesis": "memory sentinel", "rationale": "rat sentinel"}], "global_confirmed": []},
         diagnostics={"feedback sentinel": 0.25},
         partner_source="partner sentinel",
         island_archive=[
@@ -369,30 +467,35 @@ def test_ablation_removes_blocks_without_leaks():
         other_islands=[{"island": 1, "primary_metric": 0.51, "axis": "sib_axis", "hypothesis": "sib_hyp"}],
         partner_blend=(0.6, 0.015),
         has_check_script=True,
+        advisor_plan={
+            "plan_id": 1,
+            "trigger": "initial",
+            "global_lessons": ["advisor lesson sentinel"],
+            "island_plan": {"island": 0, "paradigm": "Ordinal GBDT", "diagnosis": "d", "next_hypotheses": ["h1"]},
+        },
     )
     parent = {"primary_metric": 0.52, "objective": 0.55}
     full = render_brief(route, parent, ablation=AblationConfig(), **inputs)
-    for sentinel in ("## Experiment memory", "## Evaluation feedback", "## Planning", "## Stagnation guidance",
+    for sentinel in ("## Experiment memory", "## Evaluation feedback", "## Research plan & advisor guidance",
+                     "advisor lesson sentinel", "Ordinal GBDT", "## Stagnation guidance",
                      "## Complementary program", "## Island archive", "## Other islands' active approaches",
-                     "arc_hyp_1", "sib_hyp", "0.52", "0.01500", "check_solution.py"):
+                     "arc_hyp_1", "sib_hyp", "0.52", "0.01500", "check_solution.py", "rationale"):
         assert sentinel in full
 
-    # Disabling memory strips Experiment memory, Other islands, and archive axis/hypothesis
     no_mem = render_brief(route, parent, ablation=AblationConfig(enable_memory=False), **inputs)
     assert "## Experiment memory" not in no_mem
     assert "## Other islands' active approaches" not in no_mem
     assert "arc_hyp_1" not in no_mem and "arc_axis_1" not in no_mem and "sib_hyp" not in no_mem
-    assert "## Evaluation feedback" in no_mem and "## Planning" in no_mem and "## Island archive" in no_mem
+    assert "## Evaluation feedback" in no_mem and "## Research plan & advisor guidance" in no_mem
 
-    # Disabling feedback strips Evaluation feedback and primary_metric/fold_std from archive & other islands
     no_fb = render_brief(route, parent, ablation=AblationConfig(enable_feedback=False), **inputs)
     assert "## Evaluation feedback" not in no_fb
     assert "primary_metric" not in no_fb and "fold_std" not in no_fb and "0.52" not in no_fb and "0.51" not in no_fb
-    assert "## Experiment memory" in no_fb and "## Planning" in no_fb and "arc_hyp_1" in no_fb and "sib_hyp" in no_fb
+    assert "## Experiment memory" in no_fb and "## Research plan & advisor guidance" in no_fb
 
-    # Disabling planning strips Planning, Stagnation guidance, AND Complementary program
     no_plan = render_brief(route, parent, ablation=AblationConfig(enable_planning=False), **inputs)
-    assert "## Planning" not in no_plan
+    assert "## Research plan & advisor guidance" not in no_plan
+    assert "advisor lesson sentinel" not in no_plan
     assert "## Stagnation guidance" not in no_plan
     assert "## Complementary program" not in no_plan
     assert "## Experiment memory" in no_plan and "## Evaluation feedback" in no_plan
@@ -412,15 +515,12 @@ def test_objective_and_acceptance_in_both_directions(direction, mean, expected):
 def test_dynamic_stage1_pruner():
     search = SearchConfig(stage1_margin=0.15)
     parent = {"fold_metrics": [0.42]}
-    # Routine tightens around parent (0.42 + 0.15 = 0.57)
     pruner_routine = build_stage1_pruner({"reason": "routine"}, parent, 0.60, search, Direction.MINIMIZE)
     assert pruner_routine(0.60) is True
     assert pruner_routine(0.50) is False
-    # Structural turn (stagnation/crossover) stays lenient relative to baseline (0.60 + 0.15 = 0.75)
     pruner_explore = build_stage1_pruner({"reason": "stagnation"}, parent, 0.60, search, Direction.MINIMIZE)
     assert pruner_explore(0.60) is False
     assert pruner_explore(0.76) is True
-    # Maximize direction
     pruner_max = build_stage1_pruner({"reason": "routine"}, {"fold_metrics": [0.85]}, 0.70, search, Direction.MAXIMIZE)
     assert pruner_max(0.68) is True
     assert pruner_max(0.75) is False
@@ -483,8 +583,9 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
                 (jid, island, sol, oof, metric, metric, metric),
             ).fetchone()[0]
             conn.execute(
-                "INSERT INTO beliefs VALUES (?, ?, 0, ?, ?, 'evaluated', 1, ?)",
-                (jid, island, axis, f"hyp {axis}", delta),
+                """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
+                   VALUES (?, ?, 0, ?, ?, ?, 'evaluated', 1, ?)""",
+                (jid, island, axis, f"hyp {axis}", f"rat {axis}", delta),
             )
             conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (island,))
             return pid
@@ -492,10 +593,9 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     p0 = add_prog(0, 0.42, np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0]), "best_gbt", -0.005)
     p1 = add_prog(1, 0.44, np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4]), "retrieval", -0.16)
 
-    search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002)
+    search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002, pro_coding=True)
     _, job_a = store.reserve(20, 20, islands=2)
 
-    # Disabling planning also suppresses complementary crossover partner selection in choose_route
     route_no_plan, _, brief_no_plan = choose_route(
         store, job_a, search, AblationConfig(enable_planning=False), task, None,
     )
@@ -504,24 +604,15 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET partner_id=NULL, tier=NULL, reason=NULL WHERE id=?", (job_a,))
 
-    route_flash_xover, _, _ = choose_route(
-        store, job_a, replace(search, routing_mode="flash_first"), AblationConfig(enable_feedback=False), task, None,
-    )
-    assert route_flash_xover.parent_id == p0
-    assert route_flash_xover.partner_id == p1
-    assert route_flash_xover.tier == "flash" and route_flash_xover.reason == "crossover"
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET partner_id=NULL, tier=NULL, reason=NULL WHERE id=?", (job_a,))
     route_a, _, brief_a = choose_route(store, job_a, search, AblationConfig(enable_feedback=False), task, None)
     assert route_a.parent_id == p0
     assert route_a.partner_id == p1
-    assert route_a.tier == "pro" and route_a.reason == "crossover"
+    assert route_a.tier == "flash" and route_a.reason == "crossover"
     assert '"axis": "baseline"' not in brief_a
-    # global_confirmed should put best objective (0.42, delta=-0.005) ahead of larger early jump (0.44, delta=-0.16)
+    assert '"rationale": "rat best_gbt"' in brief_a
     mem_section = brief_a.split("## Experiment memory", 1)[1]
     assert mem_section.index('"best_gbt"') < mem_section.index('"retrieval"')
 
-    # Mark job_a done and a routine job in between so consecutive-crossover guard clears; same (p0, p1) must NOT repeat
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_a,))
         conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine')")
@@ -529,9 +620,7 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_b,))
     route_b, _, _ = choose_route(store, job_b, search, AblationConfig(enable_feedback=False), task, None)
-    assert route_b.parent_id == p0
-    assert route_b.partner_id is None
-    assert route_b.reason == "routine"
+    assert route_b.parent_id == p0 and route_b.partner_id is None and route_b.reason == "routine"
 
 
 def test_memory_truncation_and_reset_guidance(tmp_path):
@@ -550,7 +639,8 @@ def test_memory_truncation_and_reset_guidance(tmp_path):
             (jid,),
         )
         conn.execute(
-            "INSERT INTO beliefs VALUES (?, 0, 0, 'features', ?, 'evaluated', 1, -0.15)",
+            """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
+               VALUES (?, 0, 0, 'features', ?, 'short rationale', 'evaluated', 1, -0.15)""",
             (jid, long_hyp),
         )
         conn.execute("UPDATE islands SET generation=1, last_status='reset' WHERE id=0")
@@ -584,7 +674,6 @@ def test_autonomous_sibling_visibility_during_staggered_cold_start(tmp_path):
     (tmp_path / "baseline").mkdir()
     (tmp_path / "baseline/solution.py").write_text("# base\n")
 
-    # Reserve I0 in staggered cold-start mode; I1 must wait until I0 writes its hypothesis.
     state0, job0 = store.reserve(10, 10, islands=3, stagger_cold_start=True)
     assert state0 == "reserved"
     assert store.reserve(10, 10, islands=3, stagger_cold_start=True) == ("wait", None)
@@ -596,14 +685,13 @@ def test_autonomous_sibling_visibility_during_staggered_cold_start(tmp_path):
 
     store.enqueue(
         job0,
-        {"island": 0, "generation": 0, "parent_id": 1, "partner_id": None, "tier": "pro", "reason": "cold_start"},
+        {"island": 0, "generation": 0, "parent_id": 1, "partner_id": None, "tier": "flash", "reason": "cold_start"},
         "baseline/solution.py",
         {"axis": "tree_family", "hypothesis": "Gradient boosted tree over spatial features",
-         "last_round_diagnosis": "baseline", "expected_slice_impact": "all"},
+         "rationale": "baseline", "expected_slice_impact": "all"},
         {"input_tokens": 10, "output_tokens": 10, "cost_usd": 0.0, "simulated": True},
         None,
     )
-    # Once I0 is enqueued (still pending, not yet evaluated), I1 can reserve and sees I0's approach!
     state1, job1 = store.reserve(10, 10, islands=3, stagger_cold_start=True)
     assert state1 == "reserved"
     route1, _, brief1 = choose_route(store, job1, search, AblationConfig(enable_feedback=False), task, None)

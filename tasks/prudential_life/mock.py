@@ -15,7 +15,7 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
     previous = next(line for line in brief.splitlines() if line.startswith("Parent program "))
     hypothesis = {
         "hypothesis": f"Scaling raw risk predictions by {scale} shifts ordinal class boundaries for QWK.",
-        "last_round_diagnosis": f"{previous} used prediction scale {match[1]}.",
+        "rationale": f"{previous} used prediction scale {match[1]}.",
         "axis": "prediction_scale",
         "expected_slice_impact": (
             "Lower risk classes receive more predictions when scale decreases."

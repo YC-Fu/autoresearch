@@ -109,7 +109,7 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
     shutil.copyfile(task.baseline_solution_path, sandbox / "workspace/solution.py")
     (sandbox / "workspace/hypothesis.json").write_text(json.dumps({
         "hypothesis": "Baseline check",
-        "last_round_diagnosis": "Initial",
+        "rationale": "Initial baseline contract verification",
         "axis": "baseline",
         "expected_slice_impact": "All slices",
     }))
@@ -133,7 +133,6 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
         task="prudential_life",
         flash_model="qwen4_35b_a3b",
         pro_model="deepseek_v4_flash",
-        routing_mode="flash_first",
         islands=2,
         num_agents=2,
         num_evaluators=2,
