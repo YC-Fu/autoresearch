@@ -5,6 +5,7 @@ AutoResearch 运行可复现的模型搜索实验。引擎通过采样器向代�
 | 任务 | 目标 | 验证指标 |
 | --- | --- | --- |
 | `pkdd15_taxi` | [ECML/PKDD 15: Taxi Trip Time Prediction (II)](tasks/pkdd15_taxi/program.md) | RMSLE，越低越好 |
+| `prudential_life` | [Prudential Life Insurance Assessment](tasks/prudential_life/program.md) | QWK，越高越好 |
 
 ## 快速运行
 
