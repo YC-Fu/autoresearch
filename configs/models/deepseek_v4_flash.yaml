@@ -1,0 +1,7 @@
+provider: pi
+base_url_env: PRO_LLM_BASE_URL
+api_key_env: PRO_LLM_API_KEY
+model_id: "auto/deepseek-v4.1-flash"
+reasoning_effort: high
+timeout_s: 1800
+max_tokens: 32768

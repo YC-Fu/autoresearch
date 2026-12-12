@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autoresearch.config import ROOT, load_config
+from autoresearch.config import load_model_spec, load_task_config
 from autoresearch.db import Store
 from autoresearch.main import run_campaign
 from autoresearch.task import load_task
@@ -42,16 +42,17 @@ def test_qwk_and_fast_qwk_equivalence():
         qwk(np.array([]), np.array([]))
 
 
-def test_prudential_config_preset(tmp_path):
-    cfg = load_config(ROOT / "configs/prudential_pool4_50.yaml", tmp_path / ".env")
+def test_prudential_task_and_model_profiles(tmp_path):
+    cfg = load_task_config("prudential_life", tmp_path / ".env")
     assert cfg.task == "prudential_life"
-    assert cfg.models.fast.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
-    assert cfg.models.strong.model_id == "auto/deepseek-v4.1-flash"
-    assert cfg.models.strong.reasoning_effort == "high"
-    assert cfg.search.islands == 4
-    assert cfg.search.max_evaluations == 50
+    assert cfg.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
     assert cfg.execution.prepared_dir == "data/prudential/prepared"
     assert cfg.execution.sample_dir == "data/prudential/sample"
+    assert cfg.execution.timeout_s == 300
+    assert cfg.search.stage1_margin == 0.08
+    ds = load_model_spec("deepseek_v4_flash")
+    assert ds.model_id == "auto/deepseek-v4.1-flash"
+    assert ds.reasoning_effort == "high"
 
 
 def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prepared):
@@ -128,7 +129,7 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
 
 def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepared):
     data_dir, sample_dir, private_dir = prudential_prepared
-    base_cfg = load_config(ROOT / "configs/prudential_pool4_50.yaml", tmp_path / ".env")
+    base_cfg = load_task_config("prudential_life", tmp_path / ".env")
     cfg = replace(
         base_cfg,
         search=replace(
@@ -139,7 +140,7 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
             max_pending_jobs=2,
             max_evaluations=4,
             reset_every=0,
-            routing_mode="fast_first",
+            routing_mode="flash_first",
         ),
         execution=replace(
             base_cfg.execution,

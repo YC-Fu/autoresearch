@@ -1,5 +1,0 @@
-extends: pool.yaml
-search:
-  max_evaluations: 50
-  num_evaluators: 3
-  reset_every: 25

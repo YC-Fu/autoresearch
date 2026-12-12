@@ -11,7 +11,9 @@ from autoresearch.task import validate_task_name
 
 
 ROOT = Path(__file__).resolve().parents[2]
-ROUTING_MODES = ("standard", "fast_first", "fast_only")
+MODELS_DIR = ROOT / "configs" / "models"
+TASKS_DIR = ROOT / "configs" / "tasks"
+ROUTING_MODES = ("standard", "flash_first", "flash_only")
 
 
 def load_env(path: Path) -> None:
@@ -69,8 +71,8 @@ class ModelSpec:
 
 @dataclass(frozen=True)
 class ModelsConfig:
-    fast: ModelSpec
-    strong: ModelSpec
+    flash: ModelSpec
+    pro: ModelSpec
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,7 @@ class SearchConfig:
     complementarity_gain: float = 0.002
     island_charters: tuple[str, ...] = ()
     routing_mode: str = "standard"
-    strong_cooldown: int = 4
+    pro_cooldown: int = 4
 
     def __post_init__(self) -> None:
         from math import isfinite
@@ -110,7 +112,7 @@ class SearchConfig:
                 continue
             value = getattr(self, field.name)
             if field.type == "int":
-                minimum = 0 if field.name in {"reset_every", "prune_every", "strong_cooldown"} else 1
+                minimum = 0 if field.name in {"reset_every", "prune_every", "pro_cooldown"} else 1
                 if type(value) is not int or value < minimum:
                     raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
             elif field.name == "sampling_temperature":
@@ -128,7 +130,7 @@ class AblationConfig:
     enable_memory: bool = True
     enable_feedback: bool = True
     enable_planning: bool = True
-    strong_model_escalation: bool = True
+    pro_model_escalation: bool = True
     enable_cascade: bool = True
     enable_complementarity: bool = True
 
@@ -174,6 +176,16 @@ class Config:
         validate_task_name(self.task)
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def read_yaml(path: Path, stack: tuple[Path, ...] = ()) -> dict:
     path = path.resolve()
     if path in stack:
@@ -187,12 +199,34 @@ def read_yaml(path: Path, stack: tuple[Path, ...] = ()) -> dict:
     if not isinstance(parent, str) or not parent:
         raise ValueError(f"Expected extends path in {path}")
     base = read_yaml(path.parent / parent, (*stack, path))
-    for key, value in values.items():
-        if isinstance(value, dict) and isinstance(base.get(key), dict):
-            base[key] = {**base[key], **value}
-        else:
-            base[key] = value
-    return base
+    return _deep_merge(base, values)
+
+
+def list_model_profiles(models_dir: Path = MODELS_DIR) -> list[str]:
+    if not models_dir.is_dir():
+        return []
+    return sorted(path.stem for path in models_dir.glob("*.yaml") if path.is_file())
+
+
+def load_model_spec(ref: str | Path | dict, *, models_dir: Path = MODELS_DIR) -> ModelSpec:
+    if isinstance(ref, ModelSpec):
+        return ref
+    if isinstance(ref, dict):
+        return ModelSpec(**ref)
+    if not isinstance(ref, (str, Path)):
+        raise ValueError(f"Invalid model reference: {ref!r}")
+    text = str(ref).strip()
+    if not text:
+        raise ValueError("Model reference must be a non-empty string")
+    candidate = Path(text)
+    if candidate.suffix in {".yaml", ".yml"} or "/" in text or "\\" in text:
+        path = candidate if candidate.is_absolute() else (ROOT / candidate if not candidate.exists() else candidate)
+    else:
+        path = models_dir / f"{text}.yaml"
+    if not path.is_file():
+        available = ", ".join(list_model_profiles(models_dir)) or "(none)"
+        raise FileNotFoundError(f"Unknown model profile {text!r}: expected {path} (available: {available})")
+    return ModelSpec(**read_yaml(path))
 
 
 def load_config(path: Path, env_path: Path = ROOT / ".env") -> Config:
@@ -200,9 +234,27 @@ def load_config(path: Path, env_path: Path = ROOT / ".env") -> Config:
     raw = read_yaml(path)
     if set(raw) != {"task", "models", "search", "ablation", "execution"}:
         raise ValueError("Configuration requires task, models, search, ablation and execution")
+    raw_models = raw["models"]
+    if not isinstance(raw_models, dict) or set(raw_models) != {"flash", "pro"}:
+        raise ValueError("Configuration models requires exactly 'flash' and 'pro'")
     return Config(
         raw["task"],
-        ModelsConfig(**{tier: ModelSpec(**spec) for tier, spec in raw["models"].items()}),
-        SearchConfig(**raw["search"]), AblationConfig(**raw["ablation"]),
+        ModelsConfig(
+            flash=load_model_spec(raw_models["flash"]),
+            pro=load_model_spec(raw_models["pro"]),
+        ),
+        SearchConfig(**raw["search"]),
+        AblationConfig(**raw["ablation"]),
         ExecutionConfig(**raw["execution"]),
     )
+
+
+def load_task_config(task: str, env_path: Path = ROOT / ".env", *, tasks_dir: Path = TASKS_DIR) -> Config:
+    validate_task_name(task)
+    path = tasks_dir / f"{task}.yaml"
+    if not path.is_file():
+        available = sorted(p.stem for p in tasks_dir.glob("*.yaml") if p.is_file()) if tasks_dir.is_dir() else []
+        raise FileNotFoundError(
+            f"Unknown task config {task!r}: expected {path} (available: {', '.join(available) or '(none)'})"
+        )
+    return load_config(path, env_path=env_path)

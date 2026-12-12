@@ -18,11 +18,12 @@ from scripts.final_test import final_test
 def test_mock_campaigns_and_exports(tmp_path, prepared):
     data, sample, private = prepared
     runs = []
-    for preset, crashes in [("default", ()), ("parallel", (3,))]:
-        config = load_config(ROOT / f"configs/{preset}.yaml", tmp_path / ".env")
-        config = replace(config, search=replace(config.search, max_evaluations=3, reset_every=2, prune_every=2),
+    for name, workers, crashes in [("serial", 1, ()), ("parallel", 2, (3,))]:
+        config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+        config = replace(config, search=replace(config.search, max_evaluations=3, reset_every=2, prune_every=2,
+                                                num_samplers=workers, num_evaluators=workers, max_pending_jobs=workers),
                          execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)))
-        run = tmp_path / preset
+        run = tmp_path / name
         summary = run_campaign(config, run, crash_rounds=crashes)
         assert summary["completed"] == 3
         assert summary["task"] == "pkdd15_taxi" and summary["direction"] == "minimize"
@@ -191,7 +192,7 @@ def test_proposal_adapter_failure_does_not_abort_campaign(tmp_path, prepared, mo
         assert belief0["axis"] == "proposal_adapter"
 
 
-def test_fast_first_and_fast_only_routing_modes_end_to_end(tmp_path, monkeypatch):
+def test_flash_first_and_flash_only_routing_modes_end_to_end(tmp_path, monkeypatch):
     registry = tmp_path / "tasks"
     task_dir = registry / "routing_example"
     (task_dir / "baseline").mkdir(parents=True)
@@ -242,16 +243,16 @@ def mock_proposal(code, brief, round_id):
     np.save(data / "labels.npy", [0.0, 1.0], allow_pickle=False)
 
     base_cfg = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
-    # 1 island, stagnation_threshold=2, strong_cooldown=2, 8 evals:
-    # R1: cold_start (strong, improves best -> stag=0)
-    # R2: routine (fast, stag->1)
-    # R3: routine (fast, stag->2)
-    # R4: stagnation (strong, stag->3)
-    # R5: routine (fast cooldown 1, stag->4)
-    # R6: routine (fast cooldown 2, stag->5)
-    # R7: stagnation (strong, stag->6)
-    # R8: routine (fast cooldown 1, stag->7)
-    fast_first_cfg = replace(
+    # 1 island, stagnation_threshold=2, pro_cooldown=2, 8 evals:
+    # R1: cold_start (pro, improves best -> stag=0)
+    # R2: routine (flash, stag->1)
+    # R3: routine (flash, stag->2)
+    # R4: stagnation (pro, stag->3)
+    # R5: routine (flash cooldown 1, stag->4)
+    # R6: routine (flash cooldown 2, stag->5)
+    # R7: stagnation (pro, stag->6)
+    # R8: routine (flash cooldown 1, stag->7)
+    flash_first_cfg = replace(
         base_cfg,
         task="routing_example",
         search=replace(
@@ -260,35 +261,35 @@ def mock_proposal(code, brief, round_id):
             max_evaluations=8,
             reset_every=0,
             stagnation_threshold=2,
-            routing_mode="fast_first",
-            strong_cooldown=2,
+            routing_mode="flash_first",
+            pro_cooldown=2,
         ),
         execution=replace(base_cfg.execution, prepared_dir=str(data), sample_dir=str(sample)),
     )
-    run_ff = tmp_path / "fast_first"
-    run_campaign(fast_first_cfg, run_ff)
-    assert "routing=fast_first" in (run_ff / "campaign.log").read_text()
+    run_ff = tmp_path / "flash_first"
+    run_campaign(flash_first_cfg, run_ff)
+    assert "routing=flash_first" in (run_ff / "campaign.log").read_text()
     with Store(run_ff / "state.db").connection() as conn:
         routes = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
     assert routes == [
-        ("strong", "cold_start"),
-        ("fast", "routine"),
-        ("fast", "routine"),
-        ("strong", "stagnation"),
-        ("fast", "routine"),
-        ("fast", "routine"),
-        ("strong", "stagnation"),
-        ("fast", "routine"),
+        ("pro", "cold_start"),
+        ("flash", "routine"),
+        ("flash", "routine"),
+        ("pro", "stagnation"),
+        ("flash", "routine"),
+        ("flash", "routine"),
+        ("pro", "stagnation"),
+        ("flash", "routine"),
     ]
 
-    # Same setup in fast_only never calls strong and preserves real reasons
-    fast_only_cfg = replace(fast_first_cfg, search=replace(fast_first_cfg.search, routing_mode="fast_only"))
-    run_fo = tmp_path / "fast_only"
-    run_campaign(fast_only_cfg, run_fo)
-    assert "routing=fast_only" in (run_fo / "campaign.log").read_text()
+    # Same setup in flash_only never calls pro and preserves real reasons
+    flash_only_cfg = replace(flash_first_cfg, search=replace(flash_first_cfg.search, routing_mode="flash_only"))
+    run_fo = tmp_path / "flash_only"
+    run_campaign(flash_only_cfg, run_fo)
+    assert "routing=flash_only" in (run_fo / "campaign.log").read_text()
     with Store(run_fo / "state.db").connection() as conn:
         routes_fo = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
-    assert all(tier == "fast" for tier, _ in routes_fo)
+    assert all(tier == "flash" for tier, _ in routes_fo)
     assert [reason for _, reason in routes_fo] == [reason for _, reason in routes]
 
 

@@ -1,8 +1,0 @@
-extends: default.yaml
-search:
-  islands: 4
-  num_samplers: 4
-  num_evaluators: 4
-  max_pending_jobs: 5
-  max_evaluations: 50
-  reset_every: 25

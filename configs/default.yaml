@@ -1,21 +1,7 @@
 task: pkdd15_taxi
 models:
-  fast:
-    provider: pi
-    base_url_env: FAST_LLM_BASE_URL
-    api_key_env: FAST_LLM_API_KEY
-    model_id: ninfer/Qwen4-35B-A3B-NVFP4
-    reasoning_effort: xhigh
-    timeout_s: 1800
-    max_tokens: 32768
-  strong:
-    provider: pi
-    base_url_env: STRONG_LLM_BASE_URL
-    api_key_env: STRONG_LLM_API_KEY
-    model_id: "auto/claude-opus-5-5"
-    reasoning_effort: medium
-    timeout_s: 1800
-    max_tokens: 32768
+  flash: qwen4_35b_a3b
+  pro: claude_opus_5_5
 search:
   islands: 3
   max_evaluations: 8
@@ -33,12 +19,12 @@ search:
   complementarity_gain: 0.002
   island_charters: []
   routing_mode: standard
-  strong_cooldown: 4
+  pro_cooldown: 4
 ablation:
   enable_memory: true
   enable_feedback: true
   enable_planning: true
-  strong_model_escalation: true
+  pro_model_escalation: true
   enable_cascade: true
   enable_complementarity: true
 execution:

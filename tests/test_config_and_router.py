@@ -7,9 +7,17 @@ import subprocess
 import pytest
 
 from autoresearch.agent_adapter import PiAgentAdapter
-from autoresearch.config import ROOT, AblationConfig, SearchConfig, load_config
+from autoresearch.config import (
+    ROOT,
+    AblationConfig,
+    SearchConfig,
+    load_config,
+    load_model_spec,
+    load_task_config,
+)
 from autoresearch.db import Store
 from autoresearch.evaluator import build_stage1_pruner
+from autoresearch.main import build_parser, config_from_args
 from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
 from autoresearch.router import (
@@ -20,17 +28,17 @@ from autoresearch.router import (
     model_route,
     objective,
     render_brief,
-    uses_strong_model,
+    uses_pro_model,
 )
 from autoresearch.task import load_task
 
 
 def test_env_and_pi_runtime(tmp_path, monkeypatch):
-    monkeypatch.delenv("FAST_LLM_API_KEY", raising=False)
-    monkeypatch.setenv("FAST_LLM_BASE_URL", "https://os.example/v1")
+    monkeypatch.delenv("FLASH_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
     path = tmp_path / ".env"
-    path.write_text('FAST_LLM_BASE_URL=https://dotenv.example/v1\nFAST_LLM_API_KEY="local-key"\n')
-    model = load_config(ROOT / "configs/default.yaml", path).models.fast
+    path.write_text('FLASH_LLM_BASE_URL=https://dotenv.example/v1\nFLASH_LLM_API_KEY="local-key"\n')
+    model = load_config(ROOT / "configs/default.yaml", path).models.flash
     adapter = PiAgentAdapter()
     assert adapter.validate_endpoint(model) is None
     assert adapter.build_runtime_env(model) == {
@@ -88,13 +96,13 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
         {"id": "ninfer/Qwen4-35B-A3B-NVFP4", "maxTokens": 32768}
     ]
     assert "--model" in captured["cmd"] and "custom/ninfer/Qwen4-35B-A3B-NVFP4" in captured["cmd"]
-    strong = load_config(ROOT / "configs/default.yaml", path).models.strong
-    assert strong.model_id == "auto/claude-opus-5-5"
-    assert strong.reasoning_effort == "medium"
-    assert strong.max_tokens == 32768
+    pro = load_config(ROOT / "configs/default.yaml", path).models.pro
+    assert pro.model_id == "auto/claude-opus-5-5"
+    assert pro.reasoning_effort == "medium"
+    assert pro.max_tokens == 32768
 
-    monkeypatch.delenv("FAST_LLM_API_KEY")
-    with pytest.raises(ValueError, match="FAST_LLM_API_KEY"):
+    monkeypatch.delenv("FLASH_LLM_API_KEY")
+    with pytest.raises(ValueError, match="FLASH_LLM_API_KEY"):
         model.resolve_runtime()
     with pytest.raises(ValueError, match="Invalid environment"):
         replace(model, base_url_env="invalid-name")
@@ -103,9 +111,9 @@ def test_env_and_pi_runtime(tmp_path, monkeypatch):
 
 
 def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, monkeypatch):
-    monkeypatch.setenv("FAST_LLM_BASE_URL", "https://os.example/v1")
-    monkeypatch.setenv("FAST_LLM_API_KEY", "local-key")
-    model = load_config(ROOT / "configs/default.yaml", tmp_path / ".env").models.fast
+    monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
+    monkeypatch.setenv("FLASH_LLM_API_KEY", "local-key")
+    model = load_config(ROOT / "configs/default.yaml", tmp_path / ".env").models.flash
     (tmp_path / "round_brief.md").write_text("Improve baseline")
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -149,7 +157,7 @@ def test_pi_adapter_retries_transient_failure_and_resets_workspace(tmp_path, mon
     assert meta["attempts"] == 2
 
 
-def test_config_invalid_and_presets(tmp_path):
+def test_config_models_tasks_and_cli_composition(tmp_path):
     with pytest.raises(ValueError, match="acceptance_alpha"):
         SearchConfig(acceptance_alpha=float("nan"))
     with pytest.raises(ValueError, match="num_samplers"):
@@ -166,25 +174,73 @@ def test_config_invalid_and_presets(tmp_path):
         SearchConfig(islands=1, island_charters=("  ",))
     with pytest.raises(ValueError, match="routing_mode"):
         SearchConfig(routing_mode="turbo")
-    with pytest.raises(ValueError, match="strong_cooldown"):
-        SearchConfig(strong_cooldown=-1)
-    assert SearchConfig(strong_cooldown=0).strong_cooldown == 0
+    with pytest.raises(ValueError, match="pro_cooldown"):
+        SearchConfig(pro_cooldown=-1)
+    assert SearchConfig(pro_cooldown=0).pro_cooldown == 0
     with pytest.raises(ValueError, match="enable_memory"):
         AblationConfig(enable_memory="false")
 
-    config = load_config(ROOT / "configs/parallel.yaml", tmp_path / ".env")
-    assert config.task == "pkdd15_taxi"
-    assert (config.search.num_samplers, config.search.num_evaluators, config.search.max_pending_jobs) == (2, 2, 2)
-    pool = load_config(ROOT / "configs/pool.yaml", tmp_path / ".env")
-    assert pool.search.islands == 3 and pool.search.island_charters == ()
-    pool4 = load_config(ROOT / "configs/pool4_50.yaml", tmp_path / ".env")
-    assert (pool4.search.islands, pool4.search.num_samplers, pool4.search.num_evaluators,
-            pool4.search.max_evaluations, pool4.search.reset_every) == (4, 4, 4, 50, 25)
-    assert pool4.search.island_charters == ()
-    assert load_config(ROOT / "configs/ablation_single_island.yaml", tmp_path / ".env").search.islands == 1
-    for axis in ("memory", "feedback", "planning"):
-        config = load_config(ROOT / f"configs/ablation_no_{axis}.yaml", tmp_path / ".env")
-        assert getattr(config.ablation, f"enable_{axis}") is False
+    taxi = load_task_config("pkdd15_taxi", tmp_path / ".env")
+    assert taxi.task == "pkdd15_taxi"
+    assert taxi.execution.prepared_dir == "data/prepared"
+    assert taxi.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
+    assert taxi.models.pro.model_id == "auto/claude-opus-5-5"
+
+    pru = load_task_config("prudential_life", tmp_path / ".env")
+    assert pru.task == "prudential_life"
+    assert pru.execution.prepared_dir == "data/prudential/prepared"
+    assert pru.execution.timeout_s == 300
+    assert pru.search.stage1_margin == 0.08
+
+    ds = load_model_spec("deepseek_v4_flash")
+    assert ds.model_id == "auto/deepseek-v4.1-flash"
+    assert ds.reasoning_effort == "high"
+    with pytest.raises(FileNotFoundError, match="Unknown model profile"):
+        load_model_spec("nonexistent_model")
+
+    parser = build_parser()
+    args = parser.parse_args([
+        "--task", "prudential_life",
+        "--pro-model", "deepseek_v4_flash",
+        "--flash-model", "qwen4_35b_a3b",
+        "--pro-effort", "medium",
+        "--flash-effort", "high",
+        "--routing-mode", "flash_first",
+        "--pro-cooldown", "3",
+        "--islands", "4",
+        "--workers", "4",
+        "--max-evaluations", "50",
+        "--reset-every", "25",
+        "--timeout-s", "180",
+        "--no-memory",
+        "--no-feedback",
+        "--no-planning",
+        "--no-cascade",
+        "--no-complementarity",
+        "--adapter", "pi",
+    ])
+    composed = config_from_args(args, env_path=tmp_path / ".env")
+    assert composed.task == "prudential_life"
+    assert composed.models.pro.model_id == "auto/deepseek-v4.1-flash"
+    assert composed.models.pro.reasoning_effort == "medium"
+    assert composed.models.flash.model_id == "ninfer/Qwen4-35B-A3B-NVFP4"
+    assert composed.models.flash.reasoning_effort == "high"
+    assert (composed.search.islands, composed.search.num_samplers, composed.search.num_evaluators,
+            composed.search.max_pending_jobs, composed.search.max_evaluations,
+            composed.search.reset_every, composed.search.pro_cooldown) == (4, 4, 4, 5, 50, 25, 3)
+    assert composed.search.routing_mode == "flash_first"
+    assert composed.execution.timeout_s == 180 and composed.execution.adapter == "pi"
+    assert composed.ablation == AblationConfig(
+        enable_memory=False, enable_feedback=False, enable_planning=False,
+        pro_model_escalation=True, enable_cascade=False, enable_complementarity=False,
+    )
+
+    with pytest.raises(ValueError, match="not both"):
+        config_from_args(
+            parser.parse_args(["--task", "prudential_life", "--config", str(ROOT / "configs/default.yaml")]),
+            env_path=tmp_path / ".env",
+        )
+
     cyclic = tmp_path / "cyclic.yaml"
     cyclic.write_text("extends: cyclic.yaml\n")
     with pytest.raises(ValueError, match="Cyclic YAML"):
@@ -192,17 +248,17 @@ def test_config_invalid_and_presets(tmp_path):
 
 
 def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
-    old = json.loads(json.dumps(asdict(load_config(ROOT / "configs/pool.yaml", tmp_path / ".env"))))
+    old = json.loads(json.dumps(asdict(load_task_config("pkdd15_taxi", tmp_path / ".env"))))
     new = deepcopy(old)
     new["search"].update(max_evaluations=50, num_evaluators=3)
     validate_extension(old, new)
-    for key, value in (("islands", 2), ("stagnation_threshold", 4), ("routing_mode", "fast_first")):
+    for key, value in (("islands", 2), ("stagnation_threshold", 4), ("routing_mode", "flash_first")):
         invalid = deepcopy(new)
         invalid["search"][key] = value
         with pytest.raises(ValueError, match="Only max_evaluations"):
             validate_extension(old, invalid)
     invalid = deepcopy(new)
-    invalid["search"]["max_evaluations"] = 10
+    invalid["search"]["max_evaluations"] = 4
     with pytest.raises(ValueError, match="cannot reduce max_evaluations"):
         validate_extension(old, invalid)
     invalid = deepcopy(new)
@@ -212,12 +268,12 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
 
 
 @pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
-    (None, 0, None, ("strong", "cold_start")),
-    ("evaluated", 3, None, ("strong", "stagnation")),
-    ("stage1_pruned", 0, None, ("strong", "prune")),
-    ("reset", 0, None, ("strong", "reset")),
-    ("evaluated", 0, 5, ("strong", "crossover")),
-    ("evaluated", 0, None, ("fast", "routine")),
+    (None, 0, None, ("pro", "cold_start")),
+    ("evaluated", 3, None, ("pro", "stagnation")),
+    ("stage1_pruned", 0, None, ("pro", "prune")),
+    ("reset", 0, None, ("pro", "reset")),
+    ("evaluated", 0, 5, ("pro", "crossover")),
+    ("evaluated", 0, None, ("flash", "routine")),
 ])
 def test_model_routes_standard(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
@@ -225,63 +281,87 @@ def test_model_routes_standard(status, stagnation, partner, expected):
 
 
 @pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
-    (None, 0, None, ("strong", "cold_start")),
-    ("reset", 0, None, ("strong", "reset")),
-    ("stage1_pruned", 1, None, ("fast", "routine")),
-    ("prune", 1, 5, ("fast", "crossover")),
-    ("evaluated", 0, 5, ("fast", "crossover")),
-    ("evaluated", 2, None, ("fast", "routine")),
-    ("evaluated", 3, None, ("strong", "stagnation")),
-    ("evaluated", 3, 5, ("strong", "stagnation")),
-    ("evaluated", 4, None, ("fast", "routine")),
-    ("evaluated", 5, 5, ("fast", "crossover")),
-    ("evaluated", 7, None, ("fast", "routine")),
-    ("evaluated", 8, None, ("strong", "stagnation")),
+    (None, 0, None, ("pro", "cold_start")),
+    ("reset", 0, None, ("pro", "reset")),
+    ("stage1_pruned", 1, None, ("flash", "routine")),
+    ("prune", 1, 5, ("flash", "crossover")),
+    ("evaluated", 0, 5, ("flash", "crossover")),
+    ("evaluated", 2, None, ("flash", "routine")),
+    ("evaluated", 3, None, ("pro", "stagnation")),
+    ("evaluated", 3, 5, ("pro", "stagnation")),
+    ("evaluated", 4, None, ("flash", "routine")),
+    ("evaluated", 5, 5, ("flash", "crossover")),
+    ("evaluated", 7, None, ("flash", "routine")),
+    ("evaluated", 8, None, ("pro", "stagnation")),
 ])
-def test_model_routes_fast_first_and_fast_only(status, stagnation, partner, expected):
+def test_model_routes_flash_first_and_flash_only(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
-    fast_first = SearchConfig(routing_mode="fast_first", stagnation_threshold=3, strong_cooldown=4)
-    assert model_route(island, partner, fast_first, AblationConfig()) == expected
+    flash_first = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=4)
+    assert model_route(island, partner, flash_first, AblationConfig()) == expected
 
-    # fast_only via routing_mode or strong_model_escalation=False pins tier to fast while keeping real reason
-    expected_fast_only = ("fast", expected[1])
-    fast_only = SearchConfig(routing_mode="fast_only", stagnation_threshold=3, strong_cooldown=4)
-    assert model_route(island, partner, fast_only, AblationConfig()) == expected_fast_only
-    assert model_route(island, partner, fast_first, AblationConfig(strong_model_escalation=False)) == expected_fast_only
+    # flash_only via routing_mode or pro_model_escalation=False pins tier to flash while keeping real reason
+    expected_flash_only = ("flash", expected[1])
+    flash_only = SearchConfig(routing_mode="flash_only", stagnation_threshold=3, pro_cooldown=4)
+    assert model_route(island, partner, flash_only, AblationConfig()) == expected_flash_only
+    assert model_route(island, partner, flash_first, AblationConfig(pro_model_escalation=False)) == expected_flash_only
 
-    assert effective_routing_mode(fast_first, AblationConfig()) == "fast_first"
-    assert effective_routing_mode(fast_first, AblationConfig(strong_model_escalation=False)) == "fast_only"
-    assert uses_strong_model(fast_first, AblationConfig()) is True
-    assert uses_strong_model(fast_only, AblationConfig()) is False
-    assert uses_strong_model(SearchConfig(), AblationConfig(strong_model_escalation=False)) is False
+    assert effective_routing_mode(flash_first, AblationConfig()) == "flash_first"
+    assert effective_routing_mode(flash_first, AblationConfig(pro_model_escalation=False)) == "flash_only"
+    assert uses_pro_model(flash_first, AblationConfig()) is True
+    assert uses_pro_model(flash_only, AblationConfig()) is False
+    assert uses_pro_model(SearchConfig(), AblationConfig(pro_model_escalation=False)) is False
 
-    # Zero cooldown escalates every stagnant round in fast_first
-    no_cooldown = SearchConfig(routing_mode="fast_first", stagnation_threshold=3, strong_cooldown=0)
-    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown, AblationConfig()) == ("strong", "stagnation")
+    # Zero cooldown escalates every stagnant round in flash_first
+    no_cooldown = SearchConfig(routing_mode="flash_first", stagnation_threshold=3, pro_cooldown=0)
+    assert model_route({"last_status": "evaluated", "stagnation": 4}, None, no_cooldown, AblationConfig()) == ("pro", "stagnation")
 
 
-def test_ablation_removes_blocks():
-    route = Route(0, 0, 1, 2, "strong", "crossover")
+def test_ablation_removes_blocks_without_leaks():
+    route = Route(0, 0, 1, 2, "pro", "stagnation")
     inputs = dict(
         metric_name="RMSLE",
         memory={"island_recent": [{"hypothesis": "memory sentinel"}], "global_confirmed": []},
         diagnostics={"feedback sentinel": 0.25},
         partner_source="partner sentinel",
-        charter="Tree model charter sentinel",
-        island_archive=[{"program_id": 1, "primary_metric": 0.52}, {"program_id": 2, "primary_metric": 0.55}],
+        island_archive=[
+            {"program_id": 1, "primary_metric": 0.52, "fold_std": 0.01, "axis": "arc_axis_1", "hypothesis": "arc_hyp_1"},
+            {"program_id": 2, "primary_metric": 0.55, "fold_std": 0.02, "axis": "arc_axis_2", "hypothesis": "arc_hyp_2"},
+        ],
+        other_islands=[{"island": 1, "primary_metric": 0.51, "axis": "sib_axis", "hypothesis": "sib_hyp"}],
         partner_blend=(0.6, 0.015),
         has_check_script=True,
     )
     parent = {"primary_metric": 0.52, "objective": 0.55}
-    names = {"enable_memory": "Experiment memory", "enable_feedback": "Evaluation feedback",
-             "enable_planning": "Planning", "enable_complementarity": "Complementary program"}
-    for flag, title in names.items():
-        full = render_brief(route, parent, ablation=AblationConfig(), **inputs)
-        ablated = render_brief(route, parent, ablation=replace(AblationConfig(), **{flag: False}), **inputs)
-        assert "## Island direction" in full and "## Island archive" in full and "check_solution.py" in full
-        assert "0.01500" in full
-        assert f"## {title}" in full and f"## {title}" not in ablated
-        assert all(f"## {other}" in ablated for other in names.values() if other != title)
+    full = render_brief(route, parent, ablation=AblationConfig(), **inputs)
+    for sentinel in ("## Experiment memory", "## Evaluation feedback", "## Planning", "## Stagnation guidance",
+                     "## Complementary program", "## Island archive", "## Other islands' active approaches",
+                     "arc_hyp_1", "sib_hyp", "0.52", "0.01500", "check_solution.py"):
+        assert sentinel in full
+
+    # Disabling memory strips Experiment memory, Other islands, and archive axis/hypothesis
+    no_mem = render_brief(route, parent, ablation=AblationConfig(enable_memory=False), **inputs)
+    assert "## Experiment memory" not in no_mem
+    assert "## Other islands' active approaches" not in no_mem
+    assert "arc_hyp_1" not in no_mem and "arc_axis_1" not in no_mem and "sib_hyp" not in no_mem
+    assert "## Evaluation feedback" in no_mem and "## Planning" in no_mem and "## Island archive" in no_mem
+
+    # Disabling feedback strips Evaluation feedback and primary_metric/fold_std from archive & other islands
+    no_fb = render_brief(route, parent, ablation=AblationConfig(enable_feedback=False), **inputs)
+    assert "## Evaluation feedback" not in no_fb
+    assert "primary_metric" not in no_fb and "fold_std" not in no_fb and "0.52" not in no_fb and "0.51" not in no_fb
+    assert "## Experiment memory" in no_fb and "## Planning" in no_fb and "arc_hyp_1" in no_fb and "sib_hyp" in no_fb
+
+    # Disabling planning strips Planning, Stagnation guidance, AND Complementary program
+    no_plan = render_brief(route, parent, ablation=AblationConfig(enable_planning=False), **inputs)
+    assert "## Planning" not in no_plan
+    assert "## Stagnation guidance" not in no_plan
+    assert "## Complementary program" not in no_plan
+    assert "## Experiment memory" in no_plan and "## Evaluation feedback" in no_plan
+
+    # Disabling complementarity alone keeps Planning and Stagnation guidance
+    no_comp = render_brief(route, parent, ablation=AblationConfig(enable_complementarity=False), **inputs)
+    assert "## Complementary program" not in no_comp
+    assert "## Planning" in no_comp and "## Stagnation guidance" in no_comp
 
 
 @pytest.mark.parametrize(("direction", "mean", "expected"), [("minimize", 0.375, 0.4375), ("maximize", 0.625, 0.5625)])
@@ -381,18 +461,28 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
 
     search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002)
     _, job_a = store.reserve(20, 20, islands=2)
-    route_fast_xover, _, _ = choose_route(
-        store, job_a, replace(search, routing_mode="fast_first"), AblationConfig(enable_feedback=False), task, None,
+
+    # Disabling planning also suppresses complementary crossover partner selection in choose_route
+    route_no_plan, _, brief_no_plan = choose_route(
+        store, job_a, search, AblationConfig(enable_planning=False), task, None,
     )
-    assert route_fast_xover.parent_id == p0
-    assert route_fast_xover.partner_id == p1
-    assert route_fast_xover.tier == "fast" and route_fast_xover.reason == "crossover"
+    assert route_no_plan.partner_id is None and route_no_plan.reason == "routine"
+    assert "## Complementary program" not in brief_no_plan
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET partner_id=NULL, tier=NULL, reason=NULL WHERE id=?", (job_a,))
+
+    route_flash_xover, _, _ = choose_route(
+        store, job_a, replace(search, routing_mode="flash_first"), AblationConfig(enable_feedback=False), task, None,
+    )
+    assert route_flash_xover.parent_id == p0
+    assert route_flash_xover.partner_id == p1
+    assert route_flash_xover.tier == "flash" and route_flash_xover.reason == "crossover"
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET partner_id=NULL, tier=NULL, reason=NULL WHERE id=?", (job_a,))
     route_a, _, brief_a = choose_route(store, job_a, search, AblationConfig(enable_feedback=False), task, None)
     assert route_a.parent_id == p0
     assert route_a.partner_id == p1
-    assert route_a.tier == "strong" and route_a.reason == "crossover"
+    assert route_a.tier == "pro" and route_a.reason == "crossover"
     assert '"axis": "baseline"' not in brief_a
     # global_confirmed should put best objective (0.42, delta=-0.005) ahead of larger early jump (0.44, delta=-0.16)
     mem_section = brief_a.split("## Experiment memory", 1)[1]
@@ -443,7 +533,7 @@ def test_memory_truncation_and_reset_charter_guidance(tmp_path):
     assert "B" * 250 not in brief
     assert "..." in brief
     stag_brief = render_brief(
-        Route(0, 1, 1, None, "strong", "stagnation"),
+        Route(0, 1, 1, None, "pro", "stagnation"),
         {"primary_metric": 0.45, "objective": 0.45},
         metric_name="RMSLE",
         memory={"island_recent": [], "global_confirmed": []},
@@ -476,7 +566,7 @@ def test_autonomous_sibling_visibility_during_staggered_cold_start(tmp_path):
 
     store.enqueue(
         job0,
-        {"island": 0, "generation": 0, "parent_id": 1, "partner_id": None, "tier": "strong", "reason": "cold_start"},
+        {"island": 0, "generation": 0, "parent_id": 1, "partner_id": None, "tier": "pro", "reason": "cold_start"},
         "baseline/solution.py",
         {"axis": "tree_family", "hypothesis": "Gradient boosted tree over spatial features",
          "last_round_diagnosis": "baseline", "expected_slice_impact": "all"},

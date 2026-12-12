@@ -109,8 +109,8 @@ def export(runs: list[Path]) -> Path:
     save(fig, output, "island_evolution")
 
     fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
-    costs = [sum(job["cost_usd"] for job in jobs if job["tier"] == tier) for tier in ("fast", "strong")]
-    ax.bar(["快速模型", "强模型"], costs, width=0.45, color=["#26648d", "#158169"])
+    costs = [sum(job["cost_usd"] for job in jobs if job["tier"] == tier) for tier in ("flash", "pro")]
+    ax.bar(["Flash 模型", "Pro 模型"], costs, width=0.45, color=["#26648d", "#158169"])
     if jobs and all(job["simulated"] for job in jobs):
         ax.set_title("模型档位模拟成本")
     save(fig, output, "model_cost")

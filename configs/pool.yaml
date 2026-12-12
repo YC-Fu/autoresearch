@@ -1,7 +1,0 @@
-extends: default.yaml
-search:
-  num_samplers: 2
-  num_evaluators: 3
-  max_pending_jobs: 4
-  max_evaluations: 20
-  reset_every: 20

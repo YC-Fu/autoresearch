@@ -23,37 +23,37 @@ class Route:
 
 
 def effective_routing_mode(search: SearchConfig, ablation: AblationConfig) -> str:
-    if not ablation.strong_model_escalation:
-        return "fast_only"
+    if not ablation.pro_model_escalation:
+        return "flash_only"
     return search.routing_mode
 
 
-def uses_strong_model(search: SearchConfig, ablation: AblationConfig) -> bool:
-    return effective_routing_mode(search, ablation) != "fast_only"
+def uses_pro_model(search: SearchConfig, ablation: AblationConfig) -> bool:
+    return effective_routing_mode(search, ablation) != "flash_only"
 
 
 def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
     if stagnation < search.stagnation_threshold:
         return False
-    return (stagnation - search.stagnation_threshold) % (search.strong_cooldown + 1) == 0
+    return (stagnation - search.stagnation_threshold) % (search.pro_cooldown + 1) == 0
 
 
 def model_route(island, partner_id: int | None, search: SearchConfig, ablation: AblationConfig) -> tuple[str, str]:
     mode = effective_routing_mode(search, ablation)
     if mode == "standard":
         if island["last_status"] is None:
-            return "strong", "cold_start"
+            return "pro", "cold_start"
         if island["last_status"] == "reset":
-            return "strong", "reset"
+            return "pro", "reset"
         if island["last_status"] in {"stage1_pruned", "prune"}:
-            return "strong", "prune"
+            return "pro", "prune"
         if island["stagnation"] >= search.stagnation_threshold:
-            return "strong", "stagnation"
+            return "pro", "stagnation"
         if partner_id is not None:
-            return "strong", "crossover"
-        return "fast", "routine"
+            return "pro", "crossover"
+        return "flash", "routine"
 
-    escalate_tier = "strong" if mode == "fast_first" else "fast"
+    escalate_tier = "pro" if mode == "flash_first" else "flash"
     if island["last_status"] is None:
         return escalate_tier, "cold_start"
     if island["last_status"] == "reset":
@@ -61,8 +61,8 @@ def model_route(island, partner_id: int | None, search: SearchConfig, ablation: 
     if _stagnation_due(island["stagnation"], search):
         return escalate_tier, "stagnation"
     if partner_id is not None:
-        return "fast", "crossover"
-    return "fast", "routine"
+        return "flash", "crossover"
+    return "flash", "routine"
 
 
 def objective(scores, search: SearchConfig, direction: Direction | str) -> float:
@@ -84,6 +84,34 @@ def _summarize_text(text: str | None, limit: int = 220) -> str:
     return collapsed[: limit - 3].rstrip() + "..."
 
 
+def _sanitize_archive(entries: list[dict] | None, ablation: AblationConfig) -> list[dict]:
+    if not entries:
+        return []
+    sanitized = []
+    for entry in entries:
+        filtered = dict(entry)
+        if not ablation.enable_feedback:
+            filtered.pop("primary_metric", None)
+            filtered.pop("fold_std", None)
+        if not ablation.enable_memory:
+            filtered.pop("axis", None)
+            filtered.pop("hypothesis", None)
+        sanitized.append(filtered)
+    return sanitized
+
+
+def _sanitize_other_islands(entries: list[dict] | None, ablation: AblationConfig) -> list[dict]:
+    if not entries or not ablation.enable_memory:
+        return []
+    sanitized = []
+    for entry in entries:
+        filtered = dict(entry)
+        if not ablation.enable_feedback:
+            filtered.pop("primary_metric", None)
+        sanitized.append(filtered)
+    return sanitized
+
+
 def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
                  charter: str | None = None, island_archive: list[dict] | None = None,
@@ -92,6 +120,7 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                  other_islands: list[dict] | None = None) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
              f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
+    visible_other_islands = _sanitize_other_islands(other_islands, ablation)
     if charter:
         lines.extend(["", "## Island direction", "", charter,
                       "Stay faithful to this island's research direction so the population maintains genuinely "
@@ -105,9 +134,9 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                 "Use Experiment memory as benchmark context, and build a fresh, strong implementation "
                 "for this island's paradigm rather than cloning another island's stack."
             )
-    elif other_islands:
+    elif visible_other_islands:
         lines.extend(["", "## Other islands' active approaches", "",
-                      json.dumps(other_islands, ensure_ascii=False)])
+                      json.dumps(visible_other_islands, ensure_ascii=False)])
         if route.reason in {"cold_start", "reset"}:
             lines.append(
                 "The sibling islands above are already pursuing these directions. Autonomously design a "
@@ -127,7 +156,7 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                       "Autonomously choose a strong, clean modeling paradigm for this island. Other islands will "
                       "select distinct paradigms relative to yours, and final cross-island ensembling is handled "
                       "separately by the engine across islands."])
-    if route.reason == "stagnation":
+    if ablation.enable_planning and route.reason == "stagnation":
         lines.extend([
             "",
             "## Stagnation guidance",
@@ -152,10 +181,11 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
             "Do not write or run other test scripts, full cross-validation, parameter sweeps, or "
             "multi-process training. The engine runs the authoritative validation.",
         ])
-    if island_archive and len(island_archive) > 1:
-        lines.extend(["", "## Island archive", "",
-                      "Active programs currently maintained on this island (ordered by objective):",
-                      json.dumps(island_archive, ensure_ascii=False)])
+    visible_archive = _sanitize_archive(island_archive, ablation)
+    if len(visible_archive) > 1 and (ablation.enable_memory or ablation.enable_feedback):
+        header = ("Active programs currently maintained on this island (ordered by objective):"
+                  if ablation.enable_feedback else "Active programs currently maintained on this island:")
+        lines.extend(["", "## Island archive", "", header, json.dumps(visible_archive, ensure_ascii=False)])
     if ablation.enable_memory:
         if isinstance(memory, dict):
             has_mem = bool(memory.get("island_recent") or memory.get("global_confirmed"))
@@ -171,7 +201,7 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         lines.extend(["", "## Planning", "",
                       "Choose one modeling change, feature improvement, or structurally different approach; "
                       "name its expected slice impact and verify the contract before submission."])
-    if ablation.enable_complementarity and partner_source is not None:
+    if ablation.enable_planning and ablation.enable_complementarity and partner_source is not None:
         blend_note = ""
         if partner_blend is not None:
             weight, gain = partner_blend
@@ -208,7 +238,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         partner = None
         partner_blend = None
         top_ids = {program["id"] for program in eligible[:2]}
-        if (ablation.enable_complementarity and search.islands > 1
+        if (ablation.enable_planning and ablation.enable_complementarity and search.islands > 1
                 and island["last_status"] is not None and parent["id"] in top_ids):
             prev_job = conn.execute(
                 "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT 1",
@@ -249,21 +279,23 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
 
         island_archive = []
         for program in eligible[:search.island_top_k]:
-            entry = {
+            entry: dict[str, object] = {
                 "program_id": program["id"],
-                "primary_metric": round(float(program["primary_metric"]), 6),
-                "fold_std": round(float(program["fold_std"]), 6) if program["fold_std"] is not None else None,
                 "is_parent": program["id"] == parent["id"],
             }
-            if program["job_id"] is not None:
-                belief = conn.execute(
-                    "SELECT axis, hypothesis FROM beliefs WHERE job_id=?", (program["job_id"],)
-                ).fetchone()
-                if belief is not None:
-                    entry["axis"] = belief["axis"]
-                    entry["hypothesis"] = _summarize_text(belief["hypothesis"], 180)
-            else:
-                entry["axis"] = "baseline"
+            if ablation.enable_feedback:
+                entry["primary_metric"] = round(float(program["primary_metric"]), 6)
+                entry["fold_std"] = round(float(program["fold_std"]), 6) if program["fold_std"] is not None else None
+            if ablation.enable_memory:
+                if program["job_id"] is not None:
+                    belief = conn.execute(
+                        "SELECT axis, hypothesis FROM beliefs WHERE job_id=?", (program["job_id"],)
+                    ).fetchone()
+                    if belief is not None:
+                        entry["axis"] = belief["axis"]
+                        entry["hypothesis"] = _summarize_text(belief["hypothesis"], 180)
+                else:
+                    entry["axis"] = "baseline"
             island_archive.append(entry)
 
         memory: dict[str, list[dict]] = {}
@@ -302,7 +334,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
             memory = {"island_recent": island_recent, "global_confirmed": global_confirmed}
 
         other_islands: list[dict] = []
-        if search.islands > 1:
+        if search.islands > 1 and ablation.enable_memory:
             for sib in islands:
                 if sib["id"] == island_id:
                     continue
@@ -313,12 +345,14 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                         "SELECT axis, hypothesis FROM beliefs WHERE job_id=?", (top["job_id"],)
                     ).fetchone()
                     if belief is not None:
-                        other_islands.append({
+                        item: dict[str, object] = {
                             "island": sib["id"],
-                            "primary_metric": round(float(top["primary_metric"]), 6),
                             "axis": belief["axis"],
                             "hypothesis": _summarize_text(belief["hypothesis"], 220),
-                        })
+                        }
+                        if ablation.enable_feedback:
+                            item["primary_metric"] = round(float(top["primary_metric"]), 6)
+                        other_islands.append(item)
                         continue
                 inflight_job = conn.execute(
                     """SELECT hypothesis FROM jobs

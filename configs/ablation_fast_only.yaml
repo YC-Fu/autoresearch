@@ -1,4 +1,0 @@
-extends: default.yaml
-task: pkdd15_taxi
-ablation:
-  strong_model_escalation: false

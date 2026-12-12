@@ -100,7 +100,7 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
     def run_job(island, generation, parent_id, score):
         _, job_id = store.reserve(20, 20)
         route = {"island": island, "generation": generation, "parent_id": parent_id,
-                 "partner_id": None, "tier": "fast", "reason": "routine"}
+                 "partner_id": None, "tier": "flash", "reason": "routine"}
         hyp = {"hypothesis": f"h{score}", "last_round_diagnosis": "d", "axis": "model", "expected_slice_impact": "all"}
         meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
         store.enqueue(job_id, route, f"s{job_id}.py", hyp, meta, None)
@@ -202,7 +202,7 @@ def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     assert not (sandbox / "workspace" / "__pycache__").exists()
     assert not (sandbox / "data_sample" / "__pycache__").exists()
 
-    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, config.models.fast, round_id=1)
+    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, config.models.flash, round_id=1)
     # Full check passes once hypothesis.json is written.
     check_full = subprocess.run([sys.executable, "check_solution.py"],
                                 cwd=sandbox, capture_output=True, text=True)
@@ -214,6 +214,14 @@ def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     assert metadata.simulated and metadata.cost_usd > 0
     assert hypothesis["axis"] == "prediction_scale"
     assert "+PREDICTION_SCALE" in (output / "proposal.diff").read_text()
+    cache = sandbox / "workspace" / "__pycache__"
+    cache.mkdir()
+    bytecode = cache / "solution.cpython-313.pyc"
+    bytecode.write_bytes(b"")
+    capture_sandbox(sandbox, parent, frozen, output)
+    assert not (output / "__pycache__").exists()
+    bytecode.unlink()
+    cache.rmdir()
     forbidden = sandbox / "data_sample" / "forbidden.txt"
     forbidden.write_text("not allowed")
     with pytest.raises(ValueError, match="allowlist"):

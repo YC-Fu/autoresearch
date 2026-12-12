@@ -1,0 +1,7 @@
+provider: pi
+base_url_env: FLASH_LLM_BASE_URL
+api_key_env: FLASH_LLM_API_KEY
+model_id: ninfer/Qwen4-35B-A3B-NVFP4
+reasoning_effort: xhigh
+timeout_s: 1800
+max_tokens: 32768

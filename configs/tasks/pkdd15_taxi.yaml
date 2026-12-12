@@ -1,0 +1,10 @@
+extends: ../default.yaml
+task: pkdd15_taxi
+search:
+  stage1_margin: 0.20
+  sampling_temperature: 0.015
+execution:
+  timeout_s: 1200
+  smoke_timeout_s: 120
+  prepared_dir: data/prepared
+  sample_dir: data/sample
