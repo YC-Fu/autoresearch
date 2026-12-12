@@ -290,3 +290,35 @@ def mock_proposal(code, brief, round_id):
         routes_fo = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
     assert all(tier == "fast" for tier, _ in routes_fo)
     assert [reason for _, reason in routes_fo] == [reason for _, reason in routes]
+
+
+def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
+    import fcntl
+
+    data, sample, private = prepared
+    config = load_config(ROOT / "configs/default.yaml", tmp_path / ".env")
+    config = replace(
+        config,
+        search=replace(config.search, islands=1, max_evaluations=1, reset_every=0),
+        execution=replace(config.execution, prepared_dir=str(data), sample_dir=str(sample)),
+    )
+    run = tmp_path / "incomplete"
+    run_campaign(config, run)
+
+    # Simulate an in-progress campaign whose target max_evaluations exceeds completed jobs.
+    manifest_path = run / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["config"]["search"]["max_evaluations"] = 10
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="Finish the campaign"):
+        final_test(run, None, private)
+
+    # Holding the campaign lock must not block allow_incomplete live snapshot export.
+    with (run / ".campaign.lock").open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        report = final_test(run, None, private, ensemble=True, allow_incomplete=True)
+    assert report["mode"] == "ensemble"
+    assert report["completed_evaluations"] == 1
+    assert report["target_evaluations"] == 10
+    assert (run / "final_eval/submission.csv").is_file()

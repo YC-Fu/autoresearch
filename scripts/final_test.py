@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import fcntl
 import json
 from pathlib import Path
@@ -12,9 +13,25 @@ from autoresearch.manifest import input_hashes, read_manifest
 from autoresearch.task import load_task
 
 
-def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = False) -> dict:
-    with (run / ".campaign.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+def _campaign_lock(run: Path, *, allow_incomplete: bool):
+    if allow_incomplete:
+        return nullcontext()
+
+    class _Lock:
+        def __enter__(self):
+            self._file = (run / ".campaign.lock").open("a")
+            fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self._file
+
+        def __exit__(self, *args):
+            self._file.close()
+
+    return _Lock()
+
+
+def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: bool = False,
+               allow_incomplete: bool = False) -> dict:
+    with _campaign_lock(run, allow_incomplete=allow_incomplete):
         manifest = read_manifest(run)
         config = manifest["config"]
         execution = config["execution"]
@@ -25,9 +42,13 @@ def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = 
             raise ValueError("Campaign manifest metadata differ from the frozen task contract")
         if store.metadata() != metadata:
             raise ValueError("Campaign database metadata differ from the frozen task contract")
-        if store.completed() != config["search"]["max_evaluations"]:
+        completed = store.completed()
+        if not allow_incomplete and completed != config["search"]["max_evaluations"]:
             raise ValueError("Finish the campaign before running the final test")
+        if allow_incomplete and completed == 0 and store.baseline() is None:
+            raise ValueError("No evaluated program available for incomplete final test")
         prepared = Path(execution["prepared_dir"])
+        resolved_raw_dir = raw_dir if raw_dir is not None else prepared.parent / "raw"
         if input_hashes(prepared) != manifest["prepared_hashes"]:
             raise ValueError("Prepared inputs differ from the campaign manifest")
         output = run / "final_eval"
@@ -47,7 +68,7 @@ def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = 
                 for row in champions
             ]
             result = task.final_test_ensemble(
-                candidates, prepared, output, raw_dir=raw_dir, private_dir=private_dir,
+                candidates, prepared, output, raw_dir=resolved_raw_dir, private_dir=private_dir,
                 timeout_s=execution["timeout_s"], use_docker=execution["use_docker"],
                 docker_image=execution["docker_image"],
             )
@@ -55,11 +76,14 @@ def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = 
             report = {**result, **metadata, "program_ids": [m["program_id"] for m in result["members"]]}
         else:
             winner = store.winner()
-            result = task.final_test(run / winner["solution_path"], prepared, output, raw_dir=raw_dir,
+            result = task.final_test(run / winner["solution_path"], prepared, output, raw_dir=resolved_raw_dir,
                                      private_dir=private_dir, timeout_s=execution["timeout_s"],
                                      use_docker=execution["use_docker"], docker_image=execution["docker_image"])
             task.verify_integrity()
             report = {**result, **metadata, "program_id": winner["id"]}
+        if allow_incomplete:
+            report["completed_evaluations"] = completed
+            report["target_evaluations"] = config["search"]["max_evaluations"]
         (output / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
         return report
 
@@ -67,12 +91,19 @@ def final_test(run: Path, raw_dir: Path, private_dir: Path, *, ensemble: bool = 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    parser.add_argument("--raw-dir", type=Path, default=None,
+                        help="Raw competition data directory (defaults to <prepared_dir>/../raw)")
     parser.add_argument("--private-dir", type=Path, default=Path("private_test"))
     parser.add_argument("--ensemble", action="store_true",
                         help="Blend top island champions using OOF convex weights")
+    parser.add_argument("--allow-incomplete", action="store_true",
+                        help="Export a live or partially finished campaign without waiting for max_evaluations")
     args = parser.parse_args()
-    print(json.dumps(final_test(args.run, args.raw_dir, args.private_dir, ensemble=args.ensemble), indent=2))
+    print(json.dumps(
+        final_test(args.run, args.raw_dir, args.private_dir, ensemble=args.ensemble,
+                   allow_incomplete=args.allow_incomplete),
+        indent=2,
+    ))
 
 
 if __name__ == "__main__":
