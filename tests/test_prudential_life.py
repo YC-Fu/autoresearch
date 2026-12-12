@@ -13,10 +13,10 @@ from autoresearch.agent_adapter import MockAgentAdapter
 from autoresearch.config import build_config, load_model_spec, load_task_spec
 from autoresearch.db import Store
 from autoresearch.main import run_campaign
-from autoresearch.task import load_task
+from autoresearch.task import CandidateError, load_task
 from scripts.analyze import analyze
 from scripts.final_test import final_test
-from tasks.prudential_life.evaluate import ValidationData, evaluate, qwk, smoke_test
+from tasks.prudential_life.evaluate import ValidationData, evaluate, qwk, run_candidate, smoke_test
 from tasks.prudential_life.final_test import _fast_qwk_discrete
 from tasks.prudential_life.prepare_data import FEATURE_COLUMNS, TARGET, prepare
 
@@ -72,8 +72,6 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
         task.baseline_solution_path,
         sample_dir,
         timeout_s=60,
-        use_docker=False,
-        docker_image="unused",
         scratch_dir=tmp_path / "smoke",
     )
 
@@ -86,6 +84,7 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
             timeout_s=120,
         )
         assert report["status"] == "evaluated"
+        assert val_data._corpus is None
         assert 0.35 < report["primary_metric"] < 0.99
         assert len(report["fold_metrics"]) == 5
         assert set(report["slices"]) == {"BMI", "medical_keywords", "missing_fields", "Response"}
@@ -176,3 +175,30 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
 
     report_dir = analyze([run])
     assert "验证指标为 QWK（越高越好）" in (report_dir / "summary.md").read_text()
+
+
+def test_prudential_oom_protection_and_sigkill_diagnosis(tmp_path, prudential_prepared):
+    _, sample_dir, _ = prudential_prepared
+    train = pd.read_pickle(sample_dir / "train.pkl")
+    val = pd.read_pickle(sample_dir / "val.pkl")
+
+    check_oom = tmp_path / "check_oom.py"
+    check_oom.write_text(
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        "def fit_and_predict(train_df, val_df, test_df=None):\n"
+        "    adj = int(Path('/proc/self/oom_score_adj').read_text().strip())\n"
+        "    assert adj == 1000, f'expected oom_score_adj=1000, got {adj}'\n"
+        "    return np.full(len(val_df), 5.0), None\n"
+    )
+    preds, _, _ = run_candidate(check_oom, train, val, None, timeout_s=30, scratch_dir=tmp_path)
+    assert len(preds) == len(val)
+
+    sigkill_sol = tmp_path / "sigkill.py"
+    sigkill_sol.write_text(
+        "import os, signal\n"
+        "def fit_and_predict(train_df, val_df, test_df=None):\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    with pytest.raises(CandidateError, match="SIGKILL, likely OOM"):
+        run_candidate(sigkill_sol, train, val, None, timeout_s=30, scratch_dir=tmp_path)

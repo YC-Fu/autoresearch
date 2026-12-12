@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import json
 import tempfile
 import time
@@ -111,15 +110,10 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
             task.verify_integrity()
             smoke_error = None
             try:
-                smoke_kwargs: dict[str, object] = {
-                    "timeout_s": execution.smoke_timeout_s,
-                    "scratch_dir": Path(directory),
-                }
-                # Temporary while live prudential-flash-first-50 keeps tasks/prudential_life frozen.
-                if "use_docker" in inspect.signature(task.smoke_test).parameters:
-                    smoke_kwargs["use_docker"] = False
-                    smoke_kwargs["docker_image"] = ""
-                task.smoke_test(output / "solution.py", sample, **smoke_kwargs)
+                task.smoke_test(
+                    output / "solution.py", sample,
+                    timeout_s=execution.smoke_timeout_s, scratch_dir=Path(directory),
+                )
             except CandidateError as exc:
                 smoke_error = str(exc)
             task.verify_integrity()

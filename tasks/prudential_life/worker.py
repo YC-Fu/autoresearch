@@ -17,7 +17,15 @@ def validate_predictions(values: np.ndarray, length: int) -> np.ndarray:
     return values.astype(np.float64)
 
 
+def _raise_oom_score() -> None:
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
+
+
 def main() -> None:
+    _raise_oom_score()
     directory = Path.cwd()
     spec = importlib.util.spec_from_file_location("candidate", directory / "solution.py")
     module = importlib.util.module_from_spec(spec)
