@@ -46,8 +46,16 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
             if current:
                 if not active_non_seed:
                     accepted = beats_parent or beats_baseline
+                elif improves_best:
+                    accepted = True
+                elif beats_parent:
+                    enters_top_k = (
+                        len(active_non_seed) < search.island_top_k
+                        or beats_obj(cand_obj, active_non_seed[search.island_top_k - 1]["objective"])
+                    )
+                    accepted = enters_top_k
                 else:
-                    accepted = beats_parent or improves_best
+                    accepted = False
             elif clean_restarted:
                 # A clean restart intentionally abandons the old generation's lineage.
                 accepted = False
@@ -100,7 +108,12 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
             conn.execute("UPDATE islands SET stagnation=?, last_status=? WHERE id=?",
                          (next_stagnation, next_last_status, job["island"]))
         reset_info = None
-        if search.reset_every and completed % search.reset_every == 0:
+        if (
+            search.reset_every
+            and completed < search.max_evaluations
+            and completed % search.reset_every == 0
+            and (search.max_evaluations - completed) >= search.reset_tail_guard
+        ):
             reset_info = reset_weakest(conn, job_id, direction, clean_restart=True)
         best_row = conn.execute(
             f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"

@@ -45,6 +45,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
             state, job_id = store.reserve(
                 search.max_evaluations, search.max_pending_jobs, islands=search.islands,
                 stagger_cold_start=(search.islands > 1 and not has_initial_plan),
+                max_island_lead=search.max_island_lead,
             )
             if state == "exhausted":
                 return

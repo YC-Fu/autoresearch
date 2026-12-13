@@ -23,7 +23,7 @@ from autoresearch.evaluator import build_stage1_pruner
 from autoresearch.main import build_parser, config_from_args
 from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
-from autoresearch.planner import parse_plan_json, replan_trigger
+from autoresearch.planner import build_plan_prompt, parse_plan_json, replan_trigger
 from autoresearch.router import (
     Route,
     accepts,
@@ -323,6 +323,22 @@ def test_config_models_tasks_and_orthogonal_cli(tmp_path):
     cfg_f_noplan = config_from_args(parser.parse_args([*base_flash, "--no-planning"]), env_path=tmp_path / ".env")
     assert cfg_f_noplan.ablation.enable_planning is False and cfg_f_noplan.uses_pro_model is False
 
+    # 2b. Pro-only single-model mode via --model alias and default 20 evaluations with planning enabled.
+    cfg_pro_only = config_from_args(
+        parser.parse_args([
+            "--task", "prudential_life", "--exp-id", "pru-pro-only",
+            "--model", "gpt62_sol_high",
+            "--islands", "4", "--agents", "4", "--evaluators", "2",
+        ]),
+        env_path=tmp_path / ".env",
+    )
+    assert cfg_pro_only.models.pro is None
+    assert cfg_pro_only.models.flash.model_id == "codex/gpt-6.2-sol"
+    assert cfg_pro_only.planner_model.model_id == "codex/gpt-6.2-sol"
+    assert cfg_pro_only.ablation.enable_planning is True
+    assert cfg_pro_only.search.max_evaluations == 20
+    assert cfg_pro_only.search.max_island_lead == 2
+
     # 3. AlphaEvolve contrast: --pro-coding + --no-planning (Pro does structural coding only).
     cfg_ae = config_from_args(
         parser.parse_args([*base_flash, "--pro-model", "deepseek_v4_flash", "--pro-coding", "--no-planning"]),
@@ -382,7 +398,7 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     (None, 2, None, ("flash", "cold_start")),
     ("reset", 0, None, ("pro", "reset")),
     ("stage1_pruned", 1, None, ("flash", "routine")),
-    ("evaluated", 0, 5, ("flash", "crossover")),
+    ("evaluated", 0, 5, ("pro", "crossover")),
     ("evaluated", 1, None, ("flash", "routine")),
     ("evaluated", 3, None, ("flash", "routine")),
     ("evaluated", 4, None, ("pro", "stagnation")),
@@ -507,6 +523,11 @@ def test_objective_and_acceptance_in_both_directions(direction, mean, expected):
     assert objective(candidate, SearchConfig(), direction) == expected
     assert accepts(candidate, parent, SearchConfig(), direction)
     assert not accepts({**candidate, "fold_std": 0.75}, parent, SearchConfig(), direction)
+    # Positive overfit_gap above overfit_margin penalizes objective in both directions; below margin is free.
+    search = SearchConfig(acceptance_alpha=0.25, overfit_beta=0.10, overfit_margin=0.025)
+    assert objective({**candidate, "overfit_gap": 0.02}, search, direction) == pytest.approx(expected)
+    overfit_obj = objective({**candidate, "overfit_gap": 0.075}, search, direction)
+    assert overfit_obj == pytest.approx(expected + Direction(direction).sign * 0.005)
     with pytest.raises(ValueError, match="Direction"):
         objective(candidate, SearchConfig(), "ascending")
 
@@ -606,12 +627,15 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     route_a, _, brief_a = choose_route(store, job_a, search, AblationConfig(enable_feedback=False), task, None)
     assert route_a.parent_id == p0
     assert route_a.partner_id == p1
-    assert route_a.tier == "flash" and route_a.reason == "crossover"
+    assert route_a.tier == "pro" and route_a.reason == "crossover"
     assert '"axis": "baseline"' not in brief_a
     assert '"rationale": "rat best_gbt"' in brief_a
     mem_section = brief_a.split("## Experiment memory", 1)[1]
     assert mem_section.index('"best_gbt"') < mem_section.index('"retrieval"')
 
+    # Crossover cooldown blocks another crossover on island 0 even with a brand-new complementary partner.
+    p1_new = add_prog(1, 0.41, np.array([0.0, 0.0, 0.1, 0.1, 0.45, 0.45]), "retrieval_v2", -0.03)
+    assert p1_new != p1
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_a,))
         conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine')")
@@ -620,6 +644,66 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_b,))
     route_b, _, _ = choose_route(store, job_b, search, AblationConfig(enable_feedback=False), task, None)
     assert route_b.parent_id == p0 and route_b.partner_id is None and route_b.reason == "routine"
+
+    # After cooldown (3 non-crossover jobs on island 0), crossover with new partner p1_new unlocks.
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_b,))
+        conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine')")
+    _, job_c = store.reserve(20, 20, islands=2)
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_c,))
+    route_c, _, _ = choose_route(store, job_c, search, AblationConfig(enable_feedback=False), task, None)
+    assert route_c.parent_id == p0 and route_c.partner_id == p1_new and route_c.reason == "crossover"
+
+
+def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_path):
+    import numpy as np
+
+    task = load_task("pkdd15_taxi")
+    store = Store(tmp_path / "state.db")
+    store.initialize(**task.metadata())
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline/solution.py").write_text("# baseline\n")
+    (tmp_path / "p0.py").write_text("def fit_and_predict(train_df, val_df, test_df=None):\n    # SENTINEL_ISLAND_0\n    pass\n")
+    (tmp_path / "p1.py").write_text("def fit_and_predict(train_df, val_df, test_df=None):\n    # SENTINEL_ISLAND_1\n    pass\n")
+    np.save(tmp_path / "oof0.npy", np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
+    np.save(tmp_path / "oof1.npy", np.array([1.1, 2.0, 2.9, 4.1, 5.0]))
+    with store.connection(write=True) as conn:
+        for isl, sol, oof, metric, dur in [
+            (0, "p0.py", "oof0.npy", 0.42, 125.4),
+            (1, "p1.py", "oof1.npy", 0.43, 310.2),
+        ]:
+            jid = conn.execute(
+                "INSERT INTO jobs(state, island, status, accepted, result, finished_order) VALUES ('done', ?, 'evaluated', 1, ?, ?) RETURNING id",
+                (isl, json.dumps({"status": "evaluated", "duration_s": dur}), isl + 1),
+            ).fetchone()[0]
+            conn.execute(
+                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted, active)
+                   VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
+                (jid, isl, sol, oof, metric, metric, metric),
+            )
+            conn.execute(
+                """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
+                   VALUES (?, ?, 0, 'model', ?, 'r', 'evaluated', 1, -0.1)""",
+                (jid, isl, f"island {isl} hyp"),
+            )
+            conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (isl,))
+    cfg = Config(
+        task="pkdd15_taxi",
+        models=ModelsConfig(flash=load_model_spec("gpt62_sol_high"), pro=None),
+        search=SearchConfig(islands=2, max_evaluations=20),
+        ablation=AblationConfig(),
+        execution=ExecutionConfig(),
+    )
+    prompt = build_plan_prompt(store, cfg, task, trigger="stagnation")
+    assert "## Pairwise champion OOF correlations" in prompt
+    assert "## Champion code excerpts" in prompt
+    assert "SENTINEL_ISLAND_0" in prompt and "SENTINEL_ISLAND_1" in prompt
+    assert '"duration_s": 125.4' in prompt and '"duration_s": 310.2' in prompt
+    assert '"n_evals": 1' in prompt
+    assert '"islands": [0, 1]' in prompt
 
 
 def test_memory_truncation_and_reset_guidance(tmp_path):

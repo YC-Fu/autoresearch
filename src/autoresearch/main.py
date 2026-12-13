@@ -159,21 +159,25 @@ def build_parser() -> argparse.ArgumentParser:
     required = parser.add_argument_group("required campaign arguments")
     required.add_argument("--task", required=True, help="Task name (loads configs/tasks/<task>.yaml)")
     required.add_argument("--exp-id", required=True, help="Experiment directory name under runs/<exp-id>")
-    required.add_argument("--flash-model", required=True,
-                          help="Flash model profile name in configs/models/ or YAML path")
+    required.add_argument("--flash-model", "--model", dest="flash_model", required=True,
+                          help="Primary/Flash model profile name in configs/models/ or YAML path "
+                               "(omit --pro-model for single-model / Pro-only runs)")
     required.add_argument("--islands", required=True, type=int, help="Number of evolutionary islands")
     required.add_argument("--agents", required=True, type=int, help="Concurrent agent proposal workers")
     required.add_argument("--evaluators", required=True, type=int, help="Concurrent evaluation workers")
-    required.add_argument("--max-evaluations", required=True, type=int, help="Total evaluation budget")
 
+    parser.add_argument("--max-evaluations", type=int, default=20,
+                        help="Total evaluation budget (default: 20)")
     parser.add_argument("--pro-model", default=None,
                         help="Pro model profile name in configs/models/ or YAML path "
                              "(used for planning/advisor when enabled, and structural coding with --pro-coding)")
     parser.add_argument("--pro-coding", action="store_true",
-                        help="Escalate cold-start, reset, and stagnation code edits to the Pro model "
+                        help="Escalate cold-start, reset, crossover, and stagnation code edits to the Pro model "
                              "(requires --pro-model)")
     parser.add_argument("--reset-every", type=int, default=25,
                         help="Reset the weakest island every N completed evaluations (0 disables; default: 25)")
+    parser.add_argument("--max-island-lead", type=int, default=2,
+                        help="Maximum job count lead any island may open over the slowest island (0 disables; default: 2)")
     parser.add_argument("--timeout-s", type=int, default=None,
                         help="Override task YAML per-candidate evaluation timeout in seconds")
     parser.add_argument("--pro-effort", default=None, help="Override Pro model reasoning_effort")
@@ -202,6 +206,7 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         num_evaluators=args.evaluators,
         max_evaluations=args.max_evaluations,
         reset_every=args.reset_every,
+        max_island_lead=args.max_island_lead,
         timeout_s=args.timeout_s,
         flash_effort=args.flash_effort,
         pro_effort=args.pro_effort,

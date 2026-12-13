@@ -37,12 +37,15 @@ def model_route(island, partner_id: int | None, search: SearchConfig) -> tuple[s
     if _stagnation_due(island["stagnation"], search):
         return escalate_tier, "stagnation"
     if partner_id is not None:
-        return "flash", "crossover"
+        return escalate_tier, "crossover"
     return "flash", "routine"
 
 
 def objective(scores, search: SearchConfig, direction: Direction | str) -> float:
-    return scores["mean_metric"] + Direction(direction).sign * search.acceptance_alpha * scores["fold_std"]
+    overfit_gap = float(scores.get("overfit_gap") or 0.0)
+    excess_overfit = max(0.0, overfit_gap - search.overfit_margin)
+    penalty = search.acceptance_alpha * scores["fold_std"] + search.overfit_beta * excess_overfit
+    return scores["mean_metric"] + Direction(direction).sign * penalty
 
 
 def accepts(scores, parent, search: SearchConfig, direction: Direction | str) -> bool:
@@ -87,13 +90,66 @@ def _sanitize_other_islands(entries: list[dict] | None, ablation: AblationConfig
     return sanitized
 
 
+def _program_cleanliness(store: Store, program) -> tuple[float, int]:
+    overfit_gap = float("inf")
+    diag_rel = program["diagnostics_path"]
+    if diag_rel:
+        diag_path = store.root / diag_rel
+        if diag_path.is_file():
+            try:
+                diag = json.loads(diag_path.read_text(encoding="utf-8"))
+                if isinstance(diag, dict) and diag.get("overfit_gap") is not None:
+                    overfit_gap = float(diag["overfit_gap"])
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+    line_count = 10**9
+    sol_rel = program["solution_path"]
+    if sol_rel:
+        sol_path = store.root / sol_rel
+        if sol_path.is_file():
+            try:
+                line_count = len(sol_path.read_text(encoding="utf-8").splitlines())
+            except OSError:
+                pass
+    return overfit_gap, line_count
+
+
+def _select_parent(store: Store, eligible: list, *, stagnation_due: bool,
+                   rng: np.random.Generator) -> tuple[object, dict | None]:
+    if len(eligible) == 1:
+        return eligible[0], None
+    pool = eligible[:3]
+    top1 = pool[0]
+    top1_clean = _program_cleanliness(store, top1)
+    runner_ups = [(idx, prog, _program_cleanliness(store, prog)) for idx, prog in enumerate(pool[1:], start=1)]
+    _, clean_alt, clean_metrics = min(runner_ups, key=lambda item: (item[2][0], item[2][1], item[0]))
+
+    if stagnation_due:
+        choice = 0 if rng.random() < 0.80 else 1
+        parent = top1 if choice == 0 else clean_alt
+        clean_ref = None
+        if parent["id"] == top1["id"] and (clean_metrics[0] < top1_clean[0] or clean_metrics[1] < top1_clean[1]):
+            clean_ref = {
+                "program_id": int(clean_alt["id"]),
+                "primary_metric": round(float(clean_alt["primary_metric"]), 6),
+                "overfit_gap": round(clean_metrics[0], 5) if np.isfinite(clean_metrics[0]) else None,
+                "solution_lines": clean_metrics[1] if clean_metrics[1] < 10**9 else None,
+            }
+        return parent, clean_ref
+
+    rank_weights = np.array([0.70, 0.20, 0.10][: len(pool)], dtype=np.float64)
+    rank_weights /= rank_weights.sum()
+    return pool[int(rng.choice(len(pool), p=rank_weights))], None
+
+
 def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
                  island_archive: list[dict] | None = None,
                  partner_blend: tuple[float, float] | None = None,
                  has_check_script: bool = False,
                  other_islands: list[dict] | None = None,
-                 advisor_plan: dict | None = None) -> str:
+                 advisor_plan: dict | None = None,
+                 clean_ancestor: dict | None = None) -> str:
     lines = ["# Round brief", "", f"Island {route.island}, generation {route.generation}.",
              f"Parent program {route.parent_id}.", "Test one coherent hypothesis in workspace/solution.py."]
     visible_other_islands = _sanitize_other_islands(other_islands, ablation)
@@ -105,7 +161,9 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                 "The sibling islands above are already pursuing these directions. Autonomously design a "
                 "structurally distinct modeling paradigm, representation, or target formulation for this "
                 "island rather than duplicating an existing island. Final cross-island ensembling is handled "
-                "separately by the engine, so build a focused, deep implementation for your chosen paradigm."
+                "separately by the engine, so build a focused, deep implementation for your chosen paradigm. "
+                "Make full effective use of the per-fold compute budget with proper regularization or early "
+                "stopping; avoid tiny underfitted toy prototypes."
             )
         else:
             lines.append(
@@ -118,7 +176,9 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         lines.extend(["", "## Island direction", "",
                       "Autonomously choose a strong, clean modeling paradigm for this island. Other islands will "
                       "select distinct paradigms relative to yours, and final cross-island ensembling is handled "
-                      "separately by the engine across islands."])
+                      "separately by the engine across islands. Build a full-strength, well-regularized "
+                      "implementation (using early stopping or proper capacity within the fold budget) rather "
+                      "than a tiny underfitted toy prototype."])
     if ablation.enable_planning and route.reason == "stagnation":
         lines.extend([
             "",
@@ -129,6 +189,12 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
             "components to free compute budget for larger training coverage, stronger full-corpus priors, or a "
             "structural change in features, target, or model architecture.",
         ])
+        if clean_ancestor is not None:
+            lines.append(
+                "Cleaner runner-up ancestor in this island's archive (consider simplifying back toward its "
+                "structure if the current champion is bloated or overfitting): "
+                + json.dumps(clean_ancestor, ensure_ascii=False)
+            )
     lines.extend(["", "## Submission contract", "",
                   "Modify only workspace/solution.py and workspace/hypothesis.json.",
                   "You may replace the entire solution with a structurally different approach. "
@@ -209,20 +275,31 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         programs = population(conn, island, direction)
         non_baseline = [program for program in programs if program["job_id"] is not None]
         eligible = non_baseline if non_baseline else programs
-        losses = direction.sign * np.array([program["objective"] for program in eligible], dtype=np.float64)
-        weights = np.exp(-(losses - losses.min()) / search.sampling_temperature)
-        parent = eligible[rng.choice(len(eligible), p=weights / weights.sum())]
+        stagnation_due = (
+            island["last_status"] not in {None, "reset"}
+            and _stagnation_due(island["stagnation"], search)
+        )
+        parent, clean_ancestor = _select_parent(store, eligible, stagnation_due=stagnation_due, rng=rng)
 
         partner = None
         partner_blend = None
-        top_ids = {program["id"] for program in eligible[:2]}
         if (ablation.enable_planning and search.islands > 1
-                and island["last_status"] is not None and parent["id"] in top_ids):
-            prev_job = conn.execute(
-                "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT 1",
-                (island_id, job_id),
-            ).fetchone()
-            if prev_job is None or prev_job["reason"] != "crossover":
+                and island["last_status"] not in {None, "reset"}
+                and not stagnation_due
+                and parent["id"] == eligible[0]["id"]):
+            cooldown = search.crossover_cooldown
+            recent_reasons = (
+                [
+                    row["reason"]
+                    for row in conn.execute(
+                        "SELECT reason FROM jobs WHERE island=? AND id < ? AND reason IS NOT NULL ORDER BY id DESC LIMIT ?",
+                        (island_id, job_id, cooldown),
+                    )
+                ]
+                if cooldown > 0
+                else []
+            )
+            if "crossover" not in recent_reasons:
                 tried_partners = {
                     row["partner_id"]
                     for row in conn.execute(
@@ -235,7 +312,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                     if candidate["id"] == island_id:
                         continue
                     cand_non_base = [p for p in population(conn, candidate, direction) if p["job_id"] is not None]
-                    for program in cand_non_base[:2]:
+                    for program in cand_non_base[:1]:
                         if program["id"] not in tried_partners:
                             other[program["id"]] = program
                 match = store.complementary(
@@ -366,5 +443,6 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
         partner_source=partner_source, ablation=ablation,
         island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
         other_islands=other_islands, advisor_plan=advisor_plan,
+        clean_ancestor=clean_ancestor if ablation.enable_feedback else None,
     )
     return route, parent["solution_path"], brief

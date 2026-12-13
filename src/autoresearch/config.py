@@ -102,7 +102,7 @@ class ModelsConfig:
 @dataclass(frozen=True)
 class SearchConfig:
     islands: int = 3
-    max_evaluations: int = 8
+    max_evaluations: int = 20
     num_agents: int = 1
     num_evaluators: int = 1
     pro_coding: bool = False
@@ -112,7 +112,11 @@ class SearchConfig:
     stagnation_threshold: int = 4
     island_top_k: int = 5
     acceptance_alpha: float = 0.25
+    overfit_beta: float = 0.08
+    overfit_margin: float = 0.025
     complementarity_gain: float = 0.002
+    max_island_lead: int = 2
+    crossover_cooldown: int = 3
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -121,7 +125,7 @@ class SearchConfig:
                 if type(value) is not bool:
                     raise ValueError(f"Invalid {field.name}: expected boolean")
             elif field.type == "int":
-                minimum = 0 if field.name == "reset_every" else 1
+                minimum = 0 if field.name in {"reset_every", "max_island_lead", "crossover_cooldown"} else 1
                 if type(value) is not int or value < minimum:
                     raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
             elif field.name == "sampling_temperature":
@@ -141,6 +145,12 @@ class SearchConfig:
     @property
     def replan_tail_guard(self) -> int:
         return 4
+
+    @property
+    def reset_tail_guard(self) -> int:
+        if self.reset_every <= 1:
+            return 1
+        return min(self.reset_every - 1, 2 * self.islands)
 
 
 @dataclass(frozen=True)
@@ -262,10 +272,11 @@ def build_config(
     islands: int,
     num_agents: int,
     num_evaluators: int,
-    max_evaluations: int,
+    max_evaluations: int = 20,
     pro_model: str | Path | ModelSpec | None = None,
     pro_coding: bool = False,
     reset_every: int = 25,
+    max_island_lead: int = 2,
     timeout_s: int | None = None,
     flash_effort: str | None = None,
     pro_effort: str | None = None,
@@ -296,6 +307,7 @@ def build_config(
             num_evaluators=num_evaluators,
             pro_coding=pro_coding,
             reset_every=reset_every,
+            max_island_lead=max_island_lead,
             stage1_margin=task_spec.stage1_margin,
             sampling_temperature=task_spec.sampling_temperature,
         ),

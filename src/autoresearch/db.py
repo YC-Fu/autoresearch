@@ -173,7 +173,7 @@ class Store:
             return [self.winner()]
 
     def reserve(self, total: int, pending_limit: int, *, islands: int | None = None,
-                stagger_cold_start: bool = False) -> tuple[str, int | None]:
+                stagger_cold_start: bool = False, max_island_lead: int = 0) -> tuple[str, int | None]:
         with self.connection(write=True) as conn:
             count, queued = conn.execute(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) FROM jobs"
@@ -216,7 +216,17 @@ class Store:
                               if row["last_status"] is not None and inflight.get(row["id"], 0) == 0]
                 if not ready_idle:
                     return "wait", None
-                chosen = min(ready_idle, key=lambda idx: (totals.get(idx, 0), idx))
+                if max_island_lead > 0 and len(island_rows) > 1:
+                    min_total = min(totals.get(row["id"], 0) for row in island_rows)
+                    eligible_idle = [
+                        idx for idx in ready_idle
+                        if totals.get(idx, 0) - min_total < max_island_lead
+                    ]
+                    if not eligible_idle:
+                        return "wait", None
+                    chosen = min(eligible_idle, key=lambda idx: (totals.get(idx, 0), idx))
+                else:
+                    chosen = min(ready_idle, key=lambda idx: (totals.get(idx, 0), idx))
             job = conn.execute(
                 "INSERT INTO jobs(state, island) VALUES ('preparing', ?) RETURNING id", (chosen,)
             ).fetchone()

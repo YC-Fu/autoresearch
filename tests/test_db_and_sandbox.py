@@ -160,6 +160,34 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
         assert stale_row["accepted"] == 0
         assert json.loads(stale_row["result"])["disposition"] == "stale_generation"
 
+    # Weak sub-branch beating a weak parent but not entering island_top_k (k=2) must be rejected.
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE islands SET generation=0, seed_id=1, stagnation=0, last_status='evaluated' WHERE id=0")
+        # Island 0 active non-seed is [0.45, 0.48]. Parent id=2 has objective 0.52 (evicted earlier).
+    weak_branch = run_job(0, 0, 2, 0.50)
+    with store.connection() as conn:
+        assert conn.execute("SELECT accepted FROM jobs WHERE id=?", (weak_branch,)).fetchone()[0] == 0
+
+    # Tail guard suppresses useless reset on final eval or when remaining < reset_tail_guard.
+    store2 = Store(tmp_path / "tail_reset.db")
+    store2.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    store2.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    tail_search = SearchConfig(islands=2, max_evaluations=6, reset_every=5)
+    for idx in range(6):
+        _, jid = store2.reserve(6, 6)
+        route = {"island": idx % 2, "generation": 0, "parent_id": 1,
+                 "partner_id": None, "tier": "flash", "reason": "routine"}
+        hyp = {"hypothesis": f"h{idx}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
+        meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
+        store2.enqueue(jid, route, f"s{jid}.py", hyp, meta, None)
+        job = store2.claim()
+        score = 0.50 - 0.01 * idx
+        record_result(store2, job, {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.0},
+                      tail_search, Direction.MINIMIZE)
+    with store2.connection() as conn:
+        # At completed=5 only 1 eval remained (< reset_tail_guard=4), so reset was skipped cleanly.
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='island_reset'").fetchone()[0] == 0
+
 
 def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
     store = Store(tmp_path / "state.db")
@@ -197,6 +225,31 @@ def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
     assert state == "reserved"
     with store.connection() as conn:
         assert conn.execute("SELECT island FROM jobs WHERE id=?", (job5,)).fetchone()[0] == 0
+
+    # With max_island_lead=2, fast island 1 (total=2, slow island 2 still at total=1) can advance to 3,
+    # then MUST wait once its lead reaches 2 (totals={0:2, 1:3, 2:1}).
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
+    state6, job6 = store.reserve(10, 10, islands=3, max_island_lead=2)
+    assert state6 == "reserved"
+    with store.connection() as conn:
+        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job6,)).fetchone()[0] == 1
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
+    # Island 1 now has total=3 while island 2 is still at total=1 (lead=2) -> must wait!
+    assert store.reserve(10, 10, islands=3, max_island_lead=2) == ("wait", None)
+    # As soon as slow island 2 finishes and reserves its 2nd job, min_total rises to 2 and island 1 unblocks.
+    with store.connection(write=True) as conn:
+        conn.execute("UPDATE jobs SET state='done' WHERE island=2")
+        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=2")
+    state7, job7 = store.reserve(10, 10, islands=3, max_island_lead=2)
+    assert state7 == "reserved"
+    with store.connection() as conn:
+        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job7,)).fetchone()[0] == 2
+    state8, job8 = store.reserve(10, 10, islands=3, max_island_lead=2)
+    assert state8 == "reserved"
+    with store.connection() as conn:
+        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job8,)).fetchone()[0] == 1
 
 
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):

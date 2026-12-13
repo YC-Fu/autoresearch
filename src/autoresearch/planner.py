@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from threading import Lock
 
+import numpy as np
+
 from autoresearch.agent_adapter import AgentAdapter
 from autoresearch.config import Config
 from autoresearch.db import Store, population
@@ -38,10 +40,11 @@ Return ONLY valid JSON with this exact schema:
 }
 
 Rules:
-- Assign structurally distinct modeling paradigms across all islands so final cross-island ensembling gains diversity.
-- Ground every hypothesis in concrete columns, slices, losses, or regularization strategies from the task description.
+- Assign distinct, competitive modeling paradigms across islands so final cross-island ensembling gains genuine diversity; do NOT allocate an entire island to a weak toy family (e.g., plain linear Ridge when tree, neural, or retrieval models dominate) solely for nominal diversity.
+- On initial planning, require every island to launch a full-strength, properly regularized baseline using the single-core fold budget effectively (e.g., early stopping or adequate capacity), not a tiny underfitted prototype.
+- Ground every hypothesis in concrete columns, slices, losses, or regularization strategies from the task description and champion code.
 - Never prescribe vague advice like 'tune hyperparameters' or 'do feature engineering'.
-- If an island shows rising overfit_gap, high fold_std, or bloated code with tiny gains, prescribe simplification/pruning or a structural pivot.
+- On replanning, inspect champion code excerpts, pairwise OOF correlations, duration_s, overfit_gap, and fold_std: flag redundant islands (e.g., OOF correlation > 0.98), missing high-leverage features already proven on another island, or bloated/overfitting code, and prescribe concrete transfers, simplifications, or structural pivots.
 - Cover every island ID from 0 to islands - 1.
 """
 
@@ -130,6 +133,47 @@ def _count_lines(path: Path | None) -> int | None:
         return None
 
 
+def _code_excerpt(path: Path | None, *, head: int = 1500, tail: int = 800) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    if len(text) <= head + tail + 80:
+        return text
+    return text[:head].rstrip() + "\n# ... [middle omitted] ...\n" + text[-tail:].lstrip()
+
+
+def _pairwise_oof_correlations(store: Store, champions: list[tuple[int, sqlite3.Row]]) -> list[dict]:
+    vectors: list[tuple[int, np.ndarray]] = []
+    for island_id, champ in champions:
+        if champ["job_id"] is None or not champ["oof_path"]:
+            continue
+        oof_file = store.root / champ["oof_path"]
+        if not oof_file.is_file():
+            continue
+        try:
+            arr = np.load(oof_file, allow_pickle=False).astype(np.float64, copy=False)
+        except (OSError, ValueError):
+            continue
+        if arr.ndim == 1 and arr.size > 1 and np.isfinite(arr).all() and float(np.std(arr)) > 1e-12:
+            vectors.append((island_id, arr))
+    pairs: list[dict] = []
+    for i in range(len(vectors)):
+        isl_a, vec_a = vectors[i]
+        for j in range(i + 1, len(vectors)):
+            isl_b, vec_b = vectors[j]
+            if vec_a.shape != vec_b.shape:
+                continue
+            corr = float(np.corrcoef(vec_a, vec_b)[0, 1])
+            if np.isfinite(corr):
+                pairs.append({"islands": [isl_a, isl_b], "corr": round(corr, 4)})
+    return pairs
+
+
 def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str) -> str:
     direction = task.direction
     program_md = task.program_md_path.read_text(encoding="utf-8")
@@ -189,13 +233,23 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str)
                     pass
 
             island_summaries = []
+            champions: list[tuple[int, sqlite3.Row]] = []
+            code_sections: list[str] = []
+            eval_counts = {
+                row["island"]: row["c"]
+                for row in conn.execute(
+                    "SELECT island, COUNT(*) AS c FROM jobs WHERE state='done' AND island IS NOT NULL GROUP BY island"
+                )
+            }
             for island in islands:
                 pop = population(conn, island, direction)
                 champ = pop[0]
+                champions.append((int(island["id"]), champ))
                 diag = _load_json_if_exists(
                     store.root / champ["diagnostics_path"] if champ["diagnostics_path"] else None
                 )
-                sol_lines = _count_lines(store.root / champ["solution_path"])
+                sol_path = store.root / champ["solution_path"]
+                sol_lines = _count_lines(sol_path)
                 belief = (
                     conn.execute(
                         "SELECT axis, hypothesis, rationale FROM beliefs WHERE job_id=?",
@@ -204,25 +258,49 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str)
                     if champ["job_id"] is not None
                     else None
                 )
+                duration_s = None
+                if champ["job_id"] is not None:
+                    job_row = conn.execute("SELECT result FROM jobs WHERE id=?", (champ["job_id"],)).fetchone()
+                    if job_row is not None and job_row["result"]:
+                        try:
+                            res_obj = json.loads(job_row["result"])
+                            if isinstance(res_obj, dict) and res_obj.get("duration_s") is not None:
+                                duration_s = round(float(res_obj["duration_s"]), 1)
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            pass
                 entry: dict[str, object] = {
                     "island": island["id"],
                     "generation": island["generation"],
+                    "n_evals": int(eval_counts.get(island["id"], 0)),
                     "stagnation": island["stagnation"],
                     "last_status": island["last_status"],
                     "champion_id": champ["id"],
                     "primary_metric": round(float(champ["primary_metric"]), 6),
                     "fold_std": round(float(champ["fold_std"]), 6) if champ["fold_std"] is not None else None,
                     "solution_lines": sol_lines,
+                    "duration_s": duration_s,
                     "axis": belief["axis"] if belief is not None else "baseline",
                     "hypothesis": _clip_text(belief["hypothesis"], 180) if belief is not None else "baseline",
                 }
                 if diag is not None:
                     if "overfit_gap" in diag:
                         entry["overfit_gap"] = diag["overfit_gap"]
+                    if "unique_pred_count" in diag:
+                        entry["unique_pred_count"] = diag["unique_pred_count"]
                     if "slices" in diag:
                         entry["slices"] = diag["slices"]
                 island_summaries.append(entry)
+                if champ["job_id"] is not None:
+                    excerpt = _code_excerpt(sol_path)
+                    if excerpt:
+                        code_sections.extend([
+                            f"### Island {island['id']} champion P{champ['id']} ({sol_lines} lines)",
+                            "```python",
+                            excerpt,
+                            "```",
+                        ])
 
+            oof_correlations = _pairwise_oof_correlations(store, champions)
             recent_beliefs = [
                 {
                     "job_id": row["job_id"],
@@ -243,6 +321,16 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str)
                 "",
                 "## Current island states",
                 json.dumps(island_summaries, ensure_ascii=False),
+            ])
+            if oof_correlations:
+                lines.extend([
+                    "",
+                    "## Pairwise champion OOF correlations",
+                    json.dumps(oof_correlations, ensure_ascii=False),
+                ])
+            if code_sections:
+                lines.extend(["", "## Champion code excerpts", *code_sections])
+            lines.extend([
                 "",
                 "## Recent experiment outcomes (newest first)",
                 json.dumps(recent_beliefs, ensure_ascii=False) if recent_beliefs else "None yet.",
