@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import cohen_kappa_score
 
-from autoresearch.task import CandidateError
+from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import FEATURE_COLUMNS, TARGET
 from .worker import validate_predictions
@@ -188,8 +188,228 @@ def qwk(targets: np.ndarray, predictions: np.ndarray) -> float:
 
 def ordinal_residuals(targets: np.ndarray, predictions: np.ndarray) -> np.ndarray:
     y_true = np.asarray(targets, dtype=np.float64)
-    y_pred = np.clip(validate_predictions(predictions, len(y_true)), 1.0, 8.0)
-    return y_pred - y_true
+    y_pred = validate_predictions(predictions, len(y_true))
+    if len(y_pred) and (float(np.min(y_pred)) < 0.5 or float(np.max(y_pred)) > 8.5):
+        std = float(np.std(y_pred))
+        if std > 1e-8:
+            y_pred = (y_pred - float(np.mean(y_pred))) / std * float(np.std(y_true)) + float(np.mean(y_true))
+    return np.clip(y_pred, 1.0, 8.0) - y_true
+
+
+_BLEND_MEAN = 4.5
+_BLEND_STD = 2.0
+
+
+def _standardize_for_blend(values: np.ndarray) -> tuple[np.ndarray, float, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    mean = float(np.mean(arr))
+    std = float(np.std(arr))
+    if std > 1e-8:
+        return (arr - mean) / std * _BLEND_STD + _BLEND_MEAN, mean, std
+    return arr.copy(), mean, 0.0
+
+
+def _evaluate_blend_oof(blended_oof: np.ndarray, oof_targets: np.ndarray,
+                        fold_ids: np.ndarray, n_folds: int) -> tuple[float, np.ndarray | None]:
+    score, _, _, chosen = nested_cv_qwk(blended_oof, oof_targets, fold_ids, n_folds)
+    return float(score), chosen
+
+
+def _select_qwk_ensemble(
+    oof_matrix: np.ndarray,
+    oof_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+    *,
+    min_weight: float = 0.05,
+    min_gain: float = 1e-4,
+    max_members: int = 5,
+    standardize: bool = True,
+) -> tuple[list[int], np.ndarray, float, np.ndarray | None, list[float], int, float]:
+    """Sorted-init monotone simplex search optimizing scale-invariant nested-CV QWK."""
+    n_models = oof_matrix.shape[1]
+    single_evals = [_evaluate_blend_oof(oof_matrix[:, i], oof_targets, fold_ids, n_folds) for i in range(n_models)]
+    single_scores = [float(score) for score, _ in single_evals]
+    order = [int(i) for i in np.argsort(single_scores)[::-1]]
+    best_single_idx = order[0]
+    best_single_oof, best_single_thresholds = single_evals[best_single_idx]
+
+    weights = np.zeros(n_models, dtype=np.float64)
+    weights[best_single_idx] = 1.0
+    best_score, best_thresholds = float(best_single_oof), best_single_thresholds
+
+    if n_models > 1:
+        if standardize:
+            std_cols = [_standardize_for_blend(oof_matrix[:, i])[0] for i in range(n_models)]
+            blend_matrix = np.column_stack(std_cols)
+        else:
+            blend_matrix = oof_matrix
+
+        cap = max(1, min(n_models, max_members))
+        for k in range(2, cap + 1):
+            if 1.0 / k < min_weight - 1e-12:
+                break
+            cand_w = np.zeros(n_models, dtype=np.float64)
+            cand_w[order[:k]] = 1.0 / k
+            score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+            if score > best_score + min_gain:
+                best_score, best_thresholds, weights = score, thresholds, cand_w
+
+        for step in (0.50, 0.25, 0.125, 0.0625):
+            if step < min_weight - 1e-12:
+                continue
+            for _ in range(4):
+                best_move: tuple[float, np.ndarray | None, np.ndarray] | None = None
+                for i in range(n_models):
+                    cand_w = weights * (1.0 - step)
+                    cand_w[i] += step
+                    if int(np.count_nonzero(cand_w > 0.0)) > cap:
+                        continue
+                    if np.any((cand_w > 0.0) & (cand_w < min_weight - 1e-12)):
+                        continue
+                    score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+                    if score > best_score + min_gain and (best_move is None or score > best_move[0]):
+                        best_move = (score, thresholds, cand_w)
+                active = [i for i in range(n_models) if weights[i] > 0.0]
+                if len(active) > 1:
+                    for i in active:
+                        cand_w = weights.copy()
+                        cand_w[i] = 0.0
+                        cand_w /= float(cand_w.sum())
+                        score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+                        if score >= best_score and (best_move is None or score > best_move[0]):
+                            best_move = (score, thresholds, cand_w)
+                if best_move is None:
+                    break
+                best_score, best_thresholds, weights = best_move
+
+    keep_idx = [int(i) for i in range(n_models) if weights[i] > 0.0]
+    final_weights = weights[keep_idx]
+    final_weights /= float(final_weights.sum())
+    if best_score <= best_single_oof + 1e-12 or len(keep_idx) == 1:
+        return (
+            [best_single_idx],
+            np.array([1.0], dtype=np.float64),
+            best_single_oof,
+            best_single_thresholds,
+            single_scores,
+            best_single_idx,
+            best_single_oof,
+        )
+    return keep_idx, final_weights, float(best_score), best_thresholds, single_scores, best_single_idx, best_single_oof
+
+
+def _evaluate_qwk_ensemble(
+    oof_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+    candidates: list[dict],
+    *,
+    min_weight: float = 0.05,
+    min_gain: float = 1e-4,
+    max_members: int = 5,
+    standardize: bool = True,
+) -> EnsembleResult:
+    if not candidates:
+        raise ValueError("Ensemble evaluation requires at least one candidate")
+    y_true = np.asarray(oof_targets, dtype=np.int64)
+    program_ids = [int(cand["program_id"]) for cand in candidates]
+    oof_cols = [validate_predictions(np.asarray(cand["oof"], dtype=np.float64), len(y_true)) for cand in candidates]
+    oof_matrix = np.column_stack(oof_cols)
+
+    std_cols = []
+    member_stats: dict[int, dict[str, float]] = {}
+    for pid, col in zip(program_ids, oof_cols, strict=True):
+        s_col, mean, std = _standardize_for_blend(col)
+        std_cols.append(s_col)
+        member_stats[pid] = {"mean": mean, "std": std}
+    blend_matrix = np.column_stack(std_cols) if standardize else oof_matrix
+
+    # Scale-invariant ordinal error correlation between candidates.
+    y_std, _, _ = _standardize_for_blend(y_true.astype(np.float64))
+    pairwise_corr = pairwise_correlations(program_ids, np.column_stack(std_cols) - y_std[:, None])
+
+    keep_idx, weights, ensemble_metric, chosen_thresholds, single_scores, best_single_idx, best_single_metric = (
+        _select_qwk_ensemble(
+            oof_matrix, y_true, fold_ids, n_folds,
+            min_weight=min_weight, min_gain=min_gain, max_members=max_members, standardize=standardize,
+        )
+    )
+    single_metrics = {pid: float(score) for pid, score in zip(program_ids, single_scores, strict=True)}
+    best_single_id = program_ids[best_single_idx]
+    used_standardized = bool(standardize and len(keep_idx) > 1)
+    if used_standardized:
+        blended_oof = blend_matrix[:, keep_idx] @ weights
+    else:
+        blended_oof = oof_matrix[:, keep_idx[0]].copy()
+
+    loo_drops: dict[int, float] = {}
+    for pos, idx in enumerate(keep_idx):
+        pid = program_ids[idx]
+        if len(keep_idx) == 1:
+            loo_drops[pid] = 0.0
+        elif len(keep_idx) == 2:
+            other_idx = keep_idx[1 - pos]
+            loo_drops[pid] = max(0.0, ensemble_metric - single_scores[other_idx])
+        else:
+            rem_positions = [p for p in range(len(keep_idx)) if p != pos]
+            rem_idx = [keep_idx[p] for p in rem_positions]
+            rem_w = weights[rem_positions].copy()
+            rem_w /= float(rem_w.sum())
+            loo_metric, _ = _evaluate_blend_oof(blend_matrix[:, rem_idx] @ rem_w, y_true, fold_ids, n_folds)
+            loo_drops[pid] = max(0.0, ensemble_metric - loo_metric)
+
+    extra: dict[str, object] = {
+        "thresholds": [round(float(t), 5) for t in chosen_thresholds] if chosen_thresholds is not None else None,
+        "thresholds_raw": chosen_thresholds,
+        "standardized": used_standardized,
+        "member_stats": {program_ids[idx]: member_stats[program_ids[idx]] for idx in keep_idx},
+    }
+    return EnsembleResult(
+        weights={program_ids[idx]: float(w) for idx, w in zip(keep_idx, weights, strict=True)},
+        ensemble_metric=float(ensemble_metric),
+        best_single_metric=float(best_single_metric),
+        best_single_id=best_single_id,
+        single_metrics=single_metrics,
+        gain=max(0.0, float(ensemble_metric - best_single_metric)),
+        loo_drops=loo_drops,
+        blended_oof=blended_oof,
+        pairwise_corr=pairwise_corr,
+        extra=extra,
+    )
+
+
+def evaluate_ensemble(
+    data: ValidationData,
+    candidates: list[dict],
+    *,
+    min_weight: float = 0.05,
+    max_members: int = 5,
+) -> EnsembleResult:
+    oof_targets = data.targets().astype(np.int64)
+    fold_ids = np.concatenate([
+        np.full(len(truth), fold_idx, dtype=np.int64)
+        for fold_idx, (_, truth) in enumerate(data.folds)
+    ])
+    return _evaluate_qwk_ensemble(
+        oof_targets, fold_ids, len(data.folds), candidates,
+        min_weight=min_weight, max_members=max_members,
+    )
+
+
+def ensemble_diagnostics(data: ValidationData, blended_oof: np.ndarray) -> dict:
+    vals = [val for val, _ in data.folds]
+    targets_list = [truth for _, truth in data.folds]
+    oof_targets = np.concatenate(targets_list).astype(np.int64)
+    fold_ids = np.concatenate([
+        np.full(len(truth), fold_idx, dtype=np.int64)
+        for fold_idx, truth in enumerate(targets_list)
+    ])
+    overall, fold_scores, oof_disc, chosen = nested_cv_qwk(blended_oof, oof_targets, fold_ids, len(data.folds))
+    return diagnostics(
+        pd.concat(vals, ignore_index=True), oof_targets, blended_oof, fold_scores, overall,
+        discrete_preds=oof_disc, thresholds=chosen,
+    )
 
 
 def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame, test: pd.DataFrame | None,
@@ -423,8 +643,11 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
         peak_rss = max(peak_rss, rss)
         if index == 0:
             raw_fold0 = qwk(truth, val_preds)
-            probe_th, _ = _fit_thresholds(probe_preds, probe_targets)
-            cal_fold0 = qwk(truth, _apply_thresholds(val_preds, probe_th))
+            if len(truth) >= 16:
+                half_ids = np.arange(len(truth), dtype=np.int64) % 2
+                cal_fold0, _, _, _ = nested_cv_qwk(val_preds, truth, half_ids, 2)
+            else:
+                cal_fold0 = raw_fold0
             stage1_score = max(raw_fold0, cal_fold0)
             if prune_stage1 is not None and prune_stage1(stage1_score):
                 return {"status": "stage1_pruned", "stage1_metric": stage1_score, "peak_rss_kib": peak_rss,

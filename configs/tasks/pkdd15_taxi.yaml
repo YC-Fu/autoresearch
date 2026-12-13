@@ -1,5 +1,9 @@
 prepared_dir: data/prepared
 sample_dir: data/sample
 timeout_s: 1200
+soft_runtime_s: 240
 stage1_margin: 0.20
-sampling_temperature: 0.015
+fold_std_weight: 0.10
+overfit_weight: 0.05
+overfit_margin: 0.025
+ensemble_min_gain: 0.0003

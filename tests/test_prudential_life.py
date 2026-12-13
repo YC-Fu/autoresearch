@@ -16,7 +16,17 @@ from autoresearch.main import run_campaign
 from autoresearch.task import CandidateError, load_task
 from scripts.analyze import analyze
 from scripts.final_test import final_test
-from tasks.prudential_life.evaluate import ValidationData, evaluate, nested_cv_qwk, qwk, run_candidate, smoke_test
+from tasks.prudential_life.evaluate import (
+    ValidationData,
+    _evaluate_qwk_ensemble,
+    ensemble_diagnostics,
+    evaluate,
+    nested_cv_qwk,
+    ordinal_residuals,
+    qwk,
+    run_candidate,
+    smoke_test,
+)
 from tasks.prudential_life.final_test import (
     _apply_thresholds,
     _fast_qwk_discrete,
@@ -121,7 +131,9 @@ def test_prudential_task_and_model_profiles():
     assert spec.prepared_dir == "data/prudential/prepared"
     assert spec.sample_dir == "data/prudential/sample"
     assert spec.timeout_s == 300
+    assert spec.soft_runtime_s == 120
     assert spec.stage1_margin == 0.08
+    assert spec.overfit_margin == 0.08
     ds = load_model_spec("deepseek_v4_flash")
     assert ds.model_id == "auto/deepseek-v4.1-flash"
     assert ds.reasoning_effort == "high"
@@ -206,13 +218,12 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
     task = load_task("prudential_life")
     cfg = build_config(
         task="prudential_life",
-        flash_model="qwen4_35b_a3b",
-        pro_model="deepseek_v4_flash",
+        model="qwen4_35b_a3b",
+        director_model="deepseek_v4_flash",
         islands=2,
         num_agents=2,
         num_evaluators=2,
         max_evaluations=4,
-        reset_every=0,
         prepared_dir=str(data_dir),
         sample_dir=str(sample_dir),
         env_path=tmp_path / ".env",
@@ -276,3 +287,44 @@ def test_prudential_oom_protection_and_sigkill_diagnosis(tmp_path, prudential_pr
     )
     with pytest.raises(CandidateError, match="SIGKILL, likely OOM"):
         run_candidate(sigkill_sol, train, val, None, timeout_s=30, scratch_dir=tmp_path)
+
+
+def test_prudential_scale_invariant_ensemble_and_diagnostics(prudential_prepared):
+    data_dir, _, _ = prudential_prepared
+    val_data = ValidationData(data_dir)
+    try:
+        y_true = val_data.targets().astype(np.int64)
+        fold_ids = np.concatenate([
+            np.full(len(t), idx, dtype=np.int64) for idx, (_, t) in enumerate(val_data.folds)
+        ])
+        rng = np.random.default_rng(19)
+        latent = (y_true - np.mean(y_true)) / np.std(y_true)
+        base0 = 4.5 + 1.8 * latent + rng.normal(0.0, 0.7, size=len(y_true))
+        base1 = 4.5 + 1.8 * latent + rng.normal(0.0, 0.7, size=len(y_true))
+
+        # Arbitrary affine warps on continuous predictions must yield identical ensemble QWK and weights.
+        warped0 = 0.1 * base0 - 10.0
+        warped1 = 50.0 * base1 + 100.0
+        res_raw = _evaluate_qwk_ensemble(
+            y_true, fold_ids, len(val_data.folds),
+            [{"program_id": 1, "oof": base0}, {"program_id": 2, "oof": base1}],
+        )
+        res_warped = _evaluate_qwk_ensemble(
+            y_true, fold_ids, len(val_data.folds),
+            [{"program_id": 1, "oof": warped0}, {"program_id": 2, "oof": warped1}],
+        )
+        assert res_raw.ensemble_metric == pytest.approx(res_warped.ensemble_metric, abs=1e-4)
+        assert set(res_warped.weights) == {1, 2}
+        assert res_warped.extra["standardized"] is True
+        assert res_warped.gain > 0.0
+        assert all(v >= 0.0 for v in res_warped.loo_drops.values())
+
+        # ordinal_residuals handles out-of-range continuous scores without collapsing them to 1.0 or 8.0.
+        res_vec = ordinal_residuals(y_true, warped0)
+        assert np.std(res_vec) > 0.1 and np.unique(np.round(res_vec, 4)).size > 10
+
+        diag = ensemble_diagnostics(val_data, res_warped.blended_oof)
+        assert diag["primary_metric"] == pytest.approx(res_warped.ensemble_metric, abs=1e-6)
+        assert set(diag["slices"]) == {"BMI", "medical_keywords", "missing_fields", "Response"}
+    finally:
+        val_data.close()

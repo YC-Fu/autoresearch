@@ -75,8 +75,12 @@ class TaskSpec:
     prepared_dir: str
     sample_dir: str
     timeout_s: int
+    soft_runtime_s: int
     stage1_margin: float
-    sampling_temperature: float
+    fold_std_weight: float
+    overfit_weight: float
+    overfit_margin: float
+    ensemble_min_gain: float
 
     def __post_init__(self) -> None:
         validate_task_name(self.task)
@@ -84,77 +88,49 @@ class TaskSpec:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-empty string")
-        if type(self.timeout_s) is not int or self.timeout_s <= 0:
-            raise ValueError("timeout_s must be a positive integer")
-        if type(self.stage1_margin) not in {int, float} or not isfinite(self.stage1_margin) or self.stage1_margin < 0:
-            raise ValueError("Invalid stage1_margin: expected finite non-negative number")
-        if (type(self.sampling_temperature) not in {int, float}
-                or not isfinite(self.sampling_temperature) or self.sampling_temperature <= 0):
-            raise ValueError("Invalid sampling_temperature: expected positive finite number")
+        for name in ("timeout_s", "soft_runtime_s"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("stage1_margin", "fold_std_weight", "overfit_weight", "overfit_margin", "ensemble_min_gain"):
+            value = getattr(self, name)
+            if type(value) not in {int, float} or not isfinite(value) or value < 0:
+                raise ValueError(f"Invalid {name}: expected finite non-negative number")
 
 
 @dataclass(frozen=True)
 class ModelsConfig:
-    flash: ModelSpec
-    pro: ModelSpec | None = None
+    main: ModelSpec
+    director: ModelSpec | None = None
 
 
 @dataclass(frozen=True)
 class SearchConfig:
-    islands: int = 3
-    max_evaluations: int = 20
-    num_agents: int = 1
-    num_evaluators: int = 1
-    pro_coding: bool = False
-    reset_every: int = 25
+    islands: int = 4
+    max_evaluations: int = 30
+    num_agents: int = 2
+    num_evaluators: int = 2
     stage1_margin: float = 0.20
-    sampling_temperature: float = 0.015
-    stagnation_threshold: int = 4
-    island_top_k: int = 5
-    acceptance_alpha: float = 0.25
-    overfit_beta: float = 0.08
+    soft_runtime_s: int = 240
+    fold_std_weight: float = 0.10
+    overfit_weight: float = 0.05
     overfit_margin: float = 0.025
-    complementarity_gain: float = 0.002
-    max_island_lead: int = 2
-    crossover_cooldown: int = 2
+    ensemble_min_gain: float = 0.0003
+    pivot_stagnation_threshold: int = 4
+    island_top_k: int = 5
 
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.type == "bool":
-                if type(value) is not bool:
-                    raise ValueError(f"Invalid {field.name}: expected boolean")
-            elif field.type == "int":
-                minimum = 0 if field.name in {"reset_every", "max_island_lead", "crossover_cooldown"} else 1
-                if type(value) is not int or value < minimum:
-                    raise ValueError(f"Invalid {field.name}: expected integer >= {minimum}")
-            elif field.name == "sampling_temperature":
-                if type(value) not in {int, float} or not isfinite(value) or value <= 0:
-                    raise ValueError("Invalid sampling_temperature: expected positive finite number")
+            if field.type == "int":
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"Invalid {field.name}: expected integer >= 1")
             elif type(value) not in {int, float} or not isfinite(value) or value < 0:
                 raise ValueError(f"Invalid {field.name}: expected finite non-negative number")
 
     @property
     def max_pending_jobs(self) -> int:
         return 1 if self.islands == 1 else max(self.num_agents, self.num_evaluators) + 1
-
-    @property
-    def replan_cooldown(self) -> int:
-        return max(8, self.max_evaluations // 5)
-
-    @property
-    def milestone_replan_every(self) -> int:
-        return max(self.replan_cooldown, 3 * self.islands)
-
-    @property
-    def replan_tail_guard(self) -> int:
-        return 4
-
-    @property
-    def reset_tail_guard(self) -> int:
-        if self.reset_every <= 1:
-            return 1
-        return min(self.reset_every - 1, 2 * self.islands)
 
 
 @dataclass(frozen=True)
@@ -198,22 +174,24 @@ class Config:
 
     def __post_init__(self) -> None:
         validate_task_name(self.task)
-        if self.search.pro_coding and self.models.pro is None:
-            raise ValueError("--pro-coding requires --pro-model")
-        if self.models.pro is not None and not self.search.pro_coding and not self.ablation.enable_planning:
-            raise ValueError("--pro-model has no active role when --no-planning is set without --pro-coding")
+        if self.models.director is not None and not self.ablation.enable_planning:
+            raise ValueError("--director-model/--pro-model has no active role when --no-planning is set")
 
     @property
-    def uses_pro_model(self) -> bool:
-        return self.models.pro is not None and (self.ablation.enable_planning or self.search.pro_coding)
+    def uses_director_model(self) -> bool:
+        return self.models.director is not None and self.ablation.enable_planning
 
     @property
-    def planner_tier(self) -> str:
-        return "pro" if self.models.pro is not None else "flash"
+    def director_tier(self) -> str:
+        return "director" if self.models.director is not None else "main"
 
     @property
-    def planner_model(self) -> ModelSpec:
-        return self.models.pro if self.models.pro is not None else self.models.flash
+    def director_model(self) -> ModelSpec:
+        return self.models.director if self.models.director is not None else self.models.main
+
+    @property
+    def coder_model(self) -> ModelSpec:
+        return self.models.main
 
 
 def read_yaml(path: Path) -> dict:
@@ -263,7 +241,11 @@ def load_task_spec(task: str, *, tasks_dir: Path = TASKS_DIR) -> TaskSpec:
         available = ", ".join(list_task_profiles(tasks_dir)) or "(none)"
         raise FileNotFoundError(f"Unknown task config {task!r}: expected {path} (available: {available})")
     raw = read_yaml(path)
-    expected = {"prepared_dir", "sample_dir", "timeout_s", "stage1_margin", "sampling_temperature"}
+    expected = {
+        "prepared_dir", "sample_dir", "timeout_s", "soft_runtime_s",
+        "stage1_margin", "fold_std_weight", "overfit_weight", "overfit_margin",
+        "ensemble_min_gain",
+    }
     if set(raw) != expected:
         raise ValueError(f"Task config {path} requires exactly {', '.join(sorted(expected))}")
     return TaskSpec(task=task, **raw)
@@ -272,18 +254,15 @@ def load_task_spec(task: str, *, tasks_dir: Path = TASKS_DIR) -> TaskSpec:
 def build_config(
     *,
     task: str,
-    flash_model: str | Path | ModelSpec,
+    model: str | Path | ModelSpec,
     islands: int,
     num_agents: int,
     num_evaluators: int,
-    max_evaluations: int = 20,
-    pro_model: str | Path | ModelSpec | None = None,
-    pro_coding: bool = False,
-    reset_every: int = 25,
-    max_island_lead: int = 2,
+    max_evaluations: int = 30,
+    director_model: str | Path | ModelSpec | None = None,
     timeout_s: int | None = None,
-    flash_effort: str | None = None,
-    pro_effort: str | None = None,
+    effort: str | None = None,
+    director_effort: str | None = None,
     ablation: AblationConfig | None = None,
     prepared_dir: str | None = None,
     sample_dir: str | None = None,
@@ -293,27 +272,28 @@ def build_config(
 ) -> Config:
     load_env(env_path)
     task_spec = load_task_spec(task, tasks_dir=tasks_dir)
-    flash = load_model_spec(flash_model, models_dir=models_dir)
-    if flash_effort is not None:
-        flash = replace(flash, reasoning_effort=flash_effort)
-    pro = load_model_spec(pro_model, models_dir=models_dir) if pro_model is not None else None
-    if pro_effort is not None:
-        if pro is None:
-            raise ValueError("--pro-effort requires --pro-model")
-        pro = replace(pro, reasoning_effort=pro_effort)
+    main_spec = load_model_spec(model, models_dir=models_dir)
+    if effort is not None:
+        main_spec = replace(main_spec, reasoning_effort=effort)
+    director_spec = load_model_spec(director_model, models_dir=models_dir) if director_model is not None else None
+    if director_effort is not None:
+        if director_spec is None:
+            raise ValueError("--director-effort/--pro-effort requires --director-model/--pro-model")
+        director_spec = replace(director_spec, reasoning_effort=director_effort)
     return Config(
         task=task_spec.task,
-        models=ModelsConfig(flash=flash, pro=pro),
+        models=ModelsConfig(main=main_spec, director=director_spec),
         search=SearchConfig(
             islands=islands,
             max_evaluations=max_evaluations,
             num_agents=num_agents,
             num_evaluators=num_evaluators,
-            pro_coding=pro_coding,
-            reset_every=reset_every,
-            max_island_lead=max_island_lead,
             stage1_margin=task_spec.stage1_margin,
-            sampling_temperature=task_spec.sampling_temperature,
+            soft_runtime_s=task_spec.soft_runtime_s,
+            fold_std_weight=task_spec.fold_std_weight,
+            overfit_weight=task_spec.overfit_weight,
+            overfit_margin=task_spec.overfit_margin,
+            ensemble_min_gain=task_spec.ensemble_min_gain,
         ),
         ablation=ablation if ablation is not None else AblationConfig(),
         execution=ExecutionConfig(

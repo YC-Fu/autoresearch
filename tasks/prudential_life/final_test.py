@@ -9,12 +9,17 @@ import numpy as np
 import pandas as pd
 
 from .evaluate import (
+    _BLEND_MEAN,
+    _BLEND_STD,
     DEFAULT_THRESHOLDS,
     _apply_thresholds,
+    _evaluate_blend_oof,
+    _evaluate_qwk_ensemble,
     _fast_qwk_discrete,
     _fit_thresholds,
     _prep_sorted_prefix,
     _qwk_from_prefix,
+    _select_qwk_ensemble,
     discretize_predictions,
     nested_cv_qwk,
     qwk,
@@ -53,87 +58,6 @@ def _write_submission(output: Path, test: pd.DataFrame, responses: np.ndarray) -
     submission = pd.DataFrame({ID_COL: test[ID_COL].to_numpy(dtype=np.int64), TARGET: classes})
     submission.to_csv(output / ".submission.tmp", index=False)
     (output / ".submission.tmp").replace(output / "submission.csv")
-
-
-def _evaluate_blend_oof(blended_oof: np.ndarray, oof_targets: np.ndarray,
-                        fold_ids: np.ndarray, n_folds: int) -> tuple[float, np.ndarray | None]:
-    score, _, _, chosen = nested_cv_qwk(blended_oof, oof_targets, fold_ids, n_folds)
-    return float(score), chosen
-
-
-def _select_qwk_ensemble(
-    oof_matrix: np.ndarray,
-    oof_targets: np.ndarray,
-    fold_ids: np.ndarray,
-    n_folds: int,
-    *,
-    min_weight: float = 0.05,
-    min_gain: float = 1e-4,
-) -> tuple[list[int], np.ndarray, float, np.ndarray | None, list[float], int, float]:
-    """Sorted-init monotone simplex search optimizing nested-CV QWK."""
-    n_models = oof_matrix.shape[1]
-    single_evals = [_evaluate_blend_oof(oof_matrix[:, i], oof_targets, fold_ids, n_folds) for i in range(n_models)]
-    single_scores = [float(score) for score, _ in single_evals]
-    order = [int(i) for i in np.argsort(single_scores)[::-1]]
-    best_single_idx = order[0]
-    best_single_oof, best_single_thresholds = single_evals[best_single_idx]
-
-    weights = np.zeros(n_models, dtype=np.float64)
-    weights[best_single_idx] = 1.0
-    best_score, best_thresholds = float(best_single_oof), best_single_thresholds
-
-    if n_models > 1:
-        # Sorted ensemble initialization: compare equal-weight top-k blends against best single.
-        for k in range(2, n_models + 1):
-            if 1.0 / k < min_weight - 1e-12:
-                break
-            cand_w = np.zeros(n_models, dtype=np.float64)
-            cand_w[order[:k]] = 1.0 / k
-            score, thresholds = _evaluate_blend_oof(oof_matrix @ cand_w, oof_targets, fold_ids, n_folds)
-            if score > best_score + min_gain:
-                best_score, best_thresholds, weights = score, thresholds, cand_w
-
-        # Monotone simplex coordinate ascent with backward drop (never accepts worsening moves).
-        for step in (0.50, 0.25, 0.125, 0.0625):
-            if step < min_weight - 1e-12:
-                continue
-            for _ in range(4):
-                best_move: tuple[float, np.ndarray | None, np.ndarray] | None = None
-                for i in range(n_models):
-                    cand_w = weights * (1.0 - step)
-                    cand_w[i] += step
-                    if np.any((cand_w > 0.0) & (cand_w < min_weight - 1e-12)):
-                        continue
-                    score, thresholds = _evaluate_blend_oof(oof_matrix @ cand_w, oof_targets, fold_ids, n_folds)
-                    if score > best_score + min_gain and (best_move is None or score > best_move[0]):
-                        best_move = (score, thresholds, cand_w)
-                active = [i for i in range(n_models) if weights[i] > 0.0]
-                if len(active) > 1:
-                    for i in active:
-                        cand_w = weights.copy()
-                        cand_w[i] = 0.0
-                        cand_w /= float(cand_w.sum())
-                        score, thresholds = _evaluate_blend_oof(oof_matrix @ cand_w, oof_targets, fold_ids, n_folds)
-                        if score >= best_score and (best_move is None or score > best_move[0]):
-                            best_move = (score, thresholds, cand_w)
-                if best_move is None:
-                    break
-                best_score, best_thresholds, weights = best_move
-
-    keep_idx = [int(i) for i in range(n_models) if weights[i] > 0.0]
-    final_weights = weights[keep_idx]
-    final_weights /= float(final_weights.sum())
-    if best_score < best_single_oof:
-        return (
-            [best_single_idx],
-            np.array([1.0], dtype=np.float64),
-            best_single_oof,
-            best_single_thresholds,
-            single_scores,
-            best_single_idx,
-            best_single_oof,
-        )
-    return keep_idx, final_weights, float(best_score), best_thresholds, single_scores, best_single_idx, best_single_oof
 
 
 def _load_oof_layout(prepared: Path) -> tuple[int, np.ndarray, np.ndarray]:
@@ -180,20 +104,30 @@ def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, p
 
 
 def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *, raw_dir: Path,
-                        private_dir: Path, timeout_s: float, min_weight: float = 0.05) -> dict:
+                        private_dir: Path, timeout_s: float, min_weight: float = 0.05,
+                        max_members: int = 5) -> dict:
     if not candidates:
         raise ValueError("Ensemble final test requires at least one candidate")
     n_folds, oof_targets, fold_ids = _load_oof_layout(prepared)
 
-    oof_cols = []
+    eval_candidates = []
+    cand_by_id: dict[int, dict] = {}
     for cand in candidates:
         oof = validate_predictions(np.load(cand["oof_path"], allow_pickle=False), len(oof_targets))
-        oof_cols.append(oof)
-    oof_matrix = np.column_stack(oof_cols)
-    keep_idx, weights, ensemble_oof, chosen_thresholds, single_scores, _, best_single_oof = _select_qwk_ensemble(
-        oof_matrix, oof_targets, fold_ids, n_folds, min_weight=min_weight,
+        pid = int(cand["program_id"])
+        eval_candidates.append({"program_id": pid, "oof": oof})
+        cand_by_id[pid] = cand
+
+    ens = _evaluate_qwk_ensemble(
+        oof_targets, fold_ids, n_folds, eval_candidates,
+        min_weight=min_weight, max_members=max_members,
     )
-    kept = [candidates[i] for i in keep_idx]
+    kept_ids = list(ens.weights.keys())
+    kept = [cand_by_id[pid] for pid in kept_ids]
+    weights = np.array([ens.weights[pid] for pid in kept_ids], dtype=np.float64)
+    chosen_thresholds = ens.extra.get("thresholds_raw")
+    used_standardized = bool(ens.extra.get("standardized", False))
+    member_stats: dict[int, dict[str, float]] = ens.extra.get("member_stats", {})
 
     train_path, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
     member_preds = []
@@ -204,7 +138,14 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
             scratch_dir=output, train_path=train_path,
         )
         peak_rss = max(peak_rss, rss)
-        member_preds.append(validate_predictions(estimates, len(test)))
+        est = validate_predictions(estimates, len(test))
+        if used_standardized:
+            stats = member_stats.get(int(member["program_id"]), {})
+            std = float(stats.get("std", 0.0))
+            mean = float(stats.get("mean", 0.0))
+            if std > 1e-8:
+                est = (est - mean) / std * _BLEND_STD + _BLEND_MEAN
+        member_preds.append(est)
 
     blended_test = np.column_stack(member_preds) @ weights
     if chosen_thresholds is not None:
@@ -217,17 +158,18 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         "mode": "ensemble",
         "rows": len(test),
         "peak_rss_kib": peak_rss,
-        "single_winner_oof_metric": best_single_oof,
-        "ensemble_oof_metric": ensemble_oof,
+        "single_winner_oof_metric": ens.best_single_metric,
+        "ensemble_oof_metric": ens.ensemble_metric,
+        "standardized_blend": used_standardized,
         "thresholds": [round(float(t), 5) for t in chosen_thresholds] if chosen_thresholds is not None else None,
         "members": [
             {
                 "program_id": int(member["program_id"]),
                 "island": member["island"],
                 "weight": round(float(weight), 6),
-                "oof_metric": float(single_scores[idx]),
+                "oof_metric": float(ens.single_metrics[int(member["program_id"])]),
             }
-            for idx, member, weight in zip(keep_idx, kept, weights, strict=True)
+            for member, weight in zip(kept, weights, strict=True)
         ],
     }
     if targets is not None:

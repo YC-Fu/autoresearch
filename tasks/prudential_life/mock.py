@@ -12,7 +12,10 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
     scale = max(0.35, round(float(match[1]) + change, 4))
     edit = f"PREDICTION_SCALE = {scale}"
     modified = code[:match.start()] + edit + code[match.end():]
-    previous = next(line for line in brief.splitlines() if line.startswith("Parent program "))
+    previous = next(
+        (line for line in brief.splitlines() if line.startswith("Parent program ") or "Parent: `P" in line),
+        f"Round {round_id}",
+    )
     hypothesis = {
         "hypothesis": f"Scaling raw risk predictions by {scale} shifts ordinal class boundaries for QWK.",
         "rationale": f"{previous} used prediction scale {match[1]}.",

@@ -39,7 +39,7 @@ def campaign(run: Path) -> dict:
         jobs = [dict(row) for row in conn.execute("SELECT * FROM jobs WHERE state='done' ORDER BY finished_order")]
         resets = [dict(row) for row in conn.execute(
             """SELECT jobs.finished_order, events.payload FROM events JOIN jobs ON jobs.id=events.job_id
-            WHERE events.kind='island_reset' ORDER BY jobs.finished_order"""
+            WHERE events.kind IN ('island_reset', 'track_pivot') ORDER BY jobs.finished_order"""
         )]
         has_plans = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plans'"
@@ -101,8 +101,10 @@ def export(runs: list[Path]) -> Path:
         elif status in {"evaluation_failed", "smoke_failed"}:
             group = "failed"
         groups[group].append((job["finished_order"], job["island"] + 1))
-    groups["island_reset"] = [(row["finished_order"], json.loads(row["payload"])["island"] + 1)
-                              for row in primary["resets"]]
+    groups["island_reset"] = [
+        (row["finished_order"], (json.loads(row["payload"]).get("island", json.loads(row["payload"]).get("track_id", 0))) + 1)
+        for row in primary["resets"]
+    ]
     for key, points in groups.items():
         if points:
             x, y = zip(*points, strict=True)
@@ -114,12 +116,17 @@ def export(runs: list[Path]) -> Path:
 
     fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
     primary_plans = primary["plans"]
+    seen_tiers = {job["tier"] for job in jobs if job["tier"]} | {plan["tier"] for plan in primary_plans if plan["tier"]}
+    if seen_tiers & {"main", "director"}:
+        tier_specs = [("main", "Main 模型", "#26648d"), ("director", "Director 模型", "#158169")]
+    else:
+        tier_specs = [("flash", "Flash 模型", "#26648d"), ("pro", "Pro 模型", "#158169")]
     costs = [
         sum(job["cost_usd"] for job in jobs if job["tier"] == tier)
         + sum(plan["cost_usd"] for plan in primary_plans if plan["tier"] == tier)
-        for tier in ("flash", "pro")
+        for tier, _, _ in tier_specs
     ]
-    ax.bar(["Flash 模型", "Pro 模型"], costs, width=0.45, color=["#26648d", "#158169"])
+    ax.bar([label for _, label, _ in tier_specs], costs, width=0.45, color=[c for _, _, c in tier_specs])
     billable = [*jobs, *primary_plans]
     if billable and all(item["simulated"] for item in billable):
         ax.set_title("模型档位模拟成本")

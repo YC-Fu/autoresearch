@@ -448,31 +448,43 @@ class MockAgentAdapter:
         if self.mock_plan is not None:
             text = self.mock_plan(prompt, system_prompt)
         else:
-            match = re.search(r"islands:\s*(\d+)", prompt)
-            islands = int(match.group(1)) if match else 1
-            trig_match = re.search(r"trigger:\s*([A-Za-z0-9_]+)", prompt)
-            trigger = trig_match.group(1) if trig_match else "initial"
+            avail_match = re.search(r"available_tracks[^\[]*\[([^\]]*)\]", prompt)
+            if avail_match:
+                avail = [int(x.strip()) for x in avail_match.group(1).split(",") if x.strip().isdigit()]
+            else:
+                avail = [0]
+            batch_match = re.search(r"requested batch_size:\s*(\d+)", prompt)
+            batch_size = int(batch_match.group(1)) if batch_match else len(avail)
+            phase_match = re.search(r"# Portfolio Director Decision \(([^)]+)\)", prompt)
+            phase = phase_match.group(1) if phase_match else "phase2_adaptive"
             paradigms = [
                 "Tree-based gradient boosting with rich interaction features",
                 "Ordinal / threshold-calibrated probabilistic model",
                 "Regularized linear + target-encoded representation model",
                 "Rank-based or smooth non-parametric residual model",
             ]
+            action = "seed" if phase == "phase1_opening" else (
+                "ensemble_polish" if phase == "phase3_polish" else "deepen"
+            )
+            orders = [
+                {
+                    "action": action,
+                    "track_id": tid,
+                    "parent_id": None,
+                    "partner_id": None,
+                    "paradigm": paradigms[tid % len(paradigms)] if action == "seed" else None,
+                    "goal": f"Execute focused {action} improvement on track {tid} ({phase}).",
+                    "runtime_budget_s": 180,
+                }
+                for tid in avail[:batch_size]
+            ]
             payload = {
+                "portfolio_assessment": f"Mock Director ({phase}) dispatching {len(orders)} order(s).",
                 "global_lessons": [
-                    f"Plan ({trigger}): prioritize generalizable features and monitor fold_std and overfit_gap.",
+                    f"Director ({phase}): prioritize generalizable features and monitor fold_std and overfit_gap.",
                 ],
-                "island_plans": [
-                    {
-                        "island": idx,
-                        "paradigm": paradigms[idx % len(paradigms)],
-                        "diagnosis": f"Island {idx} ready for {trigger} exploration under budget.",
-                        "next_hypotheses": [
-                            f"Test focused improvement on island {idx} ({trigger}) targeting weak validation slices.",
-                        ],
-                    }
-                    for idx in range(islands)
-                ],
+                "prune_tracks": [],
+                "work_orders": orders,
             }
             text = json.dumps(payload, indent=2)
         input_tokens = max(1, (len(prompt.encode()) + len(system_prompt.encode())) // 4)

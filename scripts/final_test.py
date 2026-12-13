@@ -57,7 +57,7 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
         if ensemble:
             if task.final_test_ensemble is None:
                 raise ValueError(f"Task {task.name!r} does not implement final_test_ensemble")
-            champions = store.island_champions()
+            pool = store.archive_ensemble_pool()
             candidates = [
                 {
                     "program_id": int(row["id"]),
@@ -66,7 +66,7 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
                     "oof_path": run / row["oof_path"],
                     "primary_metric": float(row["primary_metric"]),
                 }
-                for row in champions
+                for row in pool
             ]
             result = task.final_test_ensemble(
                 candidates, prepared, output,

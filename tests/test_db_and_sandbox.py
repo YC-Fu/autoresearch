@@ -9,24 +9,43 @@ import pytest
 
 from autoresearch.agent_adapter import MockAgentAdapter
 from autoresearch.config import SearchConfig, load_model_spec
-from autoresearch.db import Store, population, reset_weakest
-from autoresearch.evaluator import record_result
+from autoresearch.db import Store, population
+from autoresearch.evaluator import evaluate_ensemble_admission, record_result
 from autoresearch.metrics import Direction
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import load_task
-from tasks.pkdd15_taxi.evaluate import log_residuals
 
 
-def test_wal_atomic_claims_and_queue_backpressure(tmp_path):
+def test_wal_atomic_claims_work_orders_and_crash_recovery(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    assert store.reserve(30, 2) == ("reserved", 1)
-    assert store.reserve(30, 2) == ("reserved", 2)
-    assert store.reserve(30, 2) == ("full", None)
-    with store.connection(write=True) as conn:
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+
+    # Empty queue requests a plan.
+    assert store.claim_work_order_and_reserve(30, 2) == ("need_plan", None, None)
+
+    store.enqueue_work_orders(None, [
+        {"action": "seed", "track_id": 0, "parent_id": 1, "goal": "seed 0"},
+        {"action": "seed", "track_id": 1, "parent_id": 1, "goal": "seed 1"},
+        {"action": "seed", "track_id": 2, "parent_id": 1, "goal": "seed 2"},
+    ])
+    state1, job1, order1 = store.claim_work_order_and_reserve(30, 2)
+    state2, job2, order2 = store.claim_work_order_and_reserve(30, 2)
+    assert (state1, order1["track_id"]) == ("reserved", 0)
+    assert (state2, order2["track_id"]) == ("reserved", 1)
+    # Pending limit=2 blocks 3rd claim.
+    assert store.claim_work_order_and_reserve(30, 2) == ("full", None, None)
+
+    # Recover releases claimed work orders for abandoned preparing jobs!
+    store.recover()
+    assert len(store.queued_work_orders()) == 3
+    with store.connection() as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        conn.execute("UPDATE jobs SET state='pending'")
-        conn.executemany("INSERT INTO jobs(state) VALUES ('pending')", [()] * 22)
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+    # Concurrent claim test on 24 pending jobs.
+    with store.connection(write=True) as conn:
+        conn.executemany("INSERT INTO jobs(state) VALUES ('pending')", [()] * 24)
     ready = Barrier(8)
 
     def claim_jobs():
@@ -39,244 +58,149 @@ def test_wal_atomic_claims_and_queue_backpressure(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as pool:
         claims = [job_id for batch in pool.map(lambda _: claim_jobs(), range(8)) for job_id in batch]
     assert len(claims) == len(set(claims)) == 24
-    assert sorted(claims) == list(range(1, 25))
-    assert store.reserve(30, 2) == ("reserved", 25)
     store.recover()
     with store.connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0] == 24
 
 
-@pytest.mark.parametrize("direction", list(Direction))
-def test_reset_and_residual_complementarity(tmp_path, direction):
-    store = Store(tmp_path / "state.db")
-    store.initialize(task="fixture", metric_name="score", direction=direction)
-    baseline = direction.sign * 0.6
-    store.register_baseline({"primary_metric": baseline, "mean_metric": baseline, "fold_std": 0.0}, baseline, 3)
-    targets = np.full(6, 100.0)
-    # Positively correlated yet diverse residual vectors: cand2 has distinct error pattern on tail entries.
-    anchor = np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0])
-    clone = anchor * 0.98
-    diverse = np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4])
-    payloads = [(0, 0.3, anchor), (1, 0.31, clone), (2, 0.32, diverse)]
-    with store.connection(write=True) as conn:
-        for island, score, residuals in payloads:
-            path = f"{island}.npy"
-            np.save(tmp_path / path, np.expm1(np.log1p(targets) + residuals))
-            job = conn.execute("INSERT INTO jobs(state) VALUES ('done') RETURNING id").fetchone()[0]
-            conn.execute("""INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
-                         primary_metric, objective, accepted, active) VALUES (?, ?, 0, 'solution.py', ?, ?, ?, 1, 1)""",
-                         (job, island, path, direction.sign * score, direction.sign * score))
-        candidates = conn.execute("SELECT * FROM programs WHERE island IS NOT NULL ORDER BY island").fetchall()
-        match = store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds),
-                                    direction, min_gain=0.01)
-        assert match is not None
-        assert match.program["island"] == 2
-        assert 0.3 < match.weight < 0.7 and match.gain > 0.05
-        assert store.complementary(candidates[0], [candidates[1]], lambda preds: log_residuals(targets, preds),
-                                   direction, min_gain=0.01) is None
-        assert store.complementary(candidates[0], candidates[1:], lambda preds: log_residuals(targets, preds),
-                                   direction, min_gain=0.5) is None
-        reset_weakest(conn, job, direction)
-        weakest = conn.execute("SELECT * FROM islands WHERE id=2").fetchone()
-        assert weakest["generation"] == 1 and weakest["last_status"] == "reset"
-        assert weakest["seed_id"] == candidates[0]["id"]
-        assert [row["id"] for row in population(conn, weakest, direction)] == [candidates[0]["id"]]
-
-        # With clean_restart=True, reset restarts cleanly from baseline instead of cloning donor code.
-        baseline_id = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()["id"]
-        payload = reset_weakest(conn, job, direction, clean_restart=True)
-        assert payload["clean_restart"] is True
-        assert payload["seed_id"] == baseline_id
-        restarted = conn.execute("SELECT * FROM islands WHERE id=?", (payload["island"],)).fetchone()
-        assert restarted["seed_id"] == baseline_id and restarted["last_status"] == "reset"
-
-
-def test_island_top_k_admission_and_late_rescue(tmp_path):
+def test_pivot_grace_window_3path_acceptance_and_archive_pool(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
     store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
-    search = SearchConfig(islands=2, island_top_k=2, reset_every=0)
+    search = SearchConfig(islands=2, island_top_k=2, ensemble_min_gain=0.0005)
 
-    def run_job(island, generation, parent_id, score):
-        _, job_id = store.reserve(20, 20)
-        route = {"island": island, "generation": generation, "parent_id": parent_id,
-                 "partner_id": None, "tier": "flash", "reason": "routine"}
+    def run_job(track_id, parent_id, score, *, action="deepen", ens_gain=None, oof_vec=None):
+        store.enqueue_work_orders(None, [
+            {"action": action, "track_id": track_id, "parent_id": parent_id, "goal": f"goal {score}"},
+        ])
+        state, job_id, _ = store.claim_work_order_and_reserve(50, 50)
+        assert state == "reserved"
+        with store.connection() as conn:
+            gen = conn.execute("SELECT generation FROM islands WHERE id=?", (track_id,)).fetchone()[0]
+        route = {"island": track_id, "generation": gen, "parent_id": parent_id,
+                 "partner_id": None, "tier": "main", "reason": action}
         hyp = {"hypothesis": f"h{score}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
         meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
         store.enqueue(job_id, route, f"s{job_id}.py", hyp, meta, None)
         job = store.claim()
+        if oof_vec is not None:
+            eval_dir = tmp_path / "evaluations" / str(job_id)
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            np.save(eval_dir / "oof_preds.npy", oof_vec, allow_pickle=False)
         result = {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.0}
-        record_result(store, job, result, search, Direction.MINIMIZE)
-        return job_id
+        return job_id, record_result(store, job, result, search, Direction.MINIMIZE, ensemble_admission_gain=ens_gain)
 
-    # 1. First improving program on island 0 (0.52 beats baseline 0.60)
-    run_job(0, 0, 1, 0.52)
-    # 2. Better improvement from baseline/parent (0.48 beats 0.52) -> enters Top-2
-    run_job(0, 0, 2, 0.48)
-    # 3. Stronger improvement (0.45 beats 0.48) -> enters Top-2 and evicts 0.52
-    run_job(0, 0, 3, 0.45)
-    # 4. Regression from parent 0.45 (0.50 worse than parent & island best) -> rejected!
-    reg_job = run_job(0, 0, 4, 0.50)
-    # 5. Worse than baseline (0.70) -> rejected
-    run_job(0, 0, 4, 0.70)
+    # Path 2: standalone track objective improvement + Top-K trim.
+    j1, r1 = run_job(0, 1, 0.52, oof_vec=np.array([10.0, 20.0, 30.0, 40.0]))
+    j2, r2 = run_job(0, 2, 0.48, oof_vec=np.array([11.0, 19.0, 31.0, 39.0]))
+    j3, r3 = run_job(0, 3, 0.45, oof_vec=np.array([10.5, 20.5, 29.5, 40.5]))
+    assert r1["disposition"] == "keep" and r2["disposition"] == "keep" and r3["disposition"] == "keep"
+
+    # Regression rejected when no ensemble gain.
+    j4, r4 = run_job(0, 4, 0.50)
+    assert r4["accepted"] is False and r4["disposition"] == "revert"
+
+    # Path 3: orthogonal candidate worse standalone (0.47 > 0.45) admitted via ensemble_admission_gain!
+    j5, r5 = run_job(0, 4, 0.47, ens_gain=0.002, oof_vec=np.array([40.0, 30.0, 20.0, 10.0]))
+    assert r5["accepted"] is True and r5["disposition"] == "keep_ensemble"
+
+    # Pivot track 0 cleanly to baseline with 2-round grace window.
+    new_gen, seed_id = store.pivot_track(0, "Neural MLP paradigm", grace_rounds=2)
+    assert new_gen == 1 and seed_id == 1
+
+    # Path 1: grace-window round 1 beats baseline (0.55 < 0.60) -> keep_grace, even though worse than gen0 0.45!
+    j6, r6 = run_job(0, 1, 0.55, action="pivot", oof_vec=np.array([15.0, 25.0, 15.0, 25.0]))
+    assert r6["accepted"] is True and r6["disposition"] == "keep_grace"
     with store.connection() as conn:
-        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        active_scores = [p["primary_metric"] for p in population(conn, isl0, Direction.MINIMIZE) if p["id"] != 1]
-        assert active_scores == [0.45, 0.48]
-        assert isl0["stagnation"] == 2  # 0.50 and 0.70 failed to beat island best 0.45
-        assert conn.execute("SELECT accepted FROM jobs WHERE id=?", (reg_job,)).fetchone()[0] == 0
-        # Simulate a concurrent reset on island 0 (generation -> 1, seed -> 0.45)
-        conn.execute("UPDATE islands SET generation=1, seed_id=4, stagnation=0 WHERE id=0")
+        tr0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert tr0["grace_remaining"] == 1 and tr0["stagnation"] == 0
 
-    # 5. Late-finishing job from generation 0 with score 0.40 beats new generation's seed (0.45) -> rescued!
-    run_job(0, 0, 1, 0.40)
-    # 6. Late-finishing weak job from generation 0 with score 0.50 -> stale_generation
-    late_weak = run_job(0, 0, 1, 0.50)
+    # Grace-window round 2 beats round-1 seed (0.51 < 0.55) -> keep_grace, grace decrements to 0.
     with store.connection() as conn:
-        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert population(conn, isl0, Direction.MINIMIZE)[0]["primary_metric"] == 0.40
-        assert isl0["stagnation"] == 0
-        weak_row = conn.execute("SELECT accepted, result FROM jobs WHERE id=?", (late_weak,)).fetchone()
-        assert weak_row["accepted"] == 0
-        assert json.loads(weak_row["result"])["disposition"] == "stale_generation"
-
-        # Donor reset with last_status='reset': late rescue preserves 'reset' until a current-gen job runs.
-        conn.execute("UPDATE islands SET generation=2, seed_id=4, stagnation=0, last_status='reset' WHERE id=0")
-    run_job(0, 1, 4, 0.39)
+        p6_id = conn.execute("SELECT id FROM programs WHERE job_id=?", (j6,)).fetchone()[0]
+    j7, r7 = run_job(0, p6_id, 0.51, action="deepen", oof_vec=np.array([14.0, 26.0, 16.0, 24.0]))
+    assert r7["accepted"] is True and r7["disposition"] == "keep_grace"
     with store.connection() as conn:
-        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert population(conn, isl0, Direction.MINIMIZE)[0]["primary_metric"] == 0.39
-        assert isl0["last_status"] == "reset"
+        tr0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert tr0["grace_remaining"] == 0
 
-        # Clean restart (seed_id=baseline): stale old-gen jobs beating baseline must NOT hijack new gen or clear 'reset'.
-        conn.execute("UPDATE islands SET generation=3, seed_id=1, stagnation=0, last_status='reset' WHERE id=0")
-    stale_after_clean = run_job(0, 2, 4, 0.42)
-    with store.connection() as conn:
-        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert [p["id"] for p in population(conn, isl0, Direction.MINIMIZE)] == [1]
-        assert isl0["last_status"] == "reset"
-        assert isl0["stagnation"] == 0
-        stale_row = conn.execute("SELECT accepted, result FROM jobs WHERE id=?", (stale_after_clean,)).fetchone()
-        assert stale_row["accepted"] == 0
-        assert json.loads(stale_row["result"])["disposition"] == "stale_generation"
-
-    # Weak sub-branch beating a weak parent but not entering island_top_k (k=2) must be rejected.
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE islands SET generation=0, seed_id=1, stagnation=0, last_status='evaluated' WHERE id=0")
-        # Island 0 active non-seed is [0.45, 0.48]. Parent id=2 has objective 0.52 (evicted earlier).
-    weak_branch = run_job(0, 0, 2, 0.50)
-    with store.connection() as conn:
-        assert conn.execute("SELECT accepted FROM jobs WHERE id=?", (weak_branch,)).fetchone()[0] == 0
-
-    # Tail guard suppresses useless reset on final eval or when remaining < reset_tail_guard.
-    store2 = Store(tmp_path / "tail_reset.db")
-    store2.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    store2.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
-    tail_search = SearchConfig(islands=2, max_evaluations=6, reset_every=5)
-    for idx in range(6):
-        _, jid = store2.reserve(6, 6)
-        route = {"island": idx % 2, "generation": 0, "parent_id": 1,
-                 "partner_id": None, "tier": "flash", "reason": "routine"}
-        hyp = {"hypothesis": f"h{idx}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
-        meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
-        store2.enqueue(jid, route, f"s{jid}.py", hyp, meta, None)
-        job = store2.claim()
-        score = 0.50 - 0.01 * idx
-        record_result(store2, job, {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.0},
-                      tail_search, Direction.MINIMIZE)
-    with store2.connection() as conn:
-        # At completed=5 only 1 eval remained (< reset_tail_guard=4), so reset was skipped cleanly.
-        assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='island_reset'").fetchone()[0] == 0
+    # Archive ensemble pool preserves BOTH gen0 champion (0.45), gen1 champion (0.51), and diverse runner-up (0.47)!
+    pool = store.archive_ensemble_pool(max_pool=8, corr_threshold=0.990)
+    pool_metrics = [round(p["primary_metric"], 2) for p in pool]
+    assert 0.45 in pool_metrics and 0.51 in pool_metrics and 0.47 in pool_metrics
 
 
-def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
-    store = Store(tmp_path / "state.db")
-    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+def test_evaluate_ensemble_admission_with_real_taxi_task(tmp_path, prepared):
+    from tasks.pkdd15_taxi.evaluate import ValidationData, rmsle
 
-    # First 3 reservations cover islands 0, 1, 2 once each.
-    ids = [store.reserve(10, 10, islands=3) for _ in range(3)]
-    assert [state for state, _ in ids] == ["reserved", "reserved", "reserved"]
-    with store.connection() as conn:
-        assigned = [row["island"] for row in conn.execute("SELECT island FROM jobs ORDER BY id")]
-    assert assigned == [0, 1, 2]
+    task = load_task("pkdd15_taxi")
+    data = ValidationData(prepared[0])
+    try:
+        targets = data.targets()
+        log_t = np.log1p(targets)
+        rng = np.random.default_rng(7)
+        err_base = rng.normal(0.0, 0.60, size=len(targets))
+        err_a = rng.normal(0.0, 0.30, size=len(targets))
+        err_b = rng.normal(0.0, 0.31, size=len(targets))  # Slightly worse standalone, independent error!
+        oof_base = np.expm1(np.clip(log_t + err_base, 0.0, 12.0))
+        oof_a = np.expm1(np.clip(log_t + err_a, 0.0, 12.0))
+        oof_b = np.expm1(np.clip(log_t + err_b, 0.0, 12.0))
+        m_base, m_a, m_b = rmsle(targets, oof_base), rmsle(targets, oof_a), rmsle(targets, oof_b)
 
-    # While all 3 cold-starts are in flight, a 4th reservation waits instead of duplicating baseline.
-    assert store.reserve(10, 10, islands=3) == ("wait", None)
+        store = Store(tmp_path / "state.db")
+        store.initialize(**task.metadata())
+        (tmp_path / "baseline").mkdir()
+        np.save(tmp_path / "baseline/oof_preds.npy", oof_base, allow_pickle=False)
+        store.register_baseline({"primary_metric": m_base, "mean_metric": m_base, "fold_std": 0.0}, m_base, 2)
 
-    # Once island 1 finishes evaluation, reservation immediately picks island 1.
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
-        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=1")
-    state, job4 = store.reserve(10, 10, islands=3)
-    assert state == "reserved"
-    with store.connection() as conn:
-        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job4,)).fetchone()[0] == 1
+        # Seed track 0 with champion A.
+        (tmp_path / "evaluations/1").mkdir(parents=True)
+        np.save(tmp_path / "evaluations/1/oof_preds.npy", oof_a, allow_pickle=False)
+        with store.connection(write=True) as conn:
+            conn.execute("INSERT INTO jobs(state, island, generation, parent_id, status, accepted) VALUES ('done', 0, 0, 1, 'evaluated', 1)")
+            conn.execute(
+                """INSERT INTO programs(job_id, island, generation, parent_id, solution_path, oof_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted, active)
+                   VALUES (1, 0, 0, 1, 's1.py', 'evaluations/1/oof_preds.npy', ?, ?, 0.0, ?, 1, 1)""",
+                (m_a, m_a, m_a),
+            )
+            conn.execute("INSERT INTO jobs(state, island, generation, parent_id) VALUES ('running', 0, 0, 2)")
+            job_b = conn.execute("SELECT * FROM jobs WHERE id=2").fetchone()
+        (tmp_path / "evaluations/2").mkdir(parents=True)
+        np.save(tmp_path / "evaluations/2/oof_preds.npy", oof_b, allow_pickle=False)
 
-    # While island 1 now has 1 in-flight job (and islands 0, 2 are still busy), a 5th reserve waits
-    # instead of fanning out a second concurrent job onto island 1.
-    assert store.reserve(10, 10, islands=3) == ("wait", None)
-
-    # Once island 0 finishes, reservation picks island 0 immediately.
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='done' WHERE island=0")
-        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=0")
-    state, job5 = store.reserve(10, 10, islands=3)
-    assert state == "reserved"
-    with store.connection() as conn:
-        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job5,)).fetchone()[0] == 0
-
-    # With max_island_lead=2, fast island 1 (total=2, slow island 2 still at total=1) can advance to 3,
-    # then MUST wait once its lead reaches 2 (totals={0:2, 1:3, 2:1}).
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
-    state6, job6 = store.reserve(10, 10, islands=3, max_island_lead=2)
-    assert state6 == "reserved"
-    with store.connection() as conn:
-        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job6,)).fetchone()[0] == 1
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='done' WHERE island=1")
-    # Island 1 now has total=3 while island 2 is still at total=1 (lead=2) -> must wait!
-    assert store.reserve(10, 10, islands=3, max_island_lead=2) == ("wait", None)
-    # As soon as slow island 2 finishes and reserves its 2nd job, min_total rises to 2 and island 1 unblocks.
-    with store.connection(write=True) as conn:
-        conn.execute("UPDATE jobs SET state='done' WHERE island=2")
-        conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=2")
-    state7, job7 = store.reserve(10, 10, islands=3, max_island_lead=2)
-    assert state7 == "reserved"
-    with store.connection() as conn:
-        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job7,)).fetchone()[0] == 2
-    state8, job8 = store.reserve(10, 10, islands=3, max_island_lead=2)
-    assert state8 == "reserved"
-    with store.connection() as conn:
-        assert conn.execute("SELECT island FROM jobs WHERE id=?", (job8,)).fetchone()[0] == 1
+        search = SearchConfig(islands=2, ensemble_min_gain=0.0003)
+        gain = evaluate_ensemble_admission(
+            store, job_b, {"status": "evaluated", "primary_metric": m_b, "mean_metric": m_b, "fold_std": 0.0},
+            search, task, data,
+        )
+        assert gain is not None and gain > 0.01
+    finally:
+        data.close()
 
 
 def test_sandbox_allowlist_and_mock_artifacts(tmp_path, prepared):
     task = load_task("pkdd15_taxi")
     parent = task.baseline_solution_path
     sandbox = tmp_path / "sandbox"
-    flash_model = load_model_spec("qwen4_35b_a3b")
+    model = load_model_spec("qwen4_35b_a3b")
     frozen = create_sandbox(sandbox, parent, "Parent program 1.\n", prepared[1],
                             task.program_md_path, check_script_path=task.check_script_path)
     assert {item.name for item in sandbox.iterdir()} == {
         "AGENTS.md", "program.md", "check_solution.py", "round_brief.md", "data_sample", "workspace"
     }
-    # Code-only check passes and prints dev_eval RMSLE before hypothesis.json is written.
     check_code = subprocess.run([sys.executable, "check_solution.py", "--code-only"],
                                 cwd=sandbox, capture_output=True, text=True)
     assert check_code.returncode == 0, check_code.stderr
     assert "OK contract:" in check_code.stdout
     assert "OK dev_eval: RMSLE=" in check_code.stdout
-    # Full check fails when hypothesis.json is missing.
     check_missing_hyp = subprocess.run([sys.executable, "check_solution.py"],
                                        cwd=sandbox, capture_output=True, text=True)
     assert check_missing_hyp.returncode != 0
     assert not (sandbox / "workspace" / "__pycache__").exists()
     assert not (sandbox / "data_sample" / "__pycache__").exists()
 
-    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, flash_model, round_id=1)
-    # Full check passes once hypothesis.json is written.
+    metadata = MockAgentAdapter(task.mock_proposal).propose(sandbox, model, round_id=1)
     check_full = subprocess.run([sys.executable, "check_solution.py"],
                                 cwd=sandbox, capture_output=True, text=True)
     assert check_full.returncode == 0, check_full.stderr

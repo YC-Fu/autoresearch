@@ -17,8 +17,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 
-from autoresearch.task import CandidateError
+from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import COLUMNS, TARGET, elapsed_time
 from .worker import validate_predictions
@@ -199,6 +200,155 @@ class ValidationData:
 
 def compute_residuals(data: ValidationData, predictions: np.ndarray) -> np.ndarray:
     return log_residuals(data.targets(), predictions)
+
+
+def _fit_log_convex_weights(log_preds: np.ndarray, log_targets: np.ndarray) -> np.ndarray:
+    n_models = log_preds.shape[1]
+    if n_models == 1:
+        return np.array([1.0], dtype=np.float64)
+    init = np.full(n_models, 1.0 / n_models, dtype=np.float64)
+
+    def loss_and_grad(weights: np.ndarray) -> tuple[float, np.ndarray]:
+        residual = log_preds @ weights - log_targets
+        loss = float(np.mean(residual ** 2))
+        grad = (2.0 / len(log_targets)) * (log_preds.T @ residual)
+        return loss, grad
+
+    opt = minimize(
+        loss_and_grad,
+        init,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n_models,
+        constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
+        options={"ftol": 1e-12, "maxiter": 200},
+    )
+    weights = np.clip(opt.x if opt.success else init, 0.0, 1.0)
+    total = float(weights.sum())
+    return weights / total if total > 0 else init
+
+
+def _evaluate_log_convex_ensemble(
+    targets: np.ndarray,
+    fold_sizes: list[int] | None,
+    candidates: list[dict],
+    *,
+    min_weight: float = 0.05,
+    max_members: int = 5,
+) -> EnsembleResult:
+    if not candidates:
+        raise ValueError("Ensemble evaluation requires at least one candidate")
+    oof_targets = validate_predictions(targets, len(targets))
+    log_targets = np.log1p(oof_targets)
+    program_ids = [int(cand["program_id"]) for cand in candidates]
+    log_cols = []
+    for cand in candidates:
+        oof = validate_predictions(np.asarray(cand["oof"], dtype=np.float64), len(oof_targets))
+        log_cols.append(np.log1p(oof))
+    log_matrix = np.column_stack(log_cols)
+    single_scores = [rmsle(oof_targets, np.expm1(col)) for col in log_cols]
+    single_metrics = {pid: float(score) for pid, score in zip(program_ids, single_scores, strict=True)}
+    best_single_idx = int(np.argmin(single_scores))
+    best_single_id = program_ids[best_single_idx]
+    best_single_metric = float(single_scores[best_single_idx])
+    pairwise_corr = pairwise_correlations(program_ids, log_matrix - log_targets[:, None])
+
+    raw_weights = _fit_log_convex_weights(log_matrix, log_targets)
+    keep_idx = [i for i, weight in enumerate(raw_weights) if weight >= min_weight]
+    if len(keep_idx) > max_members:
+        keep_idx = sorted(keep_idx, key=lambda i: raw_weights[i], reverse=True)[:max_members]
+    if not keep_idx:
+        keep_idx = [best_single_idx]
+    kept_matrix = log_matrix[:, keep_idx]
+    weights = _fit_log_convex_weights(kept_matrix, log_targets)
+    blended_log = kept_matrix @ weights
+    ensemble_metric = float(np.sqrt(np.mean((blended_log - log_targets) ** 2)))
+
+    extra: dict[str, object] = {}
+    # Nested-CV weight overfitting guard: verify outer fold weights do not degrade vs best single.
+    if fold_sizes and len(fold_sizes) >= 2 and sum(fold_sizes) == len(oof_targets) and len(keep_idx) > 1:
+        fold_ids = np.concatenate([
+            np.full(size, fold_idx, dtype=np.int64)
+            for fold_idx, size in enumerate(fold_sizes)
+        ])
+        nested_log = np.empty_like(log_targets)
+        for fold_idx in range(len(fold_sizes)):
+            val_mask = fold_ids == fold_idx
+            train_mask = ~val_mask
+            if np.any(train_mask) and np.any(val_mask):
+                fold_w = _fit_log_convex_weights(kept_matrix[train_mask], log_targets[train_mask])
+                nested_log[val_mask] = kept_matrix[val_mask] @ fold_w
+            else:
+                nested_log[val_mask] = blended_log[val_mask]
+        nested_cv_metric = float(np.sqrt(np.mean((nested_log - log_targets) ** 2)))
+        extra["nested_cv_metric"] = nested_cv_metric
+        if nested_cv_metric > best_single_metric + 1e-6:
+            keep_idx = [best_single_idx]
+            kept_matrix = log_matrix[:, keep_idx]
+            weights = np.array([1.0], dtype=np.float64)
+            blended_log = kept_matrix[:, 0]
+            ensemble_metric = best_single_metric
+            extra["fell_back_to_single"] = True
+
+    if ensemble_metric > best_single_metric + 1e-12:
+        keep_idx = [best_single_idx]
+        kept_matrix = log_matrix[:, keep_idx]
+        weights = np.array([1.0], dtype=np.float64)
+        blended_log = kept_matrix[:, 0]
+        ensemble_metric = best_single_metric
+
+    loo_drops: dict[int, float] = {}
+    for pos, idx in enumerate(keep_idx):
+        pid = program_ids[idx]
+        if len(keep_idx) == 1:
+            loo_drops[pid] = 0.0
+        else:
+            rem_idx = [k for p, k in enumerate(keep_idx) if p != pos]
+            rem_matrix = log_matrix[:, rem_idx]
+            rem_w = _fit_log_convex_weights(rem_matrix, log_targets)
+            loo_metric = float(np.sqrt(np.mean((rem_matrix @ rem_w - log_targets) ** 2)))
+            loo_drops[pid] = max(0.0, loo_metric - ensemble_metric)
+
+    return EnsembleResult(
+        weights={program_ids[idx]: float(w) for idx, w in zip(keep_idx, weights, strict=True)},
+        ensemble_metric=ensemble_metric,
+        best_single_metric=best_single_metric,
+        best_single_id=best_single_id,
+        single_metrics=single_metrics,
+        gain=max(0.0, best_single_metric - ensemble_metric),
+        loo_drops=loo_drops,
+        blended_oof=np.expm1(blended_log),
+        pairwise_corr=pairwise_corr,
+        extra=extra,
+    )
+
+
+def evaluate_ensemble(
+    data: ValidationData,
+    candidates: list[dict],
+    *,
+    min_weight: float = 0.05,
+    max_members: int = 5,
+) -> EnsembleResult:
+    fold_sizes = [len(targets) for _, targets in data.folds]
+    return _evaluate_log_convex_ensemble(
+        data.targets(), fold_sizes, candidates, min_weight=min_weight, max_members=max_members,
+    )
+
+
+def ensemble_diagnostics(data: ValidationData, blended_oof: np.ndarray) -> dict:
+    vals = [val for val, _ in data.folds]
+    targets_list = [truth for _, truth in data.folds]
+    all_targets = np.concatenate(targets_list)
+    preds = validate_predictions(np.asarray(blended_oof, dtype=np.float64), len(all_targets))
+    fold_scores = []
+    offset = 0
+    for truth in targets_list:
+        size = len(truth)
+        fold_scores.append(rmsle(truth, preds[offset:offset + size]))
+        offset += size
+    overall = rmsle(all_targets, preds)
+    return diagnostics(pd.concat(vals, ignore_index=True), all_targets, preds, fold_scores, overall)
 
 
 def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_s: float,

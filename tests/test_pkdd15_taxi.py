@@ -185,3 +185,27 @@ def test_candidate_oom_protection_and_sigkill_diagnosis(tmp_path, prepared):
     )
     with pytest.raises(CandidateError, match="SIGKILL, likely OOM"):
         run_candidate(sigkill_sol, train, val, None, timeout_s=30, scratch_dir=tmp_path)
+
+
+def test_taxi_evaluate_ensemble_and_diagnostics(prepared):
+    from tasks.pkdd15_taxi.evaluate import ensemble_diagnostics, evaluate_ensemble
+
+    data = ValidationData(prepared[0])
+    try:
+        targets = data.targets()
+        log_t = np.log1p(targets)
+        rng = np.random.default_rng(42)
+        p0 = np.expm1(np.clip(log_t + rng.normal(0.0, 0.35, size=len(targets)), 0.0, 12.0))
+        p1 = np.expm1(np.clip(log_t + rng.normal(0.0, 0.35, size=len(targets)), 0.0, 12.0))
+        ens = evaluate_ensemble(data, [{"program_id": 10, "oof": p0}, {"program_id": 20, "oof": p1}])
+        assert set(ens.weights) == {10, 20}
+        assert ens.ensemble_metric < ens.best_single_metric - 0.05
+        assert ens.gain > 0.05
+        assert ens.loo_drops[10] > 0.02 and ens.loo_drops[20] > 0.02
+        assert "nested_cv_metric" in ens.extra
+        assert len(ens.pairwise_corr) == 1
+        diag = ensemble_diagnostics(data, ens.blended_oof)
+        assert diag["primary_metric"] == pytest.approx(ens.ensemble_metric, abs=1e-6)
+        assert set(diag["slices"]) == {"CALL_TYPE", "prefix_length", "TRAVEL_TIME"}
+    finally:
+        data.close()

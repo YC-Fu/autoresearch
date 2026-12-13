@@ -10,9 +10,8 @@ from threading import Condition, Event, Lock
 from autoresearch.agent_adapter import AgentAdapter, ProposalResult
 from autoresearch.config import Config
 from autoresearch.db import Store
+from autoresearch.director import build_brief_for_order, ensure_work_orders
 from autoresearch.log import emit
-from autoresearch.planner import maybe_replan
-from autoresearch.router import choose_route
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import CandidateError, Task
 
@@ -37,35 +36,50 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
     search, execution = config.search, config.execution
     sample = Path(execution.sample_dir)
     check_script = task.check_script_path
+    director_lock = plan_lock if plan_lock is not None else Lock()
     while True:
         with changed:
             if stop.is_set():
                 return
-            has_initial_plan = config.ablation.enable_planning and store.latest_plan(ok_only=True) is not None
-            state, job_id = store.reserve(
-                search.max_evaluations, search.max_pending_jobs, islands=search.islands,
-                stagger_cold_start=(search.islands > 1 and not has_initial_plan),
-                max_island_lead=search.max_island_lead,
+            state, job_id, order = store.claim_work_order_and_reserve(
+                search.max_evaluations, search.max_pending_jobs,
             )
             if state == "exhausted":
                 return
             if state in {"full", "wait"}:
                 changed.wait()
                 continue
-        if plan_lock is not None:
-            maybe_replan(store, config, adapter, task, plan_lock, data=data)
+        if state == "need_plan":
+            done_before = store.completed()
+            plan_status = ensure_work_orders(store, config, adapter, task, data, director_lock)
+            if plan_status == "exhausted":
+                return
+            if plan_status == "ready":
+                with changed:
+                    changed.notify_all()
+                continue
+            with changed:
+                if stop.is_set():
+                    return
+                counts = store.job_counts()
+                if counts["total"] >= search.max_evaluations:
+                    return
+                if store.queued_work_orders() or counts["done"] > done_before or counts["inflight"] == 0:
+                    continue
+                changed.wait()
+            continue
+
         task.verify_integrity()
-        route, parent_path, brief = choose_route(
-            store, job_id, search, config.ablation, task, data,
-            has_check_script=check_script is not None,
+        route, parent_path, brief = build_brief_for_order(
+            store, job_id, order, config, task, data, has_check_script=check_script is not None,
         )
         parent = store.root / parent_path
         output = store.root / "proposals" / str(job_id)
-        model = getattr(config.models, route.tier)
+        model = config.coder_model
         partner_tag = f"+P{route.partner_id}" if route.partner_id is not None else ""
         emit(
             store.root,
-            f"J{job_id} I{route.island} {route.tier}({model.model_id}) {route.reason} "
+            f"J{job_id} T{route.island} {route.tier}({model.model_id}) {route.reason} "
             f"par=P{route.parent_id}{partner_tag} -> proposing...",
         )
         started = time.monotonic()
@@ -80,7 +94,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                 task.verify_integrity()
                 emit(
                     store.root,
-                    f"J{job_id} I{route.island} {route.tier} proposal_failed in {propose_s:.1f}s: {exc}",
+                    f"J{job_id} T{route.island} {route.tier} proposal_failed in {propose_s:.1f}s: {exc}",
                 )
                 failed_meta = ProposalResult(0, 0, 0.0, False)
                 with changed:
@@ -104,7 +118,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                 task.verify_integrity()
                 emit(
                     store.root,
-                    f"J{job_id} I{route.island} {route.tier} contract_failed in {propose_s:.1f}s "
+                    f"J{job_id} T{route.island} {route.tier} contract_failed in {propose_s:.1f}s "
                     f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag}): {exc}",
                 )
                 with changed:
@@ -125,7 +139,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         smoke_tag = "smoke=ok" if smoke_error is None else "smoke=FAIL"
         emit(
             store.root,
-            f"J{job_id} I{route.island} {route.tier} proposed in {propose_s:.1f}s "
+            f"J{job_id} T{route.island} {route.tier} proposed in {propose_s:.1f}s "
             f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag} {smoke_tag})",
         )
         solution = (output / "solution.py").relative_to(store.root).as_posix()

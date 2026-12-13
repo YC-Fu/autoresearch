@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from shutil import rmtree
 
@@ -28,7 +26,10 @@ CREATE TABLE IF NOT EXISTS programs (
 CREATE TABLE IF NOT EXISTS islands (
     id INTEGER PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0,
     seed_id INTEGER NOT NULL REFERENCES programs(id), stagnation INTEGER NOT NULL DEFAULT 0,
-    last_status TEXT
+    last_status TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    paradigm TEXT NOT NULL DEFAULT '',
+    grace_remaining INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL,
@@ -60,6 +61,21 @@ CREATE TABLE IF NOT EXISTS plans (
     simulated INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS work_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER REFERENCES plans(id),
+    state TEXT NOT NULL DEFAULT 'queued',
+    action TEXT NOT NULL,
+    track_id INTEGER NOT NULL,
+    parent_id INTEGER REFERENCES programs(id),
+    partner_id INTEGER REFERENCES programs(id),
+    paradigm TEXT,
+    goal TEXT NOT NULL,
+    runtime_budget_s INTEGER,
+    job_id INTEGER REFERENCES jobs(id),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS work_order_queue ON work_orders(state, id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, job_id INTEGER REFERENCES jobs(id), kind TEXT NOT NULL,
     payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -67,16 +83,21 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
-@dataclass(frozen=True)
-class ComplementMatch:
-    program: sqlite3.Row
-    weight: float
-    gain: float
-
-
 def event(conn: sqlite3.Connection, kind: str, payload: dict, job_id: int | None = None) -> None:
     conn.execute("INSERT INTO events(job_id, kind, payload) VALUES (?, ?, ?)",
                  (job_id, kind, json.dumps(payload, allow_nan=False)))
+
+
+def _pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
+    if a.shape != b.shape or a.size < 2:
+        return 0.0
+    ac = a - float(np.mean(a))
+    bc = b - float(np.mean(b))
+    an = float(np.linalg.norm(ac))
+    bn = float(np.linalg.norm(bc))
+    if an <= 1e-12 or bn <= 1e-12:
+        return 1.0 if np.allclose(a, b) else 0.0
+    return float(np.clip(np.dot(ac, bc) / (an * bn), -1.0, 1.0))
 
 
 class Store:
@@ -105,6 +126,13 @@ class Store:
             conn.commit()
             conn.execute("PRAGMA journal_mode=WAL").fetchone()
             conn.executescript(SCHEMA)
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(islands)")}
+            if "status" not in cols:
+                conn.execute("ALTER TABLE islands ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "paradigm" not in cols:
+                conn.execute("ALTER TABLE islands ADD COLUMN paradigm TEXT NOT NULL DEFAULT ''")
+            if "grace_remaining" not in cols:
+                conn.execute("ALTER TABLE islands ADD COLUMN grace_remaining INTEGER NOT NULL DEFAULT 0")
         with self.connection(write=True) as conn:
             conn.execute("INSERT INTO campaign VALUES (1, :task, :metric_name, :direction) ON CONFLICT DO NOTHING", expected)
             if campaign_metadata(conn) != expected:
@@ -116,6 +144,13 @@ class Store:
 
     def recover(self) -> None:
         with self.connection(write=True) as conn:
+            # Release any work orders claimed by abandoned preparing jobs before deleting those jobs.
+            conn.execute(
+                """UPDATE work_orders SET state='queued', job_id=NULL
+                   WHERE state='claimed' AND (
+                       job_id IS NULL OR job_id IN (SELECT id FROM jobs WHERE state='preparing')
+                   )"""
+            )
             abandoned = conn.execute("DELETE FROM jobs WHERE state='preparing' RETURNING id").fetchall()
             conn.execute("UPDATE jobs SET state='pending' WHERE state='running'")
         for row in abandoned:
@@ -131,8 +166,10 @@ class Store:
                 ("baseline/solution.py", "baseline/diagnostics.json", "baseline/oof_preds.npy",
                  scores["primary_metric"], scores["mean_metric"], scores["fold_std"], objective),
             ).fetchone()[0]
-            conn.executemany("INSERT INTO islands(id, seed_id) VALUES (?, ?)",
-                             [(island, baseline) for island in range(islands)])
+            conn.executemany(
+                "INSERT INTO islands(id, seed_id, status, paradigm, grace_remaining) VALUES (?, ?, 'active', '', 0)",
+                [(island, baseline) for island in range(islands)],
+            )
             event(conn, "baseline", {"program_id": baseline, "primary_metric": scores["primary_metric"]})
 
     def baseline(self) -> sqlite3.Row | None:
@@ -149,7 +186,55 @@ class Store:
                 raise ValueError("No validated program in campaign")
             return row
 
+    def all_tracks(self) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
+
+    def active_tracks(self) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM islands WHERE status='active' ORDER BY id").fetchall()
+
+    def inflight_tracks(self) -> set[int]:
+        with self.connection() as conn:
+            return {
+                int(row["island"])
+                for row in conn.execute(
+                    """SELECT DISTINCT island FROM jobs
+                       WHERE state IN ('preparing', 'pending', 'running') AND island IS NOT NULL"""
+                )
+            }
+
+    def job_counts(self) -> dict[str, int]:
+        with self.connection() as conn:
+            row = conn.execute(
+                """SELECT
+                       COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE state='done') AS done,
+                       COUNT(*) FILTER (WHERE state IN ('preparing', 'pending', 'running')) AS inflight,
+                       COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) AS queued_jobs
+                   FROM jobs"""
+            ).fetchone()
+            return {k: int(row[k]) for k in ("total", "done", "inflight", "queued_jobs")}
+
+    def current_track_champions(self, *, active_only: bool = True) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
+            where = "WHERE status='active'" if active_only else ""
+            tracks = conn.execute(f"SELECT * FROM islands {where} ORDER BY id").fetchall()
+            champions: list[sqlite3.Row] = []
+            for track in tracks:
+                row = conn.execute(
+                    f"""SELECT * FROM programs
+                        WHERE accepted=1 AND island=? AND generation=? AND oof_path IS NOT NULL
+                        ORDER BY primary_metric {order}, id LIMIT 1""",
+                    (track["id"], track["generation"]),
+                ).fetchone()
+                if row is not None:
+                    champions.append(row)
+            return champions
+
     def island_champions(self) -> list[sqlite3.Row]:
+        """Best accepted program per island across all generations (legacy compatible)."""
         with self.connection() as conn:
             order = Direction(campaign_metadata(conn)["direction"]).sql_order
             island_ids = [
@@ -172,65 +257,198 @@ class Store:
                 return champions
             return [self.winner()]
 
-    def reserve(self, total: int, pending_limit: int, *, islands: int | None = None,
-                stagger_cold_start: bool = False, max_island_lead: int = 0) -> tuple[str, int | None]:
+    def archive_ensemble_pool(self, *, max_pool: int = 8, corr_threshold: float = 0.990) -> list[sqlite3.Row]:
+        """Collect a diversity-pruned archive pool for OOF ensembling and final export.
+
+        Includes the best accepted program per (island, generation) lineage plus up to 2
+        diverse runner-ups per lineage whose OOF Pearson correlation with already-selected
+        members stays below corr_threshold, capped at max_pool.
+        """
+        with self.connection() as conn:
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
+            rows = conn.execute(
+                f"""SELECT * FROM programs
+                    WHERE accepted=1 AND job_id IS NOT NULL AND oof_path IS NOT NULL
+                    ORDER BY primary_metric {order}, id"""
+            ).fetchall()
+        if not rows:
+            return [self.winner()]
+
+        loaded_oofs: dict[int, np.ndarray] = {}
+
+        def get_oof(row: sqlite3.Row) -> np.ndarray | None:
+            pid = int(row["id"])
+            if pid not in loaded_oofs:
+                path = self.root / row["oof_path"]
+                if not path.is_file():
+                    return None
+                arr = np.load(path, allow_pickle=False).astype(np.float64, copy=False)
+                if arr.ndim != 1 or not arr.size or not np.isfinite(arr).all():
+                    return None
+                loaded_oofs[pid] = arr
+            return loaded_oofs[pid]
+
+        selected: list[sqlite3.Row] = []
+        selected_ids: set[int] = set()
+        selected_oofs: list[np.ndarray] = []
+        lineage_counts: dict[tuple[int | None, int | None], int] = {}
+
+        # Pass 1: best accepted program from each (island, generation) lineage (best-first).
+        for row in rows:
+            lineage = (row["island"], row["generation"])
+            if lineage in lineage_counts:
+                continue
+            oof = get_oof(row)
+            if oof is None:
+                continue
+            selected.append(row)
+            selected_ids.add(int(row["id"]))
+            selected_oofs.append(oof)
+            lineage_counts[lineage] = 1
+            if len(selected) >= max_pool:
+                return selected
+
+        # Pass 2: admit up to 2 diverse runner-ups per lineage (OOF corr < corr_threshold).
+        for row in rows:
+            if len(selected) >= max_pool:
+                break
+            pid = int(row["id"])
+            if pid in selected_ids:
+                continue
+            lineage = (row["island"], row["generation"])
+            if lineage_counts.get(lineage, 0) >= 3:
+                continue
+            oof = get_oof(row)
+            if oof is None:
+                continue
+            if any(_pearson_corr(oof, prev) >= corr_threshold for prev in selected_oofs):
+                continue
+            selected.append(row)
+            selected_ids.add(pid)
+            selected_oofs.append(oof)
+            lineage_counts[lineage] = lineage_counts.get(lineage, 0) + 1
+
+        return selected if selected else [self.winner()]
+
+    def enqueue_work_orders(self, plan_id: int | None, orders: list[dict], *,
+                            replace_queued: bool = True) -> list[int]:
+        ids: list[int] = []
         with self.connection(write=True) as conn:
-            count, queued = conn.execute(
+            if replace_queued:
+                conn.execute("UPDATE work_orders SET state='superseded' WHERE state='queued'")
+            for order in orders:
+                oid = conn.execute(
+                    """INSERT INTO work_orders(
+                           plan_id, state, action, track_id, parent_id, partner_id,
+                           paradigm, goal, runtime_budget_s
+                       ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                    (
+                        plan_id,
+                        str(order["action"]),
+                        int(order["track_id"]),
+                        order.get("parent_id"),
+                        order.get("partner_id"),
+                        order.get("paradigm"),
+                        str(order["goal"]),
+                        order.get("runtime_budget_s"),
+                    ),
+                ).fetchone()[0]
+                ids.append(int(oid))
+        return ids
+
+    def queued_work_orders(self) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            return conn.execute("SELECT * FROM work_orders WHERE state='queued' ORDER BY id").fetchall()
+
+    def claim_work_order_and_reserve(
+        self, total: int, pending_limit: int,
+    ) -> tuple[str, int | None, sqlite3.Row | None]:
+        """Atomically claim the next runnable work order and reserve a job slot."""
+        with self.connection(write=True) as conn:
+            count, queued_jobs = conn.execute(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) FROM jobs"
             ).fetchone()
             if count >= total:
-                return "exhausted", None
-            if queued >= pending_limit:
-                return "full", None
-            if islands is None:
-                job = conn.execute("INSERT INTO jobs(state) VALUES ('preparing') RETURNING id").fetchone()
-                return "reserved", job[0]
-            island_rows = conn.execute("SELECT id, last_status FROM islands ORDER BY id").fetchall()
+                return "exhausted", None, None
+            if queued_jobs >= pending_limit:
+                return "full", None, None
+
+            orders = conn.execute(
+                "SELECT * FROM work_orders WHERE state='queued' ORDER BY id"
+            ).fetchall()
+            if not orders:
+                return "need_plan", None, None
+
             inflight = {
-                row["island"]: row["c"]
+                int(row["island"])
                 for row in conn.execute(
-                    """SELECT island, COUNT(*) AS c FROM jobs
-                       WHERE state IN ('preparing', 'pending', 'running') AND island IS NOT NULL
-                       GROUP BY island"""
+                    """SELECT DISTINCT island FROM jobs
+                       WHERE state IN ('preparing', 'pending', 'running') AND island IS NOT NULL"""
                 )
             }
-            totals = {
-                row["island"]: row["c"]
-                for row in conn.execute(
-                    "SELECT island, COUNT(*) AS c FROM jobs WHERE island IS NOT NULL GROUP BY island"
-                )
-            }
-            cold_idle = [row["id"] for row in island_rows
-                         if row["last_status"] is None and inflight.get(row["id"], 0) == 0]
-            if cold_idle:
-                if stagger_cold_start:
-                    cold_preparing = conn.execute(
-                        """SELECT COUNT(*) FROM jobs j JOIN islands i ON i.id = j.island
-                           WHERE j.state='preparing' AND i.last_status IS NULL"""
-                    ).fetchone()[0]
-                    if cold_preparing > 0:
-                        return "wait", None
-                chosen = cold_idle[0]
-            else:
-                ready_idle = [row["id"] for row in island_rows
-                              if row["last_status"] is not None and inflight.get(row["id"], 0) == 0]
-                if not ready_idle:
-                    return "wait", None
-                if max_island_lead > 0 and len(island_rows) > 1:
-                    min_total = min(totals.get(row["id"], 0) for row in island_rows)
-                    eligible_idle = [
-                        idx for idx in ready_idle
-                        if totals.get(idx, 0) - min_total < max_island_lead
-                    ]
-                    if not eligible_idle:
-                        return "wait", None
-                    chosen = min(eligible_idle, key=lambda idx: (totals.get(idx, 0), idx))
-                else:
-                    chosen = min(ready_idle, key=lambda idx: (totals.get(idx, 0), idx))
-            job = conn.execute(
-                "INSERT INTO jobs(state, island) VALUES ('preparing', ?) RETURNING id", (chosen,)
-            ).fetchone()
-            return "reserved", job[0]
+            chosen = next((order for order in orders if int(order["track_id"]) not in inflight), None)
+            if chosen is None:
+                return "wait", None, None
+
+            track = conn.execute("SELECT * FROM islands WHERE id=?", (chosen["track_id"],)).fetchone()
+            generation = int(track["generation"]) if track is not None else 0
+            job_id = conn.execute(
+                """INSERT INTO jobs(state, island, generation, parent_id, partner_id, reason)
+                   VALUES ('preparing', ?, ?, ?, ?, ?) RETURNING id""",
+                (chosen["track_id"], generation, chosen["parent_id"], chosen["partner_id"], chosen["action"]),
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE work_orders SET state='claimed', job_id=? WHERE id=?",
+                (job_id, chosen["id"]),
+            )
+            claimed_order = conn.execute("SELECT * FROM work_orders WHERE id=?", (chosen["id"],)).fetchone()
+            return "reserved", int(job_id), claimed_order
+
+    def update_track_paradigm(self, track_id: int, paradigm: str) -> None:
+        if not paradigm:
+            return
+        with self.connection(write=True) as conn:
+            conn.execute("UPDATE islands SET paradigm=? WHERE id=?", (paradigm, track_id))
+
+    def retire_track(self, track_id: int, reason: str, *, plan_id: int | None = None) -> None:
+        with self.connection(write=True) as conn:
+            conn.execute("UPDATE islands SET status='retired' WHERE id=?", (track_id,))
+            conn.execute(
+                "UPDATE work_orders SET state='superseded' WHERE state='queued' AND track_id=?",
+                (track_id,),
+            )
+            event(conn, "track_pruned", {"track_id": track_id, "reason": reason, "plan_id": plan_id})
+
+    def pivot_track(self, track_id: int, paradigm: str, *, grace_rounds: int = 2,
+                    plan_id: int | None = None) -> tuple[int, int]:
+        """Cleanly reset a track to baseline under a new paradigm with a grace window."""
+        with self.connection(write=True) as conn:
+            baseline = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()
+            if baseline is None:
+                raise ValueError("Cannot pivot track before baseline is registered")
+            baseline_id = int(baseline["id"])
+            row = conn.execute("SELECT generation FROM islands WHERE id=?", (track_id,)).fetchone()
+            new_gen = int(row["generation"]) + 1
+            conn.execute(
+                """UPDATE islands
+                   SET generation=?, seed_id=?, stagnation=0, last_status='pivot',
+                       status='active', paradigm=?, grace_remaining=?
+                   WHERE id=?""",
+                (new_gen, baseline_id, paradigm, grace_rounds, track_id),
+            )
+            event(
+                conn,
+                "track_pivot",
+                {
+                    "track_id": track_id,
+                    "generation": new_gen,
+                    "seed_id": baseline_id,
+                    "paradigm": paradigm,
+                    "grace_rounds": grace_rounds,
+                    "plan_id": plan_id,
+                },
+            )
+            return new_gen, baseline_id
 
     def enqueue(self, job_id: int, route: dict, solution: str, hypothesis: dict, metadata: dict,
                 smoke_error: str | None) -> None:
@@ -288,15 +506,6 @@ class Store:
         with self.connection() as conn:
             return conn.execute("SELECT * FROM plans ORDER BY id").fetchall()
 
-    def has_reset_since(self, finished_order: int) -> bool:
-        with self.connection() as conn:
-            count = conn.execute(
-                """SELECT COUNT(*) FROM events e JOIN jobs j ON j.id = e.job_id
-                   WHERE e.kind='island_reset' AND j.finished_order > ?""",
-                (finished_order,),
-            ).fetchone()[0]
-            return bool(count)
-
     def global_stagnation(self, direction: Direction) -> int:
         with self.connection() as conn:
             baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()
@@ -318,46 +527,6 @@ class Store:
                         best = metric
                         last_improved = int(row["finished_order"])
             return int(rows[-1]["finished_order"]) - last_improved
-
-    def complementary(self, reference: sqlite3.Row, candidates: list[sqlite3.Row],
-                      compute_residuals: Callable[[np.ndarray], np.ndarray], direction: Direction,
-                      *, min_gain: float = 0.0) -> ComplementMatch | None:
-        if not candidates or not reference["oof_path"]:
-            return None
-
-        def residuals(program: sqlite3.Row) -> np.ndarray:
-            predictions = np.load(self.root / program["oof_path"], allow_pickle=False)
-            residual = compute_residuals(predictions)
-            if residual.ndim != 1 or not residual.size or not np.isfinite(residual).all():
-                raise ValueError(f"Program {program['id']} must have a non-empty finite residual vector")
-            return residual.astype(np.float64, copy=False)
-
-        anchor = residuals(reference)
-        anchor_rmse = float(np.sqrt(np.mean(anchor ** 2)))
-        scored = []
-        for candidate in candidates:
-            if candidate["id"] == reference["id"] or not candidate["oof_path"]:
-                continue
-            residual = residuals(candidate)
-            if residual.shape != anchor.shape:
-                continue
-            diff = anchor - residual
-            denom = float(diff @ diff)
-            if denom <= 0.0:
-                continue
-            weight = float(np.clip(-(residual @ diff) / denom, 0.1, 0.9))
-            blend = weight * anchor + (1.0 - weight) * residual
-            blend_rmse = float(np.sqrt(np.mean(blend ** 2)))
-            cand_rmse = float(np.sqrt(np.mean(residual ** 2)))
-            best_rmse = min(anchor_rmse, cand_rmse)
-            gain = best_rmse - blend_rmse
-            rel_gain = gain / best_rmse if best_rmse > 0.0 else 0.0
-            if gain > 0.0 and rel_gain >= min_gain:
-                scored.append((-gain, direction.sign * candidate["objective"], candidate["id"],
-                               ComplementMatch(candidate, weight, gain)))
-        if not scored:
-            return None
-        return min(scored)[3]
 
 
 def campaign_metadata(conn: sqlite3.Connection) -> dict[str, str]:
@@ -384,32 +553,3 @@ def trim_island_top_k(conn: sqlite3.Connection, island_id: int, generation: int,
     if removed:
         conn.executemany("UPDATE programs SET active=0 WHERE id=?", [(pid,) for pid in removed])
     return removed
-
-
-def reset_weakest(conn: sqlite3.Connection, job_id: int, direction: Direction, *,
-                  clean_restart: bool = False) -> dict | None:
-    islands = conn.execute("SELECT * FROM islands ORDER BY id").fetchall()
-    if len(islands) < 2:
-        return None
-    ranked = sorted([(population(conn, island, direction)[0], island) for island in islands],
-                    key=lambda pair: (direction.sign * pair[0]["objective"], pair[1]["id"]))
-    strongest, source = ranked[0]
-    _, weakest = ranked[-1]
-    generation = weakest["generation"] + 1
-    seed_id = strongest["id"]
-    did_clean_restart = False
-    if clean_restart:
-        baseline = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()
-        if baseline is not None:
-            seed_id = baseline["id"]
-            did_clean_restart = True
-    conn.execute(
-        """UPDATE islands SET generation=generation+1, seed_id=?, stagnation=0,
-        last_status='reset' WHERE id=?""",
-        (seed_id, weakest["id"]),
-    )
-    payload = {"island": weakest["id"], "source_island": source["id"],
-               "seed_id": seed_id, "donor_id": strongest["id"],
-               "generation": generation, "clean_restart": did_clean_restart}
-    event(conn, "island_reset", payload, job_id)
-    return payload

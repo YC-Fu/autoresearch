@@ -1,5 +1,9 @@
 prepared_dir: data/prudential/prepared
 sample_dir: data/prudential/sample
 timeout_s: 300
+soft_runtime_s: 120
 stage1_margin: 0.08
-sampling_temperature: 0.01
+fold_std_weight: 0.15
+overfit_weight: 0.02
+overfit_margin: 0.08
+ensemble_min_gain: 0.0003
