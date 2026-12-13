@@ -17,7 +17,14 @@ from autoresearch.task import CandidateError, load_task
 from scripts.analyze import analyze
 from scripts.final_test import final_test
 from tasks.prudential_life.evaluate import ValidationData, evaluate, qwk, run_candidate, smoke_test
-from tasks.prudential_life.final_test import _fast_qwk_discrete
+from tasks.prudential_life.final_test import (
+    _apply_thresholds,
+    _fast_qwk_discrete,
+    _fit_thresholds,
+    _prep_sorted_prefix,
+    _qwk_from_prefix,
+    _select_qwk_ensemble,
+)
 from tasks.prudential_life.prepare_data import FEATURE_COLUMNS, TARGET, prepare
 
 
@@ -41,6 +48,52 @@ def test_qwk_and_fast_qwk_equivalence():
     assert qwk(np.array([8, 8, 8]), np.array([1.0, 1.0, 1.0])) == 0.0
     with pytest.raises(ValueError, match="at least one"):
         qwk(np.array([]), np.array([]))
+
+    # Prefix-sum QWK must match qwk() identically, including exact boundary ties.
+    tied_preds = np.round(y_pred_cont * 2.0) / 2.0
+    thresholds = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], dtype=np.float64)
+    sp, cum, hist_t, n = _prep_sorted_prefix(tied_preds, y_true - 1)
+    assert _qwk_from_prefix(sp, cum, hist_t, n, thresholds) == pytest.approx(
+        qwk(y_true, _apply_thresholds(tied_preds, thresholds)), abs=1e-12
+    )
+    fitted_th, fitted_score = _fit_thresholds(y_pred_cont, y_true)
+    assert fitted_score == pytest.approx(qwk(y_true, _apply_thresholds(y_pred_cont, fitted_th)), abs=1e-12)
+    assert fitted_score >= score - 1e-12
+
+
+def test_qwk_ensemble_selector_ignores_low_mse_weak_model():
+    rng = np.random.default_rng(7)
+    n = 15000
+    n_folds = 5
+    latent = rng.normal(0.0, 1.0, size=n)
+    y_cont = np.clip(5.2 + 2.1 * latent + rng.normal(0.0, 1.3, size=n), 1.0, 8.0)
+    y_true = np.clip(np.rint(y_cont), 1, 8).astype(np.int64)
+    fold_ids = np.arange(n, dtype=np.int64) % n_folds
+    mean_y = float(np.mean(y_true))
+
+    # Two strong complementary QWK-calibrated models (slightly inflated spread -> higher MSE, high QWK).
+    m0 = np.clip(mean_y + 2.4 * latent + rng.normal(0.0, 0.7, size=n), 1.0, 8.0)
+    m1 = np.clip(mean_y + 2.4 * latent + rng.normal(0.0, 0.7, size=n), 1.0, 8.0)
+    # Weak under-dispersed model shrunk toward mean_y: attracts ~15% MSE weight, hurts QWK.
+    m_weak = np.clip(mean_y + 0.35 * (0.5 * (m0 + m1) - mean_y) + rng.normal(0.0, 1.2, size=n), 1.0, 8.0)
+
+    oof_matrix = np.column_stack([m0, m1, m_weak])
+    keep_idx, weights, ens_qwk, _, single_scores, _, best_single = _select_qwk_ensemble(
+        oof_matrix, y_true, fold_ids, n_folds, min_weight=0.05,
+    )
+    assert single_scores[2] < min(single_scores[0], single_scores[1]) - 0.35
+    assert set(keep_idx) == {0, 1}
+    assert all(w >= 0.05 for w in weights)
+    assert pytest.approx(float(weights.sum()), abs=1e-9) == 1.0
+    assert ens_qwk > best_single + 0.01
+
+    # Single-candidate edge case returns weight 1.0 cleanly.
+    s_keep, s_weights, s_qwk, _, _, _, s_best = _select_qwk_ensemble(
+        m0[:, None], y_true, fold_ids, n_folds, min_weight=0.05,
+    )
+    assert s_keep == [0]
+    assert s_weights.tolist() == [1.0]
+    assert s_qwk >= s_best - 1e-12
 
 
 def test_prudential_task_and_model_profiles():
