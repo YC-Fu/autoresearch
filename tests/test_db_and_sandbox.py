@@ -140,6 +140,26 @@ def test_island_top_k_admission_and_late_rescue(tmp_path):
         assert weak_row["accepted"] == 0
         assert json.loads(weak_row["result"])["disposition"] == "stale_generation"
 
+        # Donor reset with last_status='reset': late rescue preserves 'reset' until a current-gen job runs.
+        conn.execute("UPDATE islands SET generation=2, seed_id=4, stagnation=0, last_status='reset' WHERE id=0")
+    run_job(0, 1, 4, 0.39)
+    with store.connection() as conn:
+        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert population(conn, isl0, Direction.MINIMIZE)[0]["primary_metric"] == 0.39
+        assert isl0["last_status"] == "reset"
+
+        # Clean restart (seed_id=baseline): stale old-gen jobs beating baseline must NOT hijack new gen or clear 'reset'.
+        conn.execute("UPDATE islands SET generation=3, seed_id=1, stagnation=0, last_status='reset' WHERE id=0")
+    stale_after_clean = run_job(0, 2, 4, 0.42)
+    with store.connection() as conn:
+        isl0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert [p["id"] for p in population(conn, isl0, Direction.MINIMIZE)] == [1]
+        assert isl0["last_status"] == "reset"
+        assert isl0["stagnation"] == 0
+        stale_row = conn.execute("SELECT accepted, result FROM jobs WHERE id=?", (stale_after_clean,)).fetchone()
+        assert stale_row["accepted"] == 0
+        assert json.loads(stale_row["result"])["disposition"] == "stale_generation"
+
 
 def test_cold_start_island_reservation_prevents_duplicates(tmp_path):
     store = Store(tmp_path / "state.db")

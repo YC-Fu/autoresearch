@@ -24,6 +24,11 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
         complete = status == "evaluated"
         delta = result["primary_metric"] - parent["primary_metric"] if complete else None
         current = island["generation"] == job["generation"]
+        clean_restarted = (
+            not current
+            and baseline is not None
+            and island["seed_id"] == baseline["id"]
+        )
 
         pop = population(conn, island, direction)
         prev_best = pop[0]
@@ -43,8 +48,11 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
                     accepted = beats_parent or beats_baseline
                 else:
                     accepted = beats_parent or improves_best
+            elif clean_restarted:
+                # A clean restart intentionally abandons the old generation's lineage.
+                accepted = False
             else:
-                # Never discard a strong late-finishing candidate after a concurrent reset.
+                # Donor reset: never discard a late-finishing candidate that beats the donor/new best.
                 accepted = improves_best
         else:
             accepted = False
@@ -83,11 +91,12 @@ def record_result(store: Store, job, result: dict, search: SearchConfig, directi
         event(conn, "evaluation", {"status": status, "disposition": result["disposition"], "order": completed}, job_id)
         if current or accepted:
             next_stagnation = 0 if improves_best else island["stagnation"] + 1
-            next_last_status = (
-                None
-                if (not active_non_seed and not accepted and status in {"smoke_failed", "evaluation_failed"})
-                else status
-            )
+            if not current and island["last_status"] == "reset":
+                next_last_status = "reset"
+            elif not active_non_seed and not accepted and status in {"smoke_failed", "evaluation_failed"}:
+                next_last_status = None
+            else:
+                next_last_status = status
             conn.execute("UPDATE islands SET stagnation=?, last_status=? WHERE id=?",
                          (next_stagnation, next_last_status, job["island"]))
         reset_info = None
