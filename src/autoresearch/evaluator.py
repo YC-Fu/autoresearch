@@ -40,8 +40,8 @@ def evaluate_ensemble_admission(
         if island["generation"] != job["generation"]:
             return None
         pop = population(conn, island, direction)
-        prev_best = pop[0]
         active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
+        track_best = active_non_seed[0] if active_non_seed else pop[0]
         winner_row = conn.execute(
             f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
         ).fetchone()
@@ -50,28 +50,27 @@ def evaluate_ensemble_admission(
 
     cand_obj = objective(result, search, direction)
     grace = int(island["grace_remaining"] or 0)
-    beats_baseline_obj = is_better(cand_obj, float(baseline["objective"]), direction)
-    beats_parent = is_better(cand_obj, float(parent["objective"]), direction)
-    improves_best = is_better(cand_obj, float(prev_best["objective"]), direction)
-    # Skip expensive OOF ensemble scoring when Path 1 or Path 2 will already accept.
-    if grace > 0 and (not active_non_seed or beats_parent) and beats_baseline_obj:
-        return None
-    if (not active_non_seed and (beats_parent or beats_baseline_obj)) or improves_best:
-        return None
-    if beats_parent and (
-        len(active_non_seed) < search.island_top_k
-        or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
-    ):
-        return None
-
-    # Scale-free sanity guard: candidate must beat baseline and stay within 15% of global improvement span.
     cand_metric = float(result["primary_metric"])
     base_metric = float(baseline["primary_metric"])
     best_metric = float(winner_row["primary_metric"])
-    if not is_better(cand_metric, base_metric, direction):
+    beats_baseline_obj = is_better(cand_obj, float(baseline["objective"]), direction)
+    beats_parent = is_better(cand_obj, float(parent["objective"]), direction)
+    improves_best = is_better(cand_obj, float(track_best["objective"]), direction)
+    within_grace_floor = signed_improvement(cand_metric, base_metric, direction) >= -search.stage1_margin
+    enters_top_k = beats_parent and (
+        len(active_non_seed) < search.island_top_k
+        or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
+    )
+    # Skip expensive OOF ensemble scoring when Path 1 or Path 2 will already accept.
+    if grace > 0 and (not active_non_seed or beats_parent) and within_grace_floor:
         return None
-    span = max(abs(best_metric - base_metric), 1e-6)
-    if abs(cand_metric - best_metric) > 0.15 * span:
+    if not active_non_seed and (beats_parent or beats_baseline_obj):
+        return None
+    if active_non_seed and (improves_best or enters_top_k):
+        return None
+
+    # Loose sanity floor: skip only catastrophically weak candidates before running true task-native OOF ensemble check.
+    if signed_improvement(cand_metric, best_metric, direction) < -search.stage1_margin:
         return None
 
     oof_path = store.root / "evaluations" / str(job["id"]) / "oof_preds.npy"
@@ -79,15 +78,21 @@ def evaluate_ensemble_admission(
         return None
     cand_oof = np.load(oof_path, allow_pickle=False).astype(np.float64, copy=False)
 
-    champions = store.current_track_champions(active_only=True)
+    champions = list(store.current_track_champions(active_only=True))
+    winner_prog = store.winner()
+    if all(int(row["id"]) != int(winner_prog["id"]) for row in champions):
+        champions.insert(0, winner_prog)
     before_cands = []
+    seen_ids: set[int] = set()
     for row in champions:
-        if not row["oof_path"]:
+        pid = int(row["id"])
+        if pid in seen_ids or not row["oof_path"]:
             continue
         p = store.root / row["oof_path"]
         if p.is_file():
+            seen_ids.add(pid)
             before_cands.append({
-                "program_id": int(row["id"]),
+                "program_id": pid,
                 "oof": np.load(p, allow_pickle=False).astype(np.float64, copy=False),
                 "primary_metric": float(row["primary_metric"]),
             })
@@ -125,15 +130,25 @@ def record_result(
         current = island["generation"] == job["generation"]
 
         pop = population(conn, island, direction)
-        prev_best = pop[0]
         active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
+        track_best = active_non_seed[0] if active_non_seed else pop[0]
         grace = int(island["grace_remaining"] or 0)
 
         cand_obj = objective(result, search, direction) if complete else None
-        improves_best = complete and is_better(cand_obj, float(prev_best["objective"]), direction)
+        improves_best = complete and is_better(cand_obj, float(track_best["objective"]), direction)
         beats_parent = complete and is_better(cand_obj, float(parent["objective"]), direction)
         beats_baseline = (
             complete and baseline is not None and is_better(cand_obj, float(baseline["objective"]), direction)
+        )
+        within_grace_floor = (
+            complete
+            and baseline is not None
+            and signed_improvement(float(result["primary_metric"]), float(baseline["primary_metric"]), direction)
+            >= -search.stage1_margin
+        )
+        enters_top_k = complete and beats_parent and (
+            len(active_non_seed) < search.island_top_k
+            or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
         )
 
         disposition = "revert"
@@ -142,24 +157,21 @@ def record_result(
             if not current:
                 accepted = False
                 disposition = "stale_generation"
-            elif grace > 0 and (not active_non_seed or beats_parent) and beats_baseline:
-                # Path 1: Grace-window seed / follow-up after a clean paradigm pivot.
+            elif grace > 0 and (not active_non_seed or beats_parent) and within_grace_floor:
+                # Path 1: Grace-window seed / follow-up after initial paradigm launch or clean pivot.
                 accepted = True
-                disposition = "keep_grace"
-            elif not active_non_seed:
-                accepted = beats_parent or beats_baseline
-                disposition = "keep" if accepted else "revert"
-            elif improves_best:
-                # Path 2: Standalone track objective improvement.
+                disposition = (
+                    "keep"
+                    if (job["generation"] == 0 and (beats_parent or beats_baseline))
+                    else "keep_grace"
+                )
+            elif not active_non_seed and (beats_parent or beats_baseline):
                 accepted = True
                 disposition = "keep"
-            elif beats_parent:
-                enters_top_k = (
-                    len(active_non_seed) < search.island_top_k
-                    or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
-                )
-                accepted = enters_top_k
-                disposition = "keep" if accepted else "revert"
+            elif active_non_seed and (improves_best or enters_top_k):
+                # Path 2: Standalone track objective improvement or Top-K admission.
+                accepted = True
+                disposition = "keep"
             elif ensemble_admission_gain is not None and ensemble_admission_gain >= search.ensemble_min_gain:
                 # Path 3: Scale-free task-native OOF ensemble utility admission.
                 accepted = True

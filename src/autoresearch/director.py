@@ -24,10 +24,10 @@ DIRECTOR_SYSTEM_PROMPT = """You are the Portfolio Director of an autonomous ML r
 You control the entire portfolio across active tracks. Your job is to maximize the FINAL ENSEMBLE OOF score (and single-model quality) on the task's true evaluation metric within the remaining budget.
 
 Available actions in `work_orders`:
-- `seed`: Opening Phase-1 build from baseline with a distinct model paradigm (`paradigm` required).
+- `seed`: Opening Phase-1 build from baseline with a distinct, genuine standalone model paradigm (`paradigm` required; gets a 2-round grace window so it does NOT need to beat baseline on round 1 or wrap baseline P1).
 - `deepen`: Focused single-hypothesis improvement on a track's current champion (`parent_id`).
 - `transfer`: Asymmetric cross-track transfer — graft a specific feature, preprocessing step, loss, or post-processing idea from `partner_id` (often the global leader) into `track_id`'s `parent_id` WITHOUT replacing `track_id`'s model family.
-- `pivot`: Clean restart of a stagnant / 0%-weight / redundant track back to baseline under a brand-new orthogonal `paradigm` (gets a 2-round grace window to establish a working seed). Only use when `remaining >= 5` and `grace_remaining == 0`.
+- `pivot`: Clean restart of a stagnant / 0%-weight / redundant track back to baseline under a brand-new orthogonal standalone `paradigm` (gets a 2-round grace window to establish and tune the new paradigm without wrapping P1). Only use when `remaining >= 5` and `grace_remaining == 0`.
 - `ensemble_polish`: Phase-3 targeted iteration to fix the current ensemble's worst high-volume residual slices or add orthogonal ensemble diversity.
 
 You may also list redundant dead tracks in `prune_tracks` (respecting the active-track diversity floor) to concentrate remaining budget on higher-ROI tracks.
@@ -488,13 +488,22 @@ def build_director_prompt(
             )
 
     if snapshot["phase"] == "phase1_opening":
+        base_code = _full_code(store.root / baseline["solution_path"], max_chars=8_000) if baseline is not None else ""
         parts.extend([
+            "",
+            "## Baseline Solution Source (P1)",
+            "```python",
+            base_code,
+            "```",
             "",
             "## Phase-1 Opening Tournament Instructions",
             f"Issue exactly {batch_size} `seed` work orders (one per track in {snapshot['available_tracks']}) "
-            f"starting from baseline P{baseline['id']}. Assign genuinely orthogonal model families / representations "
-            "across tracks (e.g., distinct GBDT paradigms, neural/MLP/ResNet or linear/ridge/splines, target-encoding "
-            "or domain-specific structural models) so the portfolio starts with maximum ensemble diversity.",
+            f"starting from baseline P{baseline['id']}. Assign genuinely orthogonal, well-engineered standalone "
+            "model families / representations across tracks (e.g., strong distinct GBDT paradigms such as LightGBM / "
+            "XGBoost with task-aligned objectives like ordinal/quantile/Huber, neural/MLP/ResNet or linear/ridge/splines, "
+            "or domain-specific structural models) so the portfolio starts with maximum ensemble diversity. "
+            "Each track starts with a 2-round grace window, so seeds do NOT need to wrap P1 or beat baseline on round 1 — "
+            "build clean standalone foundations that can be deepened in Phase 2.",
         ])
     else:
         ens: EnsembleResult | None = snapshot["ensemble"]
@@ -1255,10 +1264,12 @@ def render_round_brief(
     ]
     if ablation.enable_planning and paradigm:
         parts.append(f"- Track paradigm: {paradigm}")
-    if route.reason == "pivot" or grace_remaining > 0:
+    if route.reason in {"seed", "pivot"} or grace_remaining > 0:
         parts.append(
             f"- Grace window active ({max(grace_remaining, 1)} round(s) remaining): "
-            "establish a clean, working orthogonal model that beats baseline and stays fast."
+            "build a genuine, clean standalone implementation of this track's paradigm "
+            "(do NOT wrap or blend with baseline P1 just to clear baseline on round 1; "
+            "a valid paradigm seed within the non-catastrophic floor is kept and deepened next)."
         )
     parts.extend(["", "**Directive:**", goal])
 

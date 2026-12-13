@@ -129,6 +129,49 @@ def test_pivot_grace_window_3path_acceptance_and_archive_pool(tmp_path):
     pool_metrics = [round(p["primary_metric"], 2) for p in pool]
     assert 0.45 in pool_metrics and 0.51 in pool_metrics and 0.47 in pool_metrics
 
+    # Strong-baseline grace test (MAXIMIZE, e.g. Prudential baseline 0.655):
+    # A clean new paradigm seed (0.635) below baseline but within stage1_margin (0.08) is kept via keep_grace,
+    # then a follow-up deepen (0.648 > 0.635) improves the track's own champion (not shadowed by P1) -> keep!
+    # A catastrophic seed (0.50 < 0.655 - 0.08) is still rejected!
+    store2 = Store(tmp_path / "state2.db")
+    store2.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    store2.register_baseline({"primary_metric": 0.655, "mean_metric": 0.655, "fold_std": 0.005}, 0.654, 2)
+    search2 = SearchConfig(islands=2, stage1_margin=0.08, island_top_k=3, ensemble_min_gain=0.0003)
+
+    def run_max_job(track_id, parent_id, score, *, action="seed"):
+        store2.enqueue_work_orders(None, [
+            {"action": action, "track_id": track_id, "parent_id": parent_id, "goal": f"goal {score}"},
+        ])
+        state, jid, _ = store2.claim_work_order_and_reserve(50, 50)
+        assert state == "reserved"
+        with store2.connection() as conn:
+            gen = conn.execute("SELECT generation FROM islands WHERE id=?", (track_id,)).fetchone()[0]
+        route = {"island": track_id, "generation": gen, "parent_id": parent_id,
+                 "partner_id": None, "tier": "main", "reason": action}
+        hyp = {"hypothesis": f"h{score}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
+        meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
+        store2.enqueue(jid, route, f"s{jid}.py", hyp, meta, None)
+        job = store2.claim()
+        res = {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.005}
+        return jid, record_result(store2, job, res, search2, Direction.MAXIMIZE)
+
+    j_seed, r_seed = run_max_job(0, 1, 0.635, action="seed")
+    assert r_seed["accepted"] is True and r_seed["disposition"] == "keep_grace"
+    with store2.connection() as conn:
+        p_seed = conn.execute("SELECT id FROM programs WHERE job_id=?", (j_seed,)).fetchone()[0]
+    j_deep, r_deep = run_max_job(0, p_seed, 0.648, action="deepen")
+    assert r_deep["accepted"] is True and r_deep["disposition"] == "keep"
+    with store2.connection() as conn:
+        p_deep = conn.execute("SELECT id FROM programs WHERE job_id=?", (j_deep,)).fetchone()[0]
+        tr0_after = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
+        assert tr0_after["grace_remaining"] == 0 and tr0_after["stagnation"] == 0
+    # After grace expires, continuing to beat the track's own champion (0.652 > 0.648) is still accepted via Path 2!
+    _, r_deep2 = run_max_job(0, p_deep, 0.652, action="deepen")
+    assert r_deep2["accepted"] is True and r_deep2["disposition"] == "keep"
+    # Catastrophic seed below baseline - stage1_margin (0.50 < 0.575) is reverted!
+    _, r_cat = run_max_job(1, 1, 0.50, action="seed")
+    assert r_cat["accepted"] is False and r_cat["disposition"] == "revert"
+
 
 def test_evaluate_ensemble_admission_with_real_taxi_task(tmp_path, prepared):
     from tasks.pkdd15_taxi.evaluate import ValidationData, rmsle

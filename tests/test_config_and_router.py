@@ -408,7 +408,7 @@ def test_director_guardrails_prune_pivot_transfer_and_topup(tmp_path):
                            VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
                         (jid, tid, f"p{tid}.py", f"oof{tid}.npy", metric, metric, metric),
                     )
-            conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (tid,))
+            conn.execute("UPDATE islands SET last_status='evaluated', grace_remaining=0 WHERE id=?", (tid,))
 
     cfg = Config(
         task="pkdd15_taxi",
@@ -536,7 +536,7 @@ def test_director_prompt_full_code_ensemble_and_tiny_slice_filter(tmp_path):
                    VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
                 (jid, tid, sol, diag, m, m, m),
             )
-            conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (tid,))
+            conn.execute("UPDATE islands SET last_status='evaluated', grace_remaining=0 WHERE id=?", (tid,))
 
     cfg = Config(
         task="pkdd15_taxi",

@@ -167,7 +167,7 @@ class Store:
                  scores["primary_metric"], scores["mean_metric"], scores["fold_std"], objective),
             ).fetchone()[0]
             conn.executemany(
-                "INSERT INTO islands(id, seed_id, status, paradigm, grace_remaining) VALUES (?, ?, 'active', '', 0)",
+                "INSERT INTO islands(id, seed_id, status, paradigm, grace_remaining) VALUES (?, ?, 'active', '', 2)",
                 [(island, baseline) for island in range(islands)],
             )
             event(conn, "baseline", {"program_id": baseline, "primary_metric": scores["primary_metric"]})
@@ -328,7 +328,13 @@ class Store:
             selected_oofs.append(oof)
             lineage_counts[lineage] = lineage_counts.get(lineage, 0) + 1
 
-        return selected if selected else [self.winner()]
+        if not selected:
+            return [self.winner()]
+        winner = self.winner()
+        if int(winner["id"]) not in selected_ids and get_oof(winner) is not None:
+            selected.insert(0, winner)
+            selected = selected[:max_pool]
+        return selected
 
     def enqueue_work_orders(self, plan_id: int | None, orders: list[dict], *,
                             replace_queued: bool = True) -> list[int]:
