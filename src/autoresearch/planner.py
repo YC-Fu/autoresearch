@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 
 import numpy as np
+from scipy.optimize import minimize
 
 from autoresearch.agent_adapter import AgentAdapter
 from autoresearch.config import Config
@@ -43,8 +44,9 @@ Rules:
 - Assign distinct, competitive modeling paradigms across islands so final cross-island ensembling gains genuine diversity; do NOT allocate an entire island to a weak toy family (e.g., plain linear Ridge when tree, neural, or retrieval models dominate) solely for nominal diversity.
 - On initial planning, require every island to launch a full-strength, properly regularized baseline using the single-core fold budget effectively (e.g., early stopping or adequate capacity), not a tiny underfitted prototype.
 - Ground every hypothesis in concrete columns, slices, losses, or regularization strategies from the task description and champion code.
+- Check foundational data and training bottlenecks early: inspect target/input hygiene (corrupt or extreme outliers, censoring, systematic bias/calibration), full training-corpus coverage vs unnecessary subsampling, and alignment between the training loss/target formulation and the evaluation metric.
 - Never prescribe vague advice like 'tune hyperparameters' or 'do feature engineering'.
-- On replanning, inspect champion code excerpts, pairwise OOF correlations, duration_s, overfit_gap, and fold_std: flag redundant islands (e.g., OOF correlation > 0.98), missing high-leverage features already proven on another island, or bloated/overfitting code, and prescribe concrete transfers, simplifications, or structural pivots.
+- On replanning, inspect champion code excerpts, cross-island slice gaps, current ensemble weights, pairwise OOF correlations, duration_s, overfit_gap, fold_std, and solution_lines: flag redundant islands (e.g., OOF correlation > 0.98) or low-weight islands in the current ensemble, identify high-leverage preprocessing/representations proven on another island that can close an island's worst slice gaps, and flag bloated or overfitting code for pruning before adding more components.
 - Cover every island ID from 0 to islands - 1.
 """
 
@@ -147,6 +149,142 @@ def _code_excerpt(path: Path | None, *, head: int = 1500, tail: int = 800) -> st
     return text[:head].rstrip() + "\n# ... [middle omitted] ...\n" + text[-tail:].lstrip()
 
 
+def extract_slice_metric(entry: object, metric_name: str, direction: Direction) -> tuple[str, float, Direction] | None:
+    if not isinstance(entry, dict):
+        return None
+    primary_key = metric_name.strip().lower()
+    candidates: list[tuple[str, Direction]] = [(primary_key, direction)]
+    for aux_key in ("mae", "rmse"):
+        if aux_key != primary_key:
+            candidates.append((aux_key, Direction.MINIMIZE))
+    for key, metric_dir in candidates:
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val):
+            return key, float(val), metric_dir
+    return None
+
+
+def _slice_comparison(
+    island_summaries: list[dict[str, object]],
+    metric_name: str,
+    direction: Direction,
+) -> list[dict[str, object]]:
+    per_slice: dict[tuple[str, str], list[tuple[int, str, float, Direction]]] = {}
+    for entry in island_summaries:
+        slices = entry.get("slices")
+        if not isinstance(slices, dict):
+            continue
+        island_id = int(entry["island"])
+        for group, buckets in slices.items():
+            if not isinstance(buckets, dict):
+                continue
+            for bucket, stats in buckets.items():
+                extracted = extract_slice_metric(stats, metric_name, direction)
+                if extracted is None:
+                    continue
+                key, value, metric_dir = extracted
+                per_slice.setdefault((str(group), str(bucket)), []).append((island_id, key, value, metric_dir))
+
+    primary_key = metric_name.strip().lower()
+    primary_rows: list[tuple[float, dict[str, object]]] = []
+    aux_rows: list[tuple[float, dict[str, object]]] = []
+    for (group, bucket), items in per_slice.items():
+        if len(items) < 2:
+            continue
+        metric_key = items[0][1]
+        metric_dir = items[0][3]
+        compatible = [(isl, val) for isl, key, val, _ in items if key == metric_key]
+        if len(compatible) < 2:
+            continue
+        best_isl, best_val = min(compatible, key=lambda pair: (metric_dir.sign * pair[1], pair[0]))
+        worst_isl, worst_val = max(compatible, key=lambda pair: (metric_dir.sign * pair[1], pair[0]))
+        spread = float(metric_dir.sign * (worst_val - best_val))
+        if spread <= 1e-4:
+            continue
+        row: dict[str, object] = {
+            "slice": f"{group}/{bucket}",
+            "metric": metric_key,
+            "best_island": best_isl,
+            "spread": round(spread, 5),
+            "by_island": {str(isl): round(val, 5) for isl, val in sorted(compatible)},
+        }
+        if metric_key == primary_key:
+            primary_rows.append((spread, row))
+        else:
+            aux_rows.append((spread, row))
+
+    primary_rows.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
+    aux_rows.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
+    return [row for _, row in primary_rows[:8]] + [row for _, row in aux_rows[:4]]
+
+
+def _current_ensemble_summary(
+    store: Store,
+    champions: list[tuple[int, sqlite3.Row]],
+    task: Task,
+    data: object | None,
+) -> dict[str, object] | None:
+    if data is None:
+        return None
+    island_ids: list[int] = []
+    cols: list[np.ndarray] = []
+    for island_id, champ in champions:
+        if champ["job_id"] is None or not champ["oof_path"]:
+            continue
+        oof_file = store.root / champ["oof_path"]
+        if not oof_file.is_file():
+            continue
+        try:
+            preds = np.load(oof_file, allow_pickle=False)
+            residual = np.asarray(task.compute_residuals(data, preds), dtype=np.float64)
+        except Exception:
+            continue
+        if residual.ndim != 1 or not residual.size or not np.isfinite(residual).all():
+            continue
+        if cols and residual.shape != cols[0].shape:
+            continue
+        island_ids.append(island_id)
+        cols.append(residual)
+    if len(cols) < 2:
+        return None
+
+    res_matrix = np.column_stack(cols)
+    n_models = res_matrix.shape[1]
+    init = np.full(n_models, 1.0 / n_models, dtype=np.float64)
+
+    def loss_and_grad(weights: np.ndarray) -> tuple[float, np.ndarray]:
+        blended = res_matrix @ weights
+        loss = float(np.mean(blended ** 2))
+        grad = (2.0 / len(blended)) * (res_matrix.T @ blended)
+        return loss, grad
+
+    opt = minimize(
+        loss_and_grad,
+        init,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * n_models,
+        constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
+        options={"ftol": 1e-12, "maxiter": 200},
+    )
+    weights = np.clip(opt.x if opt.success else init, 0.0, 1.0)
+    total = float(weights.sum())
+    weights = weights / total if total > 0.0 else init
+
+    single_rmses = [float(np.sqrt(np.mean(col ** 2))) for col in cols]
+    best_single = min(single_rmses)
+    blend_rmse = float(np.sqrt(np.mean((res_matrix @ weights) ** 2)))
+    return {
+        "weights_by_island": {str(isl): round(float(w), 4) for isl, w in zip(island_ids, weights, strict=True)},
+        "single_residual_rmse_by_island": {
+            str(isl): round(rmse, 5) for isl, rmse in zip(island_ids, single_rmses, strict=True)
+        },
+        "best_single_residual_rmse": round(best_single, 5),
+        "ensemble_residual_rmse": round(blend_rmse, 5),
+        "ensemble_gain": round(best_single - blend_rmse, 5),
+    }
+
+
 def _pairwise_oof_correlations(store: Store, champions: list[tuple[int, sqlite3.Row]]) -> list[dict]:
     vectors: list[tuple[int, np.ndarray]] = []
     for island_id, champ in champions:
@@ -174,7 +312,8 @@ def _pairwise_oof_correlations(store: Store, champions: list[tuple[int, sqlite3.
     return pairs
 
 
-def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str) -> str:
+def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str,
+                      data: object | None = None) -> str:
     direction = task.direction
     program_md = task.program_md_path.read_text(encoding="utf-8")
     if len(program_md) > 7000:
@@ -301,6 +440,8 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str)
                         ])
 
             oof_correlations = _pairwise_oof_correlations(store, champions)
+            slice_comparison = _slice_comparison(island_summaries, task.metric_name, direction)
+            ensemble_summary = _current_ensemble_summary(store, champions, task, data)
             recent_beliefs = [
                 {
                     "job_id": row["job_id"],
@@ -322,6 +463,18 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str)
                 "## Current island states",
                 json.dumps(island_summaries, ensure_ascii=False),
             ])
+            if slice_comparison:
+                lines.extend([
+                    "",
+                    "## Cross-island slice comparison (largest spreads)",
+                    json.dumps(slice_comparison, ensure_ascii=False),
+                ])
+            if ensemble_summary is not None:
+                lines.extend([
+                    "",
+                    "## Current cross-island residual ensemble",
+                    json.dumps(ensemble_summary, ensure_ascii=False),
+                ])
             if oof_correlations:
                 lines.extend([
                     "",
@@ -358,15 +511,17 @@ def replan_trigger(store: Store, config: Config, direction: Direction) -> str | 
         return "stagnation"
     if store.global_stagnation(direction) >= 2 * search.islands:
         return "global_stagnation"
+    if completed - last_completed >= search.milestone_replan_every:
+        return "milestone"
     return None
 
 
 def run_planning(store: Store, config: Config, adapter: AgentAdapter, task: Task, *,
-                 trigger: str) -> dict | None:
+                 trigger: str, data: object | None = None) -> dict | None:
     model = config.planner_model
     tier = config.planner_tier
     completed = store.completed()
-    prompt = build_plan_prompt(store, config, task, trigger=trigger)
+    prompt = build_plan_prompt(store, config, task, trigger=trigger, data=data)
     plan_seq = len(store.plans()) + 1
     trace_dir = store.root / "plans" / f"{plan_seq}_{trigger}"
     emit(store.root, f"PLAN #{plan_seq} {trigger} ({tier}/{model.model_id}) planning...")
@@ -406,14 +561,14 @@ def run_planning(store: Store, config: Config, adapter: AgentAdapter, task: Task
 
 
 def maybe_replan(store: Store, config: Config, adapter: AgentAdapter, task: Task,
-                 plan_lock: Lock) -> dict | None:
+                 plan_lock: Lock, *, data: object | None = None) -> dict | None:
     if not config.ablation.enable_planning:
         return None
     with plan_lock:
         trigger = replan_trigger(store, config, task.direction)
         if trigger is None:
             return None
-        return run_planning(store, config, adapter, task, trigger=trigger)
+        return run_planning(store, config, adapter, task, trigger=trigger, data=data)
 
 
 def island_plan_for(plan_row: sqlite3.Row | None, island_id: int) -> dict | None:

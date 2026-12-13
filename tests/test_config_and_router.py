@@ -23,9 +23,11 @@ from autoresearch.evaluator import build_stage1_pruner
 from autoresearch.main import build_parser, config_from_args
 from autoresearch.manifest import validate_extension
 from autoresearch.metrics import Direction
-from autoresearch.planner import build_plan_prompt, parse_plan_json, replan_trigger
+from autoresearch.planner import _slice_comparison, build_plan_prompt, parse_plan_json, replan_trigger
 from autoresearch.router import (
     Route,
+    _partner_slice_gaps,
+    _select_parent,
     accepts,
     choose_route,
     model_route,
@@ -272,11 +274,15 @@ def test_config_models_tasks_and_orthogonal_cli(tmp_path):
     with pytest.raises(ValueError, match="island_top_k"):
         SearchConfig(island_top_k=0)
     assert SearchConfig().stagnation_threshold == 4
+    assert SearchConfig().crossover_cooldown == 2
     assert SearchConfig(islands=1, num_agents=4, num_evaluators=2).max_pending_jobs == 1
     assert SearchConfig(islands=4, num_agents=4, num_evaluators=2).max_pending_jobs == 5
     assert SearchConfig(max_evaluations=50).replan_cooldown == 10
     assert SearchConfig(max_evaluations=100).replan_cooldown == 20
     assert SearchConfig(max_evaluations=10).replan_cooldown == 8
+    assert SearchConfig(islands=3, max_evaluations=30).milestone_replan_every == 9
+    assert SearchConfig(islands=4, max_evaluations=30).milestone_replan_every == 12
+    assert SearchConfig(islands=2, max_evaluations=50).milestone_replan_every == 10
     assert ExecutionConfig(timeout_s=60).smoke_timeout_s == 30
     assert ExecutionConfig(timeout_s=300).smoke_timeout_s == 75
     assert ExecutionConfig(timeout_s=1200).smoke_timeout_s == 120
@@ -467,6 +473,51 @@ def test_parse_plan_json_and_replan_triggers(tmp_path):
                       ablation=AblationConfig(enable_planning=False))
     assert replan_trigger(store, no_plan, Direction.MINIMIZE) is None
 
+    # Milestone replanning wakes the planner periodically even during winning streaks (0 stagnation, no reset).
+    store_m = Store(tmp_path / "milestone.db")
+    store_m.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    store_m.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+    store_m.record_plan(
+        trigger="initial", at_completed=0, tier="flash", model_id="m", status="ok",
+        plan=parsed, error=None, input_tokens=10, output_tokens=10, cost_usd=0.0, simulated=True,
+    )
+    cfg_m = Config(
+        task="pkdd15_taxi",
+        models=ModelsConfig(flash=load_model_spec("gpt62_sol_high"), pro=None),
+        search=SearchConfig(islands=3, max_evaluations=30, stagnation_threshold=4),
+        ablation=AblationConfig(),
+        execution=ExecutionConfig(),
+    )
+    with store_m.connection(write=True) as conn:
+        for idx in range(1, 9):
+            jid = conn.execute(
+                "INSERT INTO jobs(state, island, status, accepted, finished_order) VALUES ('done', ?, 'evaluated', 1, ?) RETURNING id",
+                (idx % 3, idx),
+            ).fetchone()[0]
+            metric = 0.55 - 0.01 * idx
+            conn.execute(
+                """INSERT INTO programs(job_id, island, generation, solution_path, primary_metric,
+                   mean_metric, fold_std, objective, accepted, active)
+                   VALUES (?, ?, 0, 's.py', ?, ?, 0.0, ?, 1, 1)""",
+                (jid, idx % 3, metric, metric, metric),
+            )
+    # At completed=8, cooldown (8) is met, but milestone_replan_every=9 is not yet reached and stagnation=0.
+    assert replan_trigger(store_m, cfg_m, Direction.MINIMIZE) is None
+    with store_m.connection(write=True) as conn:
+        jid = conn.execute(
+            "INSERT INTO jobs(state, island, status, accepted, finished_order) VALUES ('done', 0, 'evaluated', 1, 9) RETURNING id"
+        ).fetchone()[0]
+        conn.execute(
+            """INSERT INTO programs(job_id, island, generation, solution_path, primary_metric,
+               mean_metric, fold_std, objective, accepted, active)
+               VALUES (?, 0, 0, 's.py', 0.45, 0.45, 0.0, 0.45, 1, 1)""",
+            (jid,),
+        )
+    assert replan_trigger(store_m, cfg_m, Direction.MINIMIZE) == "milestone"
+    # Tail guard still suppresses milestone replans when remaining < 4.
+    near_end_m = replace(cfg_m, search=replace(cfg_m.search, max_evaluations=12))
+    assert replan_trigger(store_m, near_end_m, Direction.MINIMIZE) is None
+
 
 def test_ablation_removes_blocks_without_leaks():
     route = Route(0, 0, 1, 2, "pro", "stagnation")
@@ -481,6 +532,10 @@ def test_ablation_removes_blocks_without_leaks():
         ],
         other_islands=[{"island": 1, "primary_metric": 0.51, "axis": "sib_axis", "hypothesis": "sib_hyp"}],
         partner_blend=(0.6, 0.015),
+        partner_slice_gaps=[{
+            "slice": "prefix_length/>30", "metric": "rmsle",
+            "parent": 0.30, "partner": 0.25, "partner_advantage": 0.05,
+        }],
         has_check_script=True,
         advisor_plan={
             "plan_id": 1,
@@ -494,7 +549,7 @@ def test_ablation_removes_blocks_without_leaks():
     for sentinel in ("## Experiment memory", "## Evaluation feedback", "## Research plan & advisor guidance",
                      "advisor lesson sentinel", "Ordinal GBDT", "## Stagnation guidance",
                      "## Complementary program", "## Island archive", "## Other islands' active approaches",
-                     "arc_hyp_1", "sib_hyp", "0.52", "0.01500", "check_solution.py", "rationale"):
+                     "arc_hyp_1", "sib_hyp", "0.52", "0.01500", "prefix_length/>30", "check_solution.py", "rationale"):
         assert sentinel in full
 
     no_mem = render_brief(route, parent, ablation=AblationConfig(enable_memory=False), **inputs)
@@ -502,10 +557,12 @@ def test_ablation_removes_blocks_without_leaks():
     assert "## Other islands' active approaches" not in no_mem
     assert "arc_hyp_1" not in no_mem and "arc_axis_1" not in no_mem and "sib_hyp" not in no_mem
     assert "## Evaluation feedback" in no_mem and "## Research plan & advisor guidance" in no_mem
+    assert "prefix_length/>30" in no_mem
 
     no_fb = render_brief(route, parent, ablation=AblationConfig(enable_feedback=False), **inputs)
     assert "## Evaluation feedback" not in no_fb
     assert "primary_metric" not in no_fb and "fold_std" not in no_fb and "0.52" not in no_fb and "0.51" not in no_fb
+    assert "prefix_length/>30" not in no_fb
     assert "## Experiment memory" in no_fb and "## Research plan & advisor guidance" in no_fb
 
     no_plan = render_brief(route, parent, ablation=AblationConfig(enable_planning=False), **inputs)
@@ -513,6 +570,7 @@ def test_ablation_removes_blocks_without_leaks():
     assert "advisor lesson sentinel" not in no_plan
     assert "## Stagnation guidance" not in no_plan
     assert "## Complementary program" not in no_plan
+    assert "prefix_length/>30" not in no_plan
     assert "## Experiment memory" in no_plan and "## Evaluation feedback" in no_plan
 
 
@@ -587,20 +645,23 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     (tmp_path / "baseline").mkdir()
     (tmp_path / "baseline/solution.py").write_text("# base\n")
 
-    def add_prog(island, metric, residual_vec, axis, delta):
+    def add_prog(island, metric, residual_vec, axis, delta, slices=None):
         sol = f"p_{island}_{metric:.3f}.py"
         oof = f"p_{island}_{metric:.3f}.npy"
+        diag = f"p_{island}_{metric:.3f}.json" if slices is not None else None
         (tmp_path / sol).write_text(f"# {sol}\n")
         np.save(tmp_path / oof, np.expm1(np.log1p(targets) + residual_vec))
+        if diag is not None:
+            (tmp_path / diag).write_text(json.dumps({"slices": slices}))
         with store.connection(write=True) as conn:
             jid = conn.execute(
                 "INSERT INTO jobs(state, island, reason) VALUES ('done', ?, 'routine') RETURNING id", (island,)
             ).fetchone()[0]
             pid = conn.execute(
-                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
+                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path, diagnostics_path,
                    primary_metric, mean_metric, fold_std, objective, accepted, active)
-                   VALUES (?, ?, 0, ?, ?, ?, ?, 0.0, ?, 1, 1) RETURNING id""",
-                (jid, island, sol, oof, metric, metric, metric),
+                   VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0.0, ?, 1, 1) RETURNING id""",
+                (jid, island, sol, oof, diag, metric, metric, metric),
             ).fetchone()[0]
             conn.execute(
                 """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
@@ -610,8 +671,14 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
             conn.execute("UPDATE islands SET last_status='evaluated' WHERE id=?", (island,))
             return pid
 
-    p0 = add_prog(0, 0.42, np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0]), "best_gbt", -0.005)
-    p1 = add_prog(1, 0.44, np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4]), "retrieval", -0.16)
+    p0 = add_prog(
+        0, 0.42, np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0]), "best_gbt", -0.005,
+        slices={"prefix_length": {"1": {"count": 10, "rmsle": 0.50}, ">30": {"count": 10, "rmsle": 0.29}}},
+    )
+    p1 = add_prog(
+        1, 0.44, np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4]), "retrieval", -0.16,
+        slices={"prefix_length": {"1": {"count": 10, "rmsle": 0.53}, ">30": {"count": 10, "rmsle": 0.25}}},
+    )
 
     search = SearchConfig(islands=2, sampling_temperature=0.015, complementarity_gain=0.002, pro_coding=True)
     _, job_a = store.reserve(20, 20, islands=2)
@@ -633,8 +700,11 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     mem_section = brief_a.split("## Experiment memory", 1)[1]
     assert mem_section.index('"best_gbt"') < mem_section.index('"retrieval"')
 
-    # Crossover cooldown blocks another crossover on island 0 even with a brand-new complementary partner.
-    p1_new = add_prog(1, 0.41, np.array([0.0, 0.0, 0.1, 0.1, 0.45, 0.45]), "retrieval_v2", -0.03)
+    # Default crossover_cooldown=2 blocks crossover when only 1 routine job elapsed after job_a.
+    p1_new = add_prog(
+        1, 0.41, np.array([0.0, 0.0, 0.1, 0.1, 0.45, 0.45]), "retrieval_v2", -0.03,
+        slices={"prefix_length": {"1": {"count": 10, "rmsle": 0.52}, ">30": {"count": 10, "rmsle": 0.24}}},
+    )
     assert p1_new != p1
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_a,))
@@ -645,21 +715,39 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
     route_b, _, _ = choose_route(store, job_b, search, AblationConfig(enable_feedback=False), task, None)
     assert route_b.parent_id == p0 and route_b.partner_id is None and route_b.reason == "routine"
 
-    # After cooldown (3 non-crossover jobs on island 0), crossover with new partner p1_new unlocks.
+    # Once job_b finishes (2 non-crossover jobs on island 0), crossover with new partner p1_new unlocks
+    # and carries partner slice advantages when feedback is enabled.
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET state='done' WHERE id=?", (job_b,))
-        conn.execute("INSERT INTO jobs(state, island, reason) VALUES ('done', 0, 'routine')")
     _, job_c = store.reserve(20, 20, islands=2)
     with store.connection(write=True) as conn:
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_c,))
-    route_c, _, _ = choose_route(store, job_c, search, AblationConfig(enable_feedback=False), task, None)
+    route_c, _, brief_c = choose_route(store, job_c, search, AblationConfig(), task, None)
     assert route_c.parent_id == p0 and route_c.partner_id == p1_new and route_c.reason == "crossover"
+    assert "Slices where the partner outperforms your parent" in brief_c
+    assert '"slice": "prefix_length/>30"' in brief_c
+    assert '"partner_advantage": 0.05' in brief_c
+    assert '"slice": "prefix_length/1"' not in brief_c
+    assert "disjoint-split summary features" in brief_c
+
+    # Verify routine Top-3 parent sampling favors Top-1 at ~85% (85/10/5 split).
+    eligible = [
+        {"id": 10, "diagnostics_path": None, "solution_path": None},
+        {"id": 11, "diagnostics_path": None, "solution_path": None},
+        {"id": 12, "diagnostics_path": None, "solution_path": None},
+    ]
+    rng = np.random.default_rng(12345)
+    draws = [_select_parent(store, eligible, stagnation_due=False, rng=rng)[0]["id"] for _ in range(2000)]
+    top1_share = sum(pid == 10 for pid in draws) / len(draws)
+    assert 0.81 <= top1_share <= 0.89
 
 
 def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_path):
     import numpy as np
+    from tasks.pkdd15_taxi.evaluate import log_residuals
 
-    task = load_task("pkdd15_taxi")
+    targets = np.full(6, 100.0)
+    task = replace(load_task("pkdd15_taxi"), compute_residuals=lambda data, preds: log_residuals(targets, preds))
     store = Store(tmp_path / "state.db")
     store.initialize(**task.metadata())
     store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
@@ -667,22 +755,30 @@ def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_
     (tmp_path / "baseline/solution.py").write_text("# baseline\n")
     (tmp_path / "p0.py").write_text("def fit_and_predict(train_df, val_df, test_df=None):\n    # SENTINEL_ISLAND_0\n    pass\n")
     (tmp_path / "p1.py").write_text("def fit_and_predict(train_df, val_df, test_df=None):\n    # SENTINEL_ISLAND_1\n    pass\n")
-    np.save(tmp_path / "oof0.npy", np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
-    np.save(tmp_path / "oof1.npy", np.array([1.1, 2.0, 2.9, 4.1, 5.0]))
+    np.save(tmp_path / "oof0.npy", np.expm1(np.log1p(targets) + np.array([0.4, 0.4, 0.2, 0.2, 0.0, 0.0])))
+    np.save(tmp_path / "oof1.npy", np.expm1(np.log1p(targets) + np.array([0.0, 0.0, 0.2, 0.2, 0.4, 0.4])))
+    (tmp_path / "diag0.json").write_text(json.dumps({
+        "overfit_gap": 0.015,
+        "slices": {"prefix_length": {"1": {"count": 10, "rmsle": 0.51}, ">30": {"count": 10, "rmsle": 0.25}}},
+    }))
+    (tmp_path / "diag1.json").write_text(json.dumps({
+        "overfit_gap": 0.010,
+        "slices": {"prefix_length": {"1": {"count": 10, "rmsle": 0.49}, ">30": {"count": 10, "rmsle": 0.28}}},
+    }))
     with store.connection(write=True) as conn:
-        for isl, sol, oof, metric, dur in [
-            (0, "p0.py", "oof0.npy", 0.42, 125.4),
-            (1, "p1.py", "oof1.npy", 0.43, 310.2),
+        for isl, sol, oof, diag, metric, dur in [
+            (0, "p0.py", "oof0.npy", "diag0.json", 0.42, 125.4),
+            (1, "p1.py", "oof1.npy", "diag1.json", 0.43, 310.2),
         ]:
             jid = conn.execute(
                 "INSERT INTO jobs(state, island, status, accepted, result, finished_order) VALUES ('done', ?, 'evaluated', 1, ?, ?) RETURNING id",
                 (isl, json.dumps({"status": "evaluated", "duration_s": dur}), isl + 1),
             ).fetchone()[0]
             conn.execute(
-                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
+                """INSERT INTO programs(job_id, island, generation, solution_path, oof_path, diagnostics_path,
                    primary_metric, mean_metric, fold_std, objective, accepted, active)
-                   VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
-                (jid, isl, sol, oof, metric, metric, metric),
+                   VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
+                (jid, isl, sol, oof, diag, metric, metric, metric),
             )
             conn.execute(
                 """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
@@ -697,13 +793,32 @@ def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_
         ablation=AblationConfig(),
         execution=ExecutionConfig(),
     )
-    prompt = build_plan_prompt(store, cfg, task, trigger="stagnation")
+    prompt = build_plan_prompt(store, cfg, task, trigger="milestone", data=object())
+    assert "## Cross-island slice comparison (largest spreads)" in prompt
+    assert "## Current cross-island residual ensemble" in prompt
     assert "## Pairwise champion OOF correlations" in prompt
     assert "## Champion code excerpts" in prompt
     assert "SENTINEL_ISLAND_0" in prompt and "SENTINEL_ISLAND_1" in prompt
     assert '"duration_s": 125.4' in prompt and '"duration_s": 310.2' in prompt
     assert '"n_evals": 1' in prompt
     assert '"islands": [0, 1]' in prompt
+    assert '"slice": "prefix_length/>30"' in prompt
+    assert '"best_island": 0' in prompt and '"spread": 0.03' in prompt
+    assert '"weights_by_island": {"0": 0.5, "1": 0.5}' in prompt
+    assert '"ensemble_gain":' in prompt
+
+    # Verify maximize-direction tasks (e.g. Prudential QWK + auxiliary Response MAE) compute slice spreads/gaps properly.
+    max_summaries = [
+        {"island": 0, "slices": {"BMI": {"<0.38": {"qwk": 0.62}}, "Response": {"2": {"mae": 1.40}}}},
+        {"island": 1, "slices": {"BMI": {"<0.38": {"qwk": 0.67}}, "Response": {"2": {"mae": 1.15}}}},
+    ]
+    comp = _slice_comparison(max_summaries, "QWK", Direction.MAXIMIZE)
+    assert comp[0]["slice"] == "BMI/<0.38" and comp[0]["best_island"] == 1 and comp[0]["spread"] == pytest.approx(0.05)
+    assert comp[1]["slice"] == "Response/2" and comp[1]["best_island"] == 1 and comp[1]["spread"] == pytest.approx(0.25)
+    gaps = _partner_slice_gaps(max_summaries[0], max_summaries[1], "QWK", Direction.MAXIMIZE)
+    assert [g["slice"] for g in gaps] == ["BMI/<0.38", "Response/2"]
+    assert gaps[0]["partner_advantage"] == pytest.approx(0.05)
+    assert gaps[1]["partner_advantage"] == pytest.approx(0.25)
 
 
 def test_memory_truncation_and_reset_guidance(tmp_path):

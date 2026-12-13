@@ -116,7 +116,7 @@ class SearchConfig:
     overfit_margin: float = 0.025
     complementarity_gain: float = 0.002
     max_island_lead: int = 2
-    crossover_cooldown: int = 3
+    crossover_cooldown: int = 2
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -141,6 +141,10 @@ class SearchConfig:
     @property
     def replan_cooldown(self) -> int:
         return max(8, self.max_evaluations // 5)
+
+    @property
+    def milestone_replan_every(self) -> int:
+        return max(self.replan_cooldown, 3 * self.islands)
 
     @property
     def replan_tail_guard(self) -> int:

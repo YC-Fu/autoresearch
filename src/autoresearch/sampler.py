@@ -53,7 +53,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                 changed.wait()
                 continue
         if plan_lock is not None:
-            maybe_replan(store, config, adapter, task, plan_lock)
+            maybe_replan(store, config, adapter, task, plan_lock, data=data)
         task.verify_integrity()
         route, parent_path, brief = choose_route(
             store, job_id, search, config.ablation, task, data,

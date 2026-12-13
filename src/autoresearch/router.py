@@ -9,7 +9,7 @@ import numpy as np
 from autoresearch.config import AblationConfig, SearchConfig
 from autoresearch.db import Store, population
 from autoresearch.metrics import Direction
-from autoresearch.planner import island_plan_for
+from autoresearch.planner import extract_slice_metric, island_plan_for
 from autoresearch.task import Task
 
 
@@ -137,15 +137,62 @@ def _select_parent(store: Store, eligible: list, *, stagnation_due: bool,
             }
         return parent, clean_ref
 
-    rank_weights = np.array([0.70, 0.20, 0.10][: len(pool)], dtype=np.float64)
+    rank_weights = np.array([0.85, 0.10, 0.05][: len(pool)], dtype=np.float64)
     rank_weights /= rank_weights.sum()
     return pool[int(rng.choice(len(pool), p=rank_weights))], None
+
+
+def _partner_slice_gaps(
+    parent_diag: dict | None,
+    partner_diag: dict | None,
+    metric_name: str,
+    direction: Direction,
+) -> list[dict[str, object]]:
+    if not isinstance(parent_diag, dict) or not isinstance(partner_diag, dict):
+        return []
+    p_slices = parent_diag.get("slices")
+    q_slices = partner_diag.get("slices")
+    if not isinstance(p_slices, dict) or not isinstance(q_slices, dict):
+        return []
+    primary_key = metric_name.strip().lower()
+    primary_gaps: list[tuple[float, dict[str, object]]] = []
+    aux_gaps: list[tuple[float, dict[str, object]]] = []
+    for group, p_buckets in p_slices.items():
+        q_buckets = q_slices.get(group)
+        if not isinstance(p_buckets, dict) or not isinstance(q_buckets, dict):
+            continue
+        for bucket, p_stats in p_buckets.items():
+            q_stats = q_buckets.get(bucket)
+            p_ext = extract_slice_metric(p_stats, metric_name, direction)
+            q_ext = extract_slice_metric(q_stats, metric_name, direction)
+            if p_ext is None or q_ext is None or p_ext[0] != q_ext[0]:
+                continue
+            metric_key, p_val, metric_dir = p_ext
+            _, q_val, _ = q_ext
+            advantage = float(metric_dir.sign * (p_val - q_val))
+            if advantage <= 1e-4:
+                continue
+            row: dict[str, object] = {
+                "slice": f"{group}/{bucket}",
+                "metric": metric_key,
+                "parent": round(p_val, 5),
+                "partner": round(q_val, 5),
+                "partner_advantage": round(advantage, 5),
+            }
+            if metric_key == primary_key:
+                primary_gaps.append((advantage, row))
+            else:
+                aux_gaps.append((advantage, row))
+    primary_gaps.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
+    aux_gaps.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
+    return [row for _, row in primary_gaps[:5]] + [row for _, row in aux_gaps[:3]]
 
 
 def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[dict],
                  diagnostics: dict | None, partner_source: str | None, ablation: AblationConfig,
                  island_archive: list[dict] | None = None,
                  partner_blend: tuple[float, float] | None = None,
+                 partner_slice_gaps: list[dict[str, object]] | None = None,
                  has_check_script: bool = False,
                  other_islands: list[dict] | None = None,
                  advisor_plan: dict | None = None,
@@ -249,13 +296,21 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
         blend_note = ""
         if partner_blend is not None:
             weight, gain = partner_blend
-            blend_note = (f" An optimal convex residual blend ({weight:.0%} parent + {1.0 - weight:.0%} partner) "
-                          f"reduces OOF residual error by {gain:.5f}. Borrow the partner's strongest feature, "
-                          f"target, or data-representation ideas into this island's own family rather than "
-                          f"blindly stacking many full model families inside one script.")
+            blend_note = (
+                f" An optimal convex residual blend ({weight:.0%} parent + {1.0 - weight:.0%} partner) "
+                f"reduces OOF residual error by {gain:.5f}. Borrow the partner's strongest preprocessing, "
+                f"data-hygiene, target, or representation ideas into this island's own family—or distill "
+                f"compact, leak-free out-of-fold/disjoint-split summary features from the partner's "
+                f"representation—rather than blindly stacking unrelated full model families inside one script."
+            )
         lines.extend(["", "## Complementary program", "",
-                      f"Program {route.partner_id} has complementary validation residuals.{blend_note}",
-                      "```python", partner_source.rstrip(), "```"])
+                      f"Program {route.partner_id} has complementary validation residuals.{blend_note}"])
+        if ablation.enable_feedback and partner_slice_gaps:
+            lines.append(
+                "Slices where the partner outperforms your parent (prioritize closing these gaps): "
+                + json.dumps(partner_slice_gaps, ensure_ascii=False)
+            )
+        lines.extend(["```python", partner_source.rstrip(), "```"])
     return "\n".join(lines) + "\n"
 
 
@@ -437,11 +492,19 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
     diagnostics = None
     if ablation.enable_feedback and parent["diagnostics_path"]:
         diagnostics = json.loads((store.root / parent["diagnostics_path"]).read_text())
+    partner_diagnostics = None
+    if ablation.enable_feedback and partner is not None and partner["diagnostics_path"]:
+        partner_diag_path = store.root / partner["diagnostics_path"]
+        if partner_diag_path.is_file():
+            partner_diagnostics = json.loads(partner_diag_path.read_text())
+    partner_slice_gaps = _partner_slice_gaps(diagnostics, partner_diagnostics, task.metric_name, direction)
     partner_source = (store.root / partner["solution_path"]).read_text() if partner is not None else None
     brief = render_brief(
         route, parent, metric_name=task.metric_name, memory=memory, diagnostics=diagnostics,
         partner_source=partner_source, ablation=ablation,
-        island_archive=island_archive, partner_blend=partner_blend, has_check_script=has_check_script,
+        island_archive=island_archive, partner_blend=partner_blend,
+        partner_slice_gaps=partner_slice_gaps,
+        has_check_script=has_check_script,
         other_islands=other_islands, advisor_plan=advisor_plan,
         clean_ancestor=clean_ancestor if ablation.enable_feedback else None,
     )
