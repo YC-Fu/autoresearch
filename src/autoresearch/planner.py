@@ -44,9 +44,10 @@ Rules:
 - Assign distinct, competitive modeling paradigms across islands so final cross-island ensembling gains genuine diversity; do NOT allocate an entire island to a weak toy family (e.g., plain linear Ridge when tree, neural, or retrieval models dominate) solely for nominal diversity.
 - On initial planning, require every island to launch a full-strength, properly regularized baseline using the single-core fold budget effectively (e.g., early stopping or adequate capacity), not a tiny underfitted prototype.
 - Ground every hypothesis in concrete columns, slices, losses, or regularization strategies from the task description and champion code.
-- Check foundational data and training bottlenecks early: inspect target/input hygiene (corrupt or extreme outliers, censoring, systematic bias/calibration), full training-corpus coverage vs unnecessary subsampling, and alignment between the training loss/target formulation and the evaluation metric.
+- Check foundational data and training bottlenecks early: ensure training sampling and filtering strictly match the evaluation data-generating process (removing corrupt records or extreme outliers without introducing out-of-support targets), maximize effective training-corpus coverage within the fold budget, and align the training loss/target formulation with the evaluation metric.
+- Prioritize improvements by sample-weighted impact across major slices; treat tiny low-count tail slices (<50 rows and <3% of validation) as noisy diagnostics only, never letting them dictate sampling, target formulation, or cross-island transfers at the expense of the bulk distribution.
 - Never prescribe vague advice like 'tune hyperparameters' or 'do feature engineering'.
-- On replanning, inspect champion code excerpts, cross-island slice gaps, current ensemble weights, pairwise OOF correlations, duration_s, overfit_gap, fold_std, and solution_lines: flag redundant islands (e.g., OOF correlation > 0.98) or low-weight islands in the current ensemble, identify high-leverage preprocessing/representations proven on another island that can close an island's worst slice gaps, and flag bloated or overfitting code for pruning before adding more components.
+- On replanning, inspect champion code excerpts, sample-weighted cross-island slice gaps, current ensemble weights, pairwise OOF correlations, duration_s, overfit_gap, fold_std, and solution_lines: flag redundant islands (e.g., OOF correlation > 0.98) or low-weight islands in the current ensemble, identify high-leverage preprocessing/representations proven on another island that can close an island's major slice gaps, and flag bloated or overfitting code for pruning before adding more components.
 - Cover every island ID from 0 to islands - 1.
 """
 
@@ -149,6 +150,10 @@ def _code_excerpt(path: Path | None, *, head: int = 1500, tail: int = 800) -> st
     return text[:head].rstrip() + "\n# ... [middle omitted] ...\n" + text[-tail:].lstrip()
 
 
+MIN_SLICE_COUNT = 50
+MIN_SLICE_SHARE = 0.03
+
+
 def extract_slice_metric(entry: object, metric_name: str, direction: Direction) -> tuple[str, float, Direction] | None:
     if not isinstance(entry, dict):
         return None
@@ -164,26 +169,58 @@ def extract_slice_metric(entry: object, metric_name: str, direction: Direction) 
     return None
 
 
+def extract_slice_count(entry: object) -> int | None:
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get("count")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val) and val >= 0:
+        return int(val)
+    return None
+
+
+def slice_group_totals(slices: dict) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for group, buckets in slices.items():
+        if not isinstance(buckets, dict):
+            continue
+        counts = [c for stats in buckets.values() if (c := extract_slice_count(stats)) is not None]
+        if counts:
+            totals[str(group)] = sum(counts)
+    return totals
+
+
+def is_tiny_tail_slice(count: int | None, group_total: int) -> bool:
+    if count is None or group_total <= 0:
+        return False
+    return count < MIN_SLICE_COUNT and (count / group_total) < MIN_SLICE_SHARE
+
+
 def _slice_comparison(
     island_summaries: list[dict[str, object]],
     metric_name: str,
     direction: Direction,
 ) -> list[dict[str, object]]:
-    per_slice: dict[tuple[str, str], list[tuple[int, str, float, Direction]]] = {}
+    per_slice: dict[tuple[str, str], list[tuple[int, str, float, Direction, int | None, int]]] = {}
     for entry in island_summaries:
         slices = entry.get("slices")
         if not isinstance(slices, dict):
             continue
         island_id = int(entry["island"])
+        group_totals = slice_group_totals(slices)
         for group, buckets in slices.items():
             if not isinstance(buckets, dict):
                 continue
+            group_key = str(group)
+            group_total = group_totals.get(group_key, 0)
             for bucket, stats in buckets.items():
                 extracted = extract_slice_metric(stats, metric_name, direction)
                 if extracted is None:
                     continue
                 key, value, metric_dir = extracted
-                per_slice.setdefault((str(group), str(bucket)), []).append((island_id, key, value, metric_dir))
+                count = extract_slice_count(stats)
+                per_slice.setdefault((group_key, str(bucket)), []).append(
+                    (island_id, key, value, metric_dir, count, group_total)
+                )
 
     primary_key = metric_name.strip().lower()
     primary_rows: list[tuple[float, dict[str, object]]] = []
@@ -193,14 +230,22 @@ def _slice_comparison(
             continue
         metric_key = items[0][1]
         metric_dir = items[0][3]
-        compatible = [(isl, val) for isl, key, val, _ in items if key == metric_key]
+        compatible = [(isl, val) for isl, key, val, _, _, _ in items if key == metric_key]
         if len(compatible) < 2:
+            continue
+        counts = [cnt for _, key, _, _, cnt, _ in items if key == metric_key and cnt is not None]
+        totals = [tot for _, key, _, _, _, tot in items if key == metric_key and tot > 0]
+        count = max(counts) if counts else None
+        group_total = max(totals) if totals else 0
+        if is_tiny_tail_slice(count, group_total):
             continue
         best_isl, best_val = min(compatible, key=lambda pair: (metric_dir.sign * pair[1], pair[0]))
         worst_isl, worst_val = max(compatible, key=lambda pair: (metric_dir.sign * pair[1], pair[0]))
         spread = float(metric_dir.sign * (worst_val - best_val))
         if spread <= 1e-4:
             continue
+        share = (count / group_total) if (count is not None and group_total > 0) else None
+        impact = spread * share if share is not None else spread
         row: dict[str, object] = {
             "slice": f"{group}/{bucket}",
             "metric": metric_key,
@@ -208,10 +253,14 @@ def _slice_comparison(
             "spread": round(spread, 5),
             "by_island": {str(isl): round(val, 5) for isl, val in sorted(compatible)},
         }
+        if count is not None:
+            row["count"] = count
+        if share is not None:
+            row["share"] = round(share, 4)
         if metric_key == primary_key:
-            primary_rows.append((spread, row))
+            primary_rows.append((impact, row))
         else:
-            aux_rows.append((spread, row))
+            aux_rows.append((impact, row))
 
     primary_rows.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
     aux_rows.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
@@ -466,7 +515,7 @@ def build_plan_prompt(store: Store, config: Config, task: Task, *, trigger: str,
             if slice_comparison:
                 lines.extend([
                     "",
-                    "## Cross-island slice comparison (largest spreads)",
+                    "## Cross-island slice comparison (ranked by sample-weighted impact)",
                     json.dumps(slice_comparison, ensure_ascii=False),
                 ])
             if ensemble_summary is not None:

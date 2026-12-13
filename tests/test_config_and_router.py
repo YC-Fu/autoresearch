@@ -724,8 +724,9 @@ def test_router_drops_baseline_dedupes_crossover_and_ranks_global_memory(tmp_pat
         conn.execute("UPDATE jobs SET island=0 WHERE id=?", (job_c,))
     route_c, _, brief_c = choose_route(store, job_c, search, AblationConfig(), task, None)
     assert route_c.parent_id == p0 and route_c.partner_id == p1_new and route_c.reason == "crossover"
-    assert "Slices where the partner outperforms your parent" in brief_c
+    assert "High-volume slices where the partner outperforms your parent" in brief_c
     assert '"slice": "prefix_length/>30"' in brief_c
+    assert '"count": 10' in brief_c and '"share": 0.5' in brief_c
     assert '"partner_advantage": 0.05' in brief_c
     assert '"slice": "prefix_length/1"' not in brief_c
     assert "disjoint-split summary features" in brief_c
@@ -794,7 +795,7 @@ def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_
         execution=ExecutionConfig(),
     )
     prompt = build_plan_prompt(store, cfg, task, trigger="milestone", data=object())
-    assert "## Cross-island slice comparison (largest spreads)" in prompt
+    assert "## Cross-island slice comparison (ranked by sample-weighted impact)" in prompt
     assert "## Current cross-island residual ensemble" in prompt
     assert "## Pairwise champion OOF correlations" in prompt
     assert "## Champion code excerpts" in prompt
@@ -807,16 +808,50 @@ def test_replan_prompt_includes_champion_code_duration_and_oof_correlations(tmp_
     assert '"weights_by_island": {"0": 0.5, "1": 0.5}' in prompt
     assert '"ensemble_gain":' in prompt
 
-    # Verify maximize-direction tasks (e.g. Prudential QWK + auxiliary Response MAE) compute slice spreads/gaps properly.
+    # Tiny tail slices (<50 rows and <3% share) are filtered out; remaining slices rank by sample-weighted impact.
+    weighted_summaries = [
+        {
+            "island": 0,
+            "slices": {
+                "prefix_length": {
+                    "1": {"count": 19, "rmsle": 0.95},
+                    "2-10": {"count": 232, "rmsle": 0.58},
+                    ">30": {"count": 1061, "rmsle": 0.30},
+                }
+            },
+        },
+        {
+            "island": 1,
+            "slices": {
+                "prefix_length": {
+                    "1": {"count": 19, "rmsle": 0.65},
+                    "2-10": {"count": 232, "rmsle": 0.55},
+                    ">30": {"count": 1061, "rmsle": 0.28},
+                }
+            },
+        },
+    ]
+    w_comp = _slice_comparison(weighted_summaries, "RMSLE", Direction.MINIMIZE)
+    assert [row["slice"] for row in w_comp] == ["prefix_length/>30", "prefix_length/2-10"]
+    assert w_comp[0]["count"] == 1061 and w_comp[0]["share"] == pytest.approx(1061 / 1312, abs=1e-4)
+    w_gaps = _partner_slice_gaps(weighted_summaries[0], weighted_summaries[1], "RMSLE", Direction.MINIMIZE)
+    assert [row["slice"] for row in w_gaps] == ["prefix_length/>30", "prefix_length/2-10"]
+    assert w_gaps[0]["count"] == 1061
+
+    # High-count rare slices (count >= 50 even if share < 3%, e.g. large-N multiclass tasks) are retained,
+    # and maximize-direction tasks (e.g. Prudential QWK + auxiliary Response MAE) compute slice spreads/gaps properly.
     max_summaries = [
-        {"island": 0, "slices": {"BMI": {"<0.38": {"qwk": 0.62}}, "Response": {"2": {"mae": 1.40}}}},
-        {"island": 1, "slices": {"BMI": {"<0.38": {"qwk": 0.67}}, "Response": {"2": {"mae": 1.15}}}},
+        {"island": 0, "slices": {"BMI": {"<0.38": {"count": 15000, "qwk": 0.62}, ">=0.56": {"count": 45000, "qwk": 0.64}},
+                                 "Response": {"3": {"count": 1000, "mae": 1.40}, "8": {"count": 59000, "mae": 0.50}}}},
+        {"island": 1, "slices": {"BMI": {"<0.38": {"count": 15000, "qwk": 0.67}, ">=0.56": {"count": 45000, "qwk": 0.64}},
+                                 "Response": {"3": {"count": 1000, "mae": 1.15}, "8": {"count": 59000, "mae": 0.50}}}},
     ]
     comp = _slice_comparison(max_summaries, "QWK", Direction.MAXIMIZE)
     assert comp[0]["slice"] == "BMI/<0.38" and comp[0]["best_island"] == 1 and comp[0]["spread"] == pytest.approx(0.05)
-    assert comp[1]["slice"] == "Response/2" and comp[1]["best_island"] == 1 and comp[1]["spread"] == pytest.approx(0.25)
+    assert comp[1]["slice"] == "Response/3" and comp[1]["best_island"] == 1 and comp[1]["spread"] == pytest.approx(0.25)
+    assert comp[1]["count"] == 1000
     gaps = _partner_slice_gaps(max_summaries[0], max_summaries[1], "QWK", Direction.MAXIMIZE)
-    assert [g["slice"] for g in gaps] == ["BMI/<0.38", "Response/2"]
+    assert [g["slice"] for g in gaps] == ["BMI/<0.38", "Response/3"]
     assert gaps[0]["partner_advantage"] == pytest.approx(0.05)
     assert gaps[1]["partner_advantage"] == pytest.approx(0.25)
 

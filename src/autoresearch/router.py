@@ -9,7 +9,13 @@ import numpy as np
 from autoresearch.config import AblationConfig, SearchConfig
 from autoresearch.db import Store, population
 from autoresearch.metrics import Direction
-from autoresearch.planner import extract_slice_metric, island_plan_for
+from autoresearch.planner import (
+    extract_slice_count,
+    extract_slice_metric,
+    is_tiny_tail_slice,
+    island_plan_for,
+    slice_group_totals,
+)
 from autoresearch.task import Task
 
 
@@ -155,34 +161,48 @@ def _partner_slice_gaps(
     if not isinstance(p_slices, dict) or not isinstance(q_slices, dict):
         return []
     primary_key = metric_name.strip().lower()
+    group_totals = slice_group_totals(p_slices)
     primary_gaps: list[tuple[float, dict[str, object]]] = []
     aux_gaps: list[tuple[float, dict[str, object]]] = []
     for group, p_buckets in p_slices.items():
         q_buckets = q_slices.get(group)
         if not isinstance(p_buckets, dict) or not isinstance(q_buckets, dict):
             continue
+        group_key = str(group)
+        group_total = group_totals.get(group_key, 0)
         for bucket, p_stats in p_buckets.items():
             q_stats = q_buckets.get(bucket)
             p_ext = extract_slice_metric(p_stats, metric_name, direction)
             q_ext = extract_slice_metric(q_stats, metric_name, direction)
             if p_ext is None or q_ext is None or p_ext[0] != q_ext[0]:
                 continue
+            count = extract_slice_count(p_stats)
+            if count is None:
+                count = extract_slice_count(q_stats)
+            if is_tiny_tail_slice(count, group_total):
+                continue
             metric_key, p_val, metric_dir = p_ext
             _, q_val, _ = q_ext
             advantage = float(metric_dir.sign * (p_val - q_val))
             if advantage <= 1e-4:
                 continue
+            share = (count / group_total) if (count is not None and group_total > 0) else None
+            impact = advantage * share if share is not None else advantage
             row: dict[str, object] = {
-                "slice": f"{group}/{bucket}",
+                "slice": f"{group_key}/{bucket}",
                 "metric": metric_key,
                 "parent": round(p_val, 5),
                 "partner": round(q_val, 5),
                 "partner_advantage": round(advantage, 5),
             }
+            if count is not None:
+                row["count"] = count
+            if share is not None:
+                row["share"] = round(share, 4)
             if metric_key == primary_key:
-                primary_gaps.append((advantage, row))
+                primary_gaps.append((impact, row))
             else:
-                aux_gaps.append((advantage, row))
+                aux_gaps.append((impact, row))
     primary_gaps.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
     aux_gaps.sort(key=lambda pair: (-pair[0], str(pair[1]["slice"])))
     return [row for _, row in primary_gaps[:5]] + [row for _, row in aux_gaps[:3]]
@@ -307,7 +327,8 @@ def render_brief(route: Route, parent, *, metric_name: str, memory: dict | list[
                       f"Program {route.partner_id} has complementary validation residuals.{blend_note}"])
         if ablation.enable_feedback and partner_slice_gaps:
             lines.append(
-                "Slices where the partner outperforms your parent (prioritize closing these gaps): "
+                "High-volume slices where the partner outperforms your parent (ranked by sample-weighted impact; "
+                "prioritize closing these gaps without hurting other major slices): "
                 + json.dumps(partner_slice_gaps, ensure_ascii=False)
             )
         lines.extend(["```python", partner_source.rstrip(), "```"])
