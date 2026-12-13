@@ -70,8 +70,16 @@ def validate(name: str, values: object, length: int) -> np.ndarray:
     return values.astype(np.float64)
 
 
+DEFAULT_THRESHOLDS = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], dtype=np.float64)
+_QWK_WEIGHTS = np.square(np.subtract.outer(np.arange(8), np.arange(8))).astype(np.float64)
+
+
 def _discretize(preds: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(preds), 1, 8).astype(np.int64)
+
+
+def _apply_thresholds(preds: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    return (np.digitize(preds, np.sort(thresholds)) + 1).astype(np.int64)
 
 
 def _qwk(targets: np.ndarray, preds: np.ndarray) -> float:
@@ -81,6 +89,72 @@ def _qwk(targets: np.ndarray, preds: np.ndarray) -> float:
         return 1.0 if y_true[0] == y_pred[0] else 0.0
     score = float(cohen_kappa_score(y_true, y_pred, labels=list(range(1, 9)), weights="quadratic"))
     return 0.0 if not np.isfinite(score) else score
+
+
+def _fit_dev_thresholds(preds: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    y_zero = np.asarray(targets, dtype=np.int64) - 1
+    order = np.argsort(preds, kind="mergesort")
+    sp = preds[order]
+    sy = y_zero[order]
+    n = float(len(sp))
+    if n <= 0.0:
+        return DEFAULT_THRESHOLDS.copy()
+    cum = np.zeros((len(sp) + 1, 8), dtype=np.float64)
+    np.add.at(cum[1:], (np.arange(len(sp)), sy), 1.0)
+    np.cumsum(cum, axis=0, out=cum)
+    hist_t = cum[-1]
+
+    def score_th(th: np.ndarray) -> float:
+        idx = np.searchsorted(sp, th, side="left")
+        bounds = np.empty(9, dtype=np.int64)
+        bounds[0], bounds[1:8], bounds[8] = 0, idx, int(n)
+        conf_pt = cum[bounds[1:]] - cum[bounds[:-1]]
+        denom = float(np.sum(_QWK_WEIGHTS * (np.outer(conf_pt.sum(axis=1), hist_t) / n)))
+        numer = float(np.sum(_QWK_WEIGHTS * conf_pt))
+        return (1.0 if numer == 0.0 else 0.0) if denom <= 0.0 else 1.0 - numer / denom
+
+    spread = max(float(np.percentile(sp, 95) - np.percentile(sp, 5)), 1.0)
+    eps = max(1e-6, 1e-5 * spread)
+    lo_b, hi_b = min(1.0, float(sp[0])) - 0.5 * spread, max(8.0, float(sp[-1])) + 0.5 * spread
+    q_init = np.quantile(sp, np.clip(np.cumsum(hist_t)[:-1] / n, 1e-6, 1.0 - 1e-6)).astype(np.float64)
+    for k in range(1, 7):
+        q_init[k] = max(q_init[k], q_init[k - 1] + eps)
+    th = DEFAULT_THRESHOLDS.copy()
+    best = score_th(th)
+    q_score = score_th(q_init)
+    if q_score > best:
+        th, best = q_init.copy(), q_score
+    for frac in (0.12, 0.045, 0.015, 0.005):
+        step = frac * spread
+        for k in range(7):
+            lo = lo_b if k == 0 else th[k - 1] + eps
+            hi = hi_b if k == 6 else th[k + 1] - eps
+            best_v = th[k]
+            for val in np.clip(th[k] + np.linspace(-3.0 * step, 3.0 * step, 13), lo, hi):
+                th[k] = val
+                s = score_th(th)
+                if s > best:
+                    best, best_v = s, val
+            th[k] = best_v
+    return th
+
+
+def _dev_nested_qwk(targets: np.ndarray, preds: np.ndarray) -> tuple[float, np.ndarray]:
+    raw_disc = _discretize(preds)
+    raw_score = _qwk(targets, raw_disc)
+    if len(targets) < 20:
+        return raw_score, raw_disc
+    half = np.arange(len(targets)) % 2
+    cv_disc = np.empty_like(raw_disc)
+    for fold in (0, 1):
+        tr = half != fold
+        va = ~tr
+        th = _fit_dev_thresholds(preds[tr], targets[tr])
+        cv_disc[va] = _apply_thresholds(preds[va], th)
+    cal_score = _qwk(targets, cv_disc)
+    if cal_score > raw_score + 1e-6:
+        return cal_score, cv_disc
+    return raw_score, raw_disc
 
 
 def _check_hypothesis() -> None:
@@ -178,13 +252,17 @@ def main() -> int:
         dev_preds = validate("dev_preds", dev_preds, len(dev_val))
         if dev_none is not None:
             raise AssertionError("dev test_preds must be None when test_df is None")
-        dev_score = _qwk(dev_targets, dev_preds)
+        raw_score = _qwk(dev_targets, dev_preds)
+        cal_score, dev_disc = _dev_nested_qwk(dev_targets, dev_preds)
         dev_rmse = float(np.sqrt(np.mean((np.clip(dev_preds, 1.0, 8.0) - dev_targets) ** 2)))
-        print(f"OK dev_eval: QWK={dev_score:.5f}, RMSE={dev_rmse:.4f} on {len(dev_train)} train / {len(dev_val)} dev rows "
+        print(f"OK dev_eval: QWK={cal_score:.5f} (raw={raw_score:.5f}), RMSE={dev_rmse:.4f} on {len(dev_train)} train / {len(dev_val)} dev rows "
               f"in {dev_elapsed:.2f}s")
-        _print_dev_slices(dev_val, dev_targets, dev_preds)
+        _print_dev_slices(dev_val, dev_targets, dev_disc)
         if dev_preds.std() < 1e-6:
             print("WARNING: dev predictions are constant; check feature encoding and target mapping")
+        elif len(np.unique(np.round(dev_preds, 6))) <= 8:
+            print("WARNING: dev predictions appear discretized (<= 8 unique values); return continuous scores so "
+                  "the evaluator's outer nested-CV thresholding and cross-island ensembling retain full precision")
         if dev_elapsed > 25.0:
             print("WARNING: dev_eval exceeded 25s on a 4k-row subset; full 5-fold training may time out")
         print("NOTE: dev_eval is a small 4k/1k local sanity slice; the engine runs authoritative 5-fold CV.")

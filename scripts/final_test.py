@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import fcntl
+import inspect
 import json
 from pathlib import Path
 
@@ -75,9 +76,13 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
             report = {**result, **metadata, "program_ids": [m["program_id"] for m in result["members"]]}
         else:
             winner = store.winner()
+            extra_kwargs = {}
+            if winner["oof_path"] and "oof_path" in inspect.signature(task.final_test).parameters:
+                extra_kwargs["oof_path"] = run / winner["oof_path"]
             result = task.final_test(
                 run / winner["solution_path"], prepared, output,
                 raw_dir=resolved_raw_dir, private_dir=private_dir, timeout_s=execution["timeout_s"],
+                **extra_kwargs,
             )
             task.verify_integrity()
             report = {**result, **metadata, "program_id": winner["id"]}

@@ -16,7 +16,7 @@ from autoresearch.main import run_campaign
 from autoresearch.task import CandidateError, load_task
 from scripts.analyze import analyze
 from scripts.final_test import final_test
-from tasks.prudential_life.evaluate import ValidationData, evaluate, qwk, run_candidate, smoke_test
+from tasks.prudential_life.evaluate import ValidationData, evaluate, nested_cv_qwk, qwk, run_candidate, smoke_test
 from tasks.prudential_life.final_test import (
     _apply_thresholds,
     _fast_qwk_discrete,
@@ -96,6 +96,25 @@ def test_qwk_ensemble_selector_ignores_low_mse_weak_model():
     assert s_qwk >= s_best - 1e-12
 
 
+def test_prudential_nested_cv_qwk_handles_uncalibrated_continuous_scores():
+    rng = np.random.default_rng(11)
+    n = 6000
+    latent = rng.normal(0.0, 1.0, size=n)
+    y_true = np.clip(np.rint(5.3 + 2.0 * latent + rng.normal(0.0, 0.9, size=n)), 1, 8).astype(np.int64)
+    fold_ids = np.arange(n, dtype=np.int64) % 5
+    # Raw continuous scores shifted/compressed into [-2, +2]: default rounding at 1.5..7.5 collapses QWK,
+    # whereas leak-free outer nested-CV thresholds recover full ordinal ranking without discretizing OOF.
+    raw_scores = 0.8 * latent + rng.normal(0.0, 0.25, size=n)
+    raw_qwk = qwk(y_true, raw_scores)
+    cal_qwk, fold_scores, oof_disc, thresholds = nested_cv_qwk(raw_scores, y_true, fold_ids, 5)
+    assert raw_qwk < 0.25
+    assert cal_qwk > 0.70
+    assert len(fold_scores) == 5 and all(s > 0.65 for s in fold_scores)
+    assert thresholds is not None and len(thresholds) == 7
+    assert np.all(np.diff(thresholds) > 0)
+    assert set(np.unique(oof_disc)).issubset(set(range(1, 9)))
+
+
 def test_prudential_task_and_model_profiles():
     spec = load_task_spec("prudential_life")
     assert spec.task == "prudential_life"
@@ -142,7 +161,10 @@ def test_prudential_baseline_evaluate_and_check_script(tmp_path, prudential_prep
         assert len(report["fold_metrics"]) == 5
         assert set(report["slices"]) == {"BMI", "medical_keywords", "missing_fields", "Response"}
         assert set(report["slices"]["Response"]) == {str(c) for c in range(1, 9)}
-        assert (tmp_path / "eval/oof_preds.npy").is_file()
+        assert report["unique_pred_count"] > 8
+        assert "raw_default_qwk" in report and "calibrated_thresholds" in report
+        oof = np.load(tmp_path / "eval/oof_preds.npy", allow_pickle=False)
+        assert np.unique(np.round(oof, 6)).size > 8
 
         pruned = evaluate(
             task.baseline_solution_path,

@@ -27,11 +27,152 @@ from .worker import validate_predictions
 
 TASK_DIR = Path(__file__).resolve().parent
 KEYWORD_COLUMNS = [f"Medical_Keyword_{i}" for i in range(1, 49)]
+DEFAULT_THRESHOLDS = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], dtype=np.float64)
+_QWK_WEIGHTS = np.square(np.subtract.outer(np.arange(8), np.arange(8))).astype(np.float64)
 
 
 def discretize_predictions(predictions: np.ndarray) -> np.ndarray:
     validated = validate_predictions(predictions, len(predictions))
     return np.clip(np.rint(validated), 1, 8).astype(np.int64)
+
+
+def _fast_qwk_discrete(y_true_zero: np.ndarray, y_pred_zero: np.ndarray) -> float:
+    n = len(y_true_zero)
+    if n == 0:
+        return 0.0
+    conf = np.bincount(y_true_zero * 8 + y_pred_zero, minlength=64).reshape(8, 8).astype(np.float64)
+    hist_t = conf.sum(axis=1)
+    hist_p = conf.sum(axis=0)
+    expected = np.outer(hist_t, hist_p) / float(n)
+    denom = float(np.sum(_QWK_WEIGHTS * expected))
+    numer = float(np.sum(_QWK_WEIGHTS * conf))
+    if denom <= 0.0:
+        return 1.0 if numer == 0.0 else 0.0
+    return 1.0 - numer / denom
+
+
+def _apply_thresholds(preds: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    ordered = np.sort(np.asarray(thresholds, dtype=np.float64))
+    return (np.digitize(preds, ordered) + 1).astype(np.int64)
+
+
+def _prep_sorted_prefix(preds: np.ndarray, y_true_zero: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    order = np.argsort(preds, kind="mergesort")
+    sorted_preds = preds[order]
+    sorted_y = y_true_zero[order]
+    cum = np.zeros((len(sorted_preds) + 1, 8), dtype=np.float64)
+    if len(sorted_preds):
+        np.add.at(cum[1:], (np.arange(len(sorted_preds)), sorted_y), 1.0)
+        np.cumsum(cum, axis=0, out=cum)
+    hist_t = cum[-1]
+    return sorted_preds, cum, hist_t, float(len(sorted_preds))
+
+
+def _qwk_from_prefix(sorted_preds: np.ndarray, cum: np.ndarray, hist_t: np.ndarray,
+                     n: float, thresholds: np.ndarray) -> float:
+    if n <= 0.0:
+        return 0.0
+    idx = np.searchsorted(sorted_preds, thresholds, side="left")
+    bounds = np.empty(9, dtype=np.int64)
+    bounds[0] = 0
+    bounds[1:8] = idx
+    bounds[8] = int(n)
+    conf_pt = cum[bounds[1:]] - cum[bounds[:-1]]
+    hist_p = conf_pt.sum(axis=1)
+    expected = np.outer(hist_p, hist_t) / n
+    denom = float(np.sum(_QWK_WEIGHTS * expected))
+    numer = float(np.sum(_QWK_WEIGHTS * conf_pt))
+    if denom <= 0.0:
+        return 1.0 if numer == 0.0 else 0.0
+    return 1.0 - numer / denom
+
+
+def _fit_thresholds(oof_preds: np.ndarray, oof_targets: np.ndarray) -> tuple[np.ndarray, float]:
+    preds = np.asarray(oof_preds, dtype=np.float64)
+    y_true_zero = np.asarray(oof_targets, dtype=np.int64) - 1
+    sorted_preds, cum, hist_t, n = _prep_sorted_prefix(preds, y_true_zero)
+    if n <= 0.0:
+        return DEFAULT_THRESHOLDS.copy(), 0.0
+
+    p_min = float(sorted_preds[0])
+    p_max = float(sorted_preds[-1])
+    spread = max(float(np.percentile(sorted_preds, 95) - np.percentile(sorted_preds, 5)), 1.0)
+    eps = max(1e-6, 1e-5 * spread)
+    lo_bound = min(1.0, p_min) - 0.5 * spread
+    hi_bound = max(8.0, p_max) + 0.5 * spread
+
+    # Compare default midpoints and empirical target-CDF quantiles (affine-invariant).
+    cum_freq = np.clip(np.cumsum(hist_t)[:-1] / n, 1e-6, 1.0 - 1e-6)
+    q_init = np.quantile(sorted_preds, cum_freq).astype(np.float64)
+    for k in range(1, 7):
+        if q_init[k] <= q_init[k - 1] + eps:
+            q_init[k] = q_init[k - 1] + eps
+
+    thresholds = DEFAULT_THRESHOLDS.copy()
+    best_score = _qwk_from_prefix(sorted_preds, cum, hist_t, n, thresholds)
+    q_score = _qwk_from_prefix(sorted_preds, cum, hist_t, n, q_init)
+    if q_score > best_score:
+        thresholds, best_score = q_init.copy(), q_score
+
+    for frac in (0.12, 0.045, 0.015, 0.005, 0.0015):
+        step = frac * spread
+        for _ in range(2):
+            changed = False
+            for k in range(7):
+                lo = lo_bound if k == 0 else thresholds[k - 1] + eps
+                hi = hi_bound if k == 6 else thresholds[k + 1] - eps
+                center = thresholds[k]
+                grid = np.clip(center + np.linspace(-3.0 * step, 3.0 * step, 13), lo, hi)
+                best_val = thresholds[k]
+                for val in grid:
+                    thresholds[k] = val
+                    score = _qwk_from_prefix(sorted_preds, cum, hist_t, n, thresholds)
+                    if score > best_score:
+                        best_score = score
+                        best_val = val
+                        changed = True
+                thresholds[k] = best_val
+            if not changed:
+                break
+    return thresholds, float(best_score)
+
+
+def nested_cv_qwk(
+    oof_preds: np.ndarray,
+    oof_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+) -> tuple[float, list[float], np.ndarray, np.ndarray | None]:
+    """Evaluate continuous predictions via leak-free outer nested-CV QWK thresholding."""
+    y_true = np.asarray(oof_targets, dtype=np.int64)
+    preds = validate_predictions(oof_preds, len(y_true))
+    default_disc = discretize_predictions(preds)
+    default_qwk = float(qwk(y_true, default_disc))
+    default_folds = [
+        float(qwk(y_true[fold_ids == k], default_disc[fold_ids == k]))
+        for k in range(n_folds)
+    ]
+    if n_folds < 2:
+        return default_qwk, default_folds, default_disc, None
+
+    cv_disc = np.empty_like(y_true)
+    fold_thresholds = []
+    cv_folds = []
+    for fold_idx in range(n_folds):
+        train_mask = fold_ids != fold_idx
+        val_mask = ~train_mask
+        if not np.any(train_mask) or not np.any(val_mask):
+            return default_qwk, default_folds, default_disc, None
+        th, _ = _fit_thresholds(preds[train_mask], y_true[train_mask])
+        fold_thresholds.append(th)
+        fold_disc = _apply_thresholds(preds[val_mask], th)
+        cv_disc[val_mask] = fold_disc
+        cv_folds.append(float(qwk(y_true[val_mask], fold_disc)))
+    cv_qwk = float(qwk(y_true, cv_disc))
+    if cv_qwk > default_qwk + 1e-6:
+        chosen = np.sort(np.mean(fold_thresholds, axis=0))
+        return cv_qwk, cv_folds, cv_disc, chosen
+    return default_qwk, default_folds, default_disc, None
 
 
 def qwk(targets: np.ndarray, predictions: np.ndarray) -> float:
@@ -116,10 +257,13 @@ def training_probe(train: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, np.nda
 
 
 def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
-                fold_scores: list[float], train_metric: float, parent: dict | None = None) -> dict:
+                fold_scores: list[float], train_metric: float, parent: dict | None = None, *,
+                discrete_preds: np.ndarray | None = None,
+                thresholds: np.ndarray | None = None) -> dict:
     y_true = np.asarray(targets, dtype=np.int64)
-    y_disc = discretize_predictions(predictions)
-    y_cont = np.clip(validate_predictions(predictions, len(y_true)), 1.0, 8.0)
+    y_raw = validate_predictions(predictions, len(y_true))
+    y_disc = discretize_predictions(y_raw) if discrete_preds is None else np.asarray(discrete_preds, dtype=np.int64)
+    y_cont = np.clip(y_raw, 1.0, 8.0)
 
     bmi = val["BMI"].to_numpy(dtype=np.float64)
     kw_count = val[KEYWORD_COLUMNS].to_numpy(dtype=np.int64).sum(axis=1)
@@ -149,7 +293,7 @@ def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
     for group, masks in qwk_groups.items():
         slices[group] = {}
         for name, mask in masks.items():
-            score = qwk(y_true[mask], y_cont[mask]) if mask.any() else None
+            score = qwk(y_true[mask], y_disc[mask]) if mask.any() else None
             entry: dict[str, object] = {"count": int(mask.sum()), "qwk": round(score, 5) if score is not None else None}
             if parent is not None and group in parent.get("slices", {}):
                 previous = parent["slices"][group][name].get("qwk")
@@ -179,15 +323,19 @@ def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
         per_class[key] = entry
     slices["Response"] = per_class
 
-    score = qwk(y_true, y_cont)
+    score = qwk(y_true, y_disc)
+    raw_default_qwk = qwk(y_true, y_raw)
     return {
         "train_metric": round(train_metric, 6),
         "primary_metric": score,
+        "raw_default_qwk": round(raw_default_qwk, 6),
         "overfit_gap": round(train_metric - score, 6),
         "mean_metric": float(np.mean(fold_scores)),
         "fold_std": float(np.std(fold_scores)),
         "fold_metrics": [round(float(s), 6) for s in fold_scores],
         "oof_rmse": round(float(np.sqrt(np.mean((y_cont - y_true) ** 2))), 5),
+        "unique_pred_count": int(np.unique(np.round(y_raw, 6)).size),
+        "calibrated_thresholds": [round(float(t), 5) for t in thresholds] if thresholds is not None else None,
         "slices": slices,
     }
 
@@ -263,30 +411,53 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
              prune_stage1: Callable[[float], bool] | None = None, parent: dict | None = None) -> dict:
     started = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
-    vals, targets, predictions, train_targets, train_predictions, scores = [], [], [], [], [], []
+    vals, targets, predictions, train_targets, train_predictions = [], [], [], [], []
     peak_rss = 0
+    stage1_score = 0.0
     for index, (val, truth) in enumerate(data.folds):
         train_path, probe, probe_targets = data.fold_inputs(index)
         val_preds, probe_preds, rss = run_candidate(
             solution, None, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
             scratch_dir=output_dir, train_path=train_path,
         )
-        scores.append(qwk(truth, val_preds))
         peak_rss = max(peak_rss, rss)
-        if index == 0 and prune_stage1 is not None and prune_stage1(scores[0]):
-            return {"status": "stage1_pruned", "stage1_metric": scores[0], "peak_rss_kib": peak_rss,
-                    "duration_s": time.monotonic() - started}
+        if index == 0:
+            raw_fold0 = qwk(truth, val_preds)
+            probe_th, _ = _fit_thresholds(probe_preds, probe_targets)
+            cal_fold0 = qwk(truth, _apply_thresholds(val_preds, probe_th))
+            stage1_score = max(raw_fold0, cal_fold0)
+            if prune_stage1 is not None and prune_stage1(stage1_score):
+                return {"status": "stage1_pruned", "stage1_metric": stage1_score, "peak_rss_kib": peak_rss,
+                        "duration_s": time.monotonic() - started}
         vals.append(val)
         targets.append(truth)
         predictions.append(val_preds)
         train_targets.append(probe_targets)
         train_predictions.append(probe_preds)
     oof_preds = np.concatenate(predictions)
-    report = diagnostics(pd.concat(vals, ignore_index=True), np.concatenate(targets), oof_preds, scores,
-                         qwk(np.concatenate(train_targets), np.concatenate(train_predictions)), parent)
+    oof_targets = np.concatenate(targets)
+    fold_ids = np.concatenate([
+        np.full(len(truth), fold_idx, dtype=np.int64)
+        for fold_idx, truth in enumerate(targets)
+    ])
+    _, fold_scores, oof_disc, chosen_thresholds = nested_cv_qwk(
+        oof_preds, oof_targets, fold_ids, len(data.folds),
+    )
+    all_train_targets = np.concatenate(train_targets)
+    all_train_preds = np.concatenate(train_predictions)
+    train_disc = (
+        _apply_thresholds(all_train_preds, chosen_thresholds)
+        if chosen_thresholds is not None
+        else discretize_predictions(all_train_preds)
+    )
+    train_metric = qwk(all_train_targets, train_disc)
+    report = diagnostics(
+        pd.concat(vals, ignore_index=True), oof_targets, oof_preds, fold_scores, train_metric, parent,
+        discrete_preds=oof_disc, thresholds=chosen_thresholds,
+    )
     np.save(output_dir / "oof_preds.npy", oof_preds, allow_pickle=False)
     (output_dir / "diagnostics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-    return {"status": "evaluated", "stage1_metric": scores[0], "peak_rss_kib": peak_rss,
+    return {"status": "evaluated", "stage1_metric": stage1_score, "peak_rss_kib": peak_rss,
             "duration_s": time.monotonic() - started, **report}
 
 
