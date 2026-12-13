@@ -135,10 +135,6 @@ class SearchConfig:
         return 1 if self.islands == 1 else max(self.num_agents, self.num_evaluators) + 1
 
     @property
-    def pro_coding_cap(self) -> int:
-        return max(self.islands, int(self.max_evaluations * 0.20))
-
-    @property
     def replan_cooldown(self) -> int:
         return max(8, self.max_evaluations // 5)
 

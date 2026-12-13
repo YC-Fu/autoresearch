@@ -313,12 +313,14 @@ def mock_proposal(code, brief, round_id):
     # Brief for job 9 (after replan at completed=8) should carry plan #2!
     assert "plan #2, trigger=stagnation" in (run_adv / "proposals/9/round_brief.md").read_text()
 
-    # 2. --pro-coding + --no-planning over 14 evals (pro_coding_cap = max(1, int(14 * 0.20)) = 2):
-    #    R1: cold_start -> pro (#1), improves best (stag=0)
+    # 2. --pro-coding + --no-planning over 14 evals (pure rule-driven escalation):
+    #    R1: cold_start (stag=0) -> pro, improves best (stag=0)
     #    R2..R5: stag 0..3 -> routine (flash)
-    #    R6: stag=4 (4%4==0) -> stagnation -> pro (#2, hits cap=2!)
+    #    R6: stag=4 (4%4==0) -> stagnation -> pro
     #    R7..R9: routine (flash)
-    #    R10: stag=8 (8%4==0) -> stagnation, but cap=2 reached -> flash!
+    #    R10: stag=8 (8%4==0) -> stagnation -> pro
+    #    R11..R13: routine (flash)
+    #    R14: stag=12 (12%4==0) -> stagnation -> pro
     #    Plans: 0 rows (planning disabled).
     pc_cfg = Config(
         task="routing_example",
@@ -338,10 +340,11 @@ def mock_proposal(code, brief, round_id):
         routes_pc = [(r["tier"], r["reason"]) for r in conn.execute("SELECT tier, reason FROM jobs ORDER BY id")]
     assert plans_pc == []
     assert "## Research plan & advisor guidance" not in (run_pc / "proposals/1/round_brief.md").read_text()
-    assert sum(1 for tier, _ in routes_pc if tier == "pro") == 2
+    assert sum(1 for tier, _ in routes_pc if tier == "pro") == 4
     assert routes_pc[0] == ("pro", "cold_start")
     assert routes_pc[5] == ("pro", "stagnation")
-    assert routes_pc[9] == ("flash", "stagnation")
+    assert routes_pc[9] == ("pro", "stagnation")
+    assert routes_pc[13] == ("pro", "stagnation")
 
 
 def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):

@@ -274,8 +274,6 @@ def test_config_models_tasks_and_orthogonal_cli(tmp_path):
     assert SearchConfig().stagnation_threshold == 4
     assert SearchConfig(islands=1, num_agents=4, num_evaluators=2).max_pending_jobs == 1
     assert SearchConfig(islands=4, num_agents=4, num_evaluators=2).max_pending_jobs == 5
-    assert SearchConfig(islands=4, max_evaluations=50).pro_coding_cap == 10
-    assert SearchConfig(islands=4, max_evaluations=10).pro_coding_cap == 4
     assert SearchConfig(max_evaluations=50).replan_cooldown == 10
     assert SearchConfig(max_evaluations=100).replan_cooldown == 20
     assert SearchConfig(max_evaluations=10).replan_cooldown == 8
@@ -377,29 +375,30 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
         validate_extension(old, invalid)
 
 
-@pytest.mark.parametrize(("status", "stagnation", "partner", "pro_used", "expected"), [
-    (None, 0, None, 0, ("pro", "cold_start")),
-    ("reset", 0, None, 0, ("pro", "reset")),
-    ("stage1_pruned", 1, None, 0, ("flash", "routine")),
-    ("evaluated", 0, 5, 0, ("flash", "crossover")),
-    ("evaluated", 3, None, 0, ("flash", "routine")),
-    ("evaluated", 4, None, 0, ("pro", "stagnation")),
-    ("evaluated", 4, 5, 0, ("pro", "stagnation")),
-    ("evaluated", 5, None, 0, ("flash", "routine")),
-    ("evaluated", 7, None, 0, ("flash", "routine")),
-    ("evaluated", 8, None, 0, ("pro", "stagnation")),
-    # Once 20% budget cap (10 for 50 evals) is reached, structural turns stay on flash.
-    (None, 0, None, 10, ("flash", "cold_start")),
-    ("evaluated", 4, None, 10, ("flash", "stagnation")),
+@pytest.mark.parametrize(("status", "stagnation", "partner", "expected"), [
+    (None, 0, None, ("pro", "cold_start")),
+    (None, 1, None, ("pro", "cold_start")),
+    # Repeated cold-start failures fall back to flash instead of burning Pro in a loop.
+    (None, 2, None, ("flash", "cold_start")),
+    ("reset", 0, None, ("pro", "reset")),
+    ("stage1_pruned", 1, None, ("flash", "routine")),
+    ("evaluated", 0, 5, ("flash", "crossover")),
+    ("evaluated", 1, None, ("flash", "routine")),
+    ("evaluated", 3, None, ("flash", "routine")),
+    ("evaluated", 4, None, ("pro", "stagnation")),
+    ("evaluated", 4, 5, ("pro", "stagnation")),
+    ("evaluated", 5, None, ("flash", "routine")),
+    ("evaluated", 7, None, ("flash", "routine")),
+    ("evaluated", 8, None, ("pro", "stagnation")),
 ])
-def test_model_routes_pro_coding_and_budget_cap(status, stagnation, partner, pro_used, expected):
+def test_model_routes_pro_coding_rules(status, stagnation, partner, expected):
     island = {"last_status": status, "stagnation": stagnation}
     pro_on = SearchConfig(islands=4, max_evaluations=50, pro_coding=True, stagnation_threshold=4)
-    assert model_route(island, partner, pro_on, pro_used=pro_used) == expected
+    assert model_route(island, partner, pro_on) == expected
 
     # With pro_coding=False, tier stays flash while preserving exact reason.
     pro_off = replace(pro_on, pro_coding=False)
-    assert model_route(island, partner, pro_off, pro_used=0) == ("flash", expected[1])
+    assert model_route(island, partner, pro_off) == ("flash", expected[1])
 
 
 def test_parse_plan_json_and_replan_triggers(tmp_path):

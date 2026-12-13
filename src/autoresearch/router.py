@@ -27,12 +27,11 @@ def _stagnation_due(stagnation: int, search: SearchConfig) -> bool:
     return stagnation > 0 and stagnation % search.stagnation_threshold == 0
 
 
-def model_route(island, partner_id: int | None, search: SearchConfig,
-                *, pro_used: int = 0) -> tuple[str, str]:
-    can_pro = search.pro_coding and pro_used < search.pro_coding_cap
-    escalate_tier = "pro" if can_pro else "flash"
+def model_route(island, partner_id: int | None, search: SearchConfig) -> tuple[str, str]:
+    escalate_tier = "pro" if search.pro_coding else "flash"
     if island["last_status"] is None:
-        return escalate_tier, "cold_start"
+        cold_tier = escalate_tier if island["stagnation"] <= 1 else "flash"
+        return cold_tier, "cold_start"
     if island["last_status"] == "reset":
         return escalate_tier, "reset"
     if _stagnation_due(island["stagnation"], search):
@@ -248,8 +247,7 @@ def choose_route(store: Store, job_id: int, search: SearchConfig, ablation: Abla
                     partner_blend = (match.weight, match.gain)
 
         partner_id = partner["id"] if partner is not None else None
-        pro_used = int(conn.execute("SELECT COUNT(*) FROM jobs WHERE tier='pro'").fetchone()[0])
-        tier, reason = model_route(island, partner_id, search, pro_used=pro_used)
+        tier, reason = model_route(island, partner_id, search)
         route = Route(island_id, island["generation"], parent["id"], partner_id, tier, reason)
         conn.execute(
             """UPDATE jobs SET island=?, generation=?, parent_id=?, partner_id=?, tier=?, reason=?

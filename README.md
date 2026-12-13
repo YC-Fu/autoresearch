@@ -10,7 +10,7 @@ AutoResearch 运行可复现的自动化研究实验。引擎通过并发代理�
 ## 配置结构
 
 - `configs/tasks/<task>.yaml`：每个赛题 1 个独立文件，仅包含 5 个任务固有字段（`prepared_dir`、`sample_dir`、`timeout_s`、`stage1_margin`、`sampling_temperature`）。
-- `configs/models/<model>.yaml`：每个模型 1 个独立文件，仅保存 `provider`、端点环境变量名、`model_id`、`reasoning_effort`、超时和 `max_tokens`（如 `qwen4_35b_a3b.yaml`、`deepseek_v4_flash.yaml`、`claude_opus_5_5.yaml`）。
+- `configs/models/<model>.yaml`：每个模型 1 个独立文件，仅保存 `provider`、端点环境变量名、`model_id`、`reasoning_effort`、超时和 `max_tokens`（如 `qwen4_35b_a3b.yaml`、`deepseek_v4_flash.yaml`、`gpt62_sol_high.yaml`、`claude_opus_5_5.yaml`）。
 
 换任务、换模型、改并发/轮数或跑消融，均直接通过命令行正交组合；完整配置会自动冻结进 `runs/<exp_id>/manifest.json`。
 
@@ -31,7 +31,7 @@ AutoResearch 运行可复现的自动化研究实验。引擎通过并发代理�
 ### 模型角色与可选参数
 
 - `--pro-model`（可选）：强模型档案。开启规划时默认由它承担开局规划与瓶颈会诊；未提供 `--pro-model` 时，规划与编码均由 Flash 承担。
-- `--pro-coding`（默认关闭）：将冷启动、弱岛重置与每累计停滞满 4 轮时的代码修改升级给 Pro 执行（需提供 `--pro-model`，且 Pro 编码总次数封顶在 `max(islands, 20% * max_evaluations)`）。
+- `--pro-coding`（默认关闭）：按纯规则将冷启动（含首轮失败补跑 1 次）、弱岛重置与每累计停滞满 4 轮时的代码修改升级给 Pro 执行（需提供 `--pro-model`）。
 - 可选覆盖：`--reset-every`（默认 `25`，`0` 关闭弱岛重置）、`--timeout-s`（覆盖任务评估超时）、`--pro-effort` / `--flash-effort`（覆盖模型推理强度）、`--extend`（在配置冻结不变的前提下扩大 `max_evaluations` 或调整 `--agents`/`--evaluators`）。
 - 核心消融：
   - `--no-memory`：移除历史记忆、跨岛可见性与档案假设；
@@ -53,7 +53,7 @@ uv run python -m autoresearch.main \
   --flash-model qwen4_35b_a3b \
   --islands 4 --agents 4 --evaluators 2 --max-evaluations 50
 
-# 双模型编码对照：Pro 同时负责规划与关键节点编码（冷启动/重置/停滞，20% 封顶）
+# 双模型编码对照：Pro 同时负责规划与关键节点编码（冷启动/重置/停滞）
 uv run python -m autoresearch.main \
   --task prudential_life \
   --exp-id prudential-pro-coding-50 \

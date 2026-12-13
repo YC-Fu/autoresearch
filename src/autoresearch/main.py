@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "(used for planning/advisor when enabled, and structural coding with --pro-coding)")
     parser.add_argument("--pro-coding", action="store_true",
                         help="Escalate cold-start, reset, and stagnation code edits to the Pro model "
-                             "(requires --pro-model; capped at 20%% of budget)")
+                             "(requires --pro-model)")
     parser.add_argument("--reset-every", type=int, default=25,
                         help="Reset the weakest island every N completed evaluations (0 disables; default: 25)")
     parser.add_argument("--timeout-s", type=int, default=None,
