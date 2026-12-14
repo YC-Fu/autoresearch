@@ -5,5 +5,5 @@ soft_runtime_s: 300
 stage1_margin: 0.08
 fold_std_weight: 0.15
 overfit_weight: 0.04
-overfit_margin: 0.05
+overfit_margin: 0.10
 ensemble_min_gain: 0.0003

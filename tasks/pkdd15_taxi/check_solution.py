@@ -168,24 +168,11 @@ def main() -> int:
         dev_train = pd.read_pickle(dev_train_path)
         dev_val = pd.read_pickle(dev_val_path)
         dev_targets = np.load(dev_targets_path, allow_pickle=False)
-        probe_n = min(128, max(1, len(dev_train) // 2))
-        weights = dev_train["TRAVEL_TIME"].clip(lower=15).to_numpy(dtype=np.float64)
-        probe = dev_train.sample(n=probe_n, weights=weights, replace=True, random_state=42).reset_index(drop=True)
-        rng = np.random.default_rng(42)
-        lengths = probe["POLYLINE"].map(len).to_numpy()
-        prefixes = rng.integers(1, np.maximum(2, lengths))
-        probe_features = probe.drop(columns=["TRAVEL_TIME"]).copy()
-        probe_features["POLYLINE"] = [pts[:k] for pts, k in zip(probe_features["POLYLINE"], prefixes, strict=True)]
-        probe_targets = probe["TRAVEL_TIME"].to_numpy(dtype=np.float64)
-
-        (dev_preds, probe_preds), dev_elapsed = _run_timed(
-            DEV_TIMEOUT_S, module.fit_and_predict, dev_train, dev_val, probe_features,
+        (dev_preds, _), dev_elapsed = _run_timed(
+            DEV_TIMEOUT_S, module.fit_and_predict, dev_train, dev_val, None,
         )
         dev_preds = validate("dev_preds", dev_preds, len(dev_val))
-        probe_preds = validate("probe_preds", probe_preds, len(probe_features))
         dev_score = _rmsle(dev_targets, dev_preds)
-        train_probe_score = _rmsle(probe_targets, probe_preds)
-        overfit_gap = dev_score - train_probe_score
         dev_lb = np.maximum(0, dev_val["POLYLINE"].map(len).to_numpy() - 1) * 15
         dev_viol = int((dev_preds < dev_lb).sum())
         delta_str = ""
@@ -200,15 +187,12 @@ def main() -> int:
         if args.json_out is not None:
             args.json_out.write_text(json.dumps({
                 "dev_metric": float(dev_score),
-                "train_probe_metric": float(train_probe_score),
-                "overfit_gap": float(overfit_gap),
                 "dev_train_rows": len(dev_train),
                 "dev_val_rows": len(dev_val),
                 "elapsed_s": round(float(dev_elapsed), 3),
             }, indent=2))
         print(
-            f"OK dev_slice: RMSLE={dev_score:.5f}{delta_str}, train_probe={train_probe_score:.5f}, "
-            f"overfit_gap={overfit_gap:+.5f}, lb_violations={dev_viol} "
+            f"OK dev_slice: RMSLE={dev_score:.5f}{delta_str}, lb_violations={dev_viol} "
             f"on {len(dev_train)}/{len(dev_val)} rows in {dev_elapsed:.2f}s"
         )
         _print_dev_slices(dev_val, dev_targets, dev_preds)
@@ -217,8 +201,8 @@ def main() -> int:
         if dev_elapsed > 60.0:
             print("WARNING: dev_slice exceeded 60s on a subsampled split; full 5-fold training may time out")
         print(
-            "NOTE: dev_slice is a smaller fast-screening subset than a full 5-fold train split; "
-            "compare strictly via vs_parent_dev and do NOT shrink full-fold model capacity just to zero out dev overfit_gap."
+            "NOTE: dev_slice is a fast-screening subset; compare via vs_parent_dev "
+            "(full 5-fold CV is the sole judge of generalization)."
         )
     elif no_feedback:
         print("OK feedback_disabled: contract check only (Fold-0 scores and slices suppressed)")

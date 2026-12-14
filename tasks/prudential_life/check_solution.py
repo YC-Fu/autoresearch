@@ -281,20 +281,12 @@ def main() -> int:
         dev_train = pd.read_pickle(dev_train_path)
         dev_val = pd.read_pickle(dev_val_path)
         dev_targets = np.load(dev_targets_path, allow_pickle=False)
-        probe_n = min(512, len(dev_train))
-        probe_df = dev_train.sample(n=probe_n, random_state=42).reset_index(drop=True)
-        probe_targets = probe_df["Response"].to_numpy(dtype=np.int64)
-        probe_features = probe_df.drop(columns=["Response"])
-        (dev_preds_raw, probe_preds_raw), dev_elapsed = _run_timed(
-            DEV_TIMEOUT_S, module.fit_and_predict, dev_train, dev_val, probe_features,
+        (dev_preds_raw, _), dev_elapsed = _run_timed(
+            DEV_TIMEOUT_S, module.fit_and_predict, dev_train, dev_val, None,
         )
         dev_preds, _ = normalize("dev_preds", dev_preds_raw, len(dev_val))
-        probe_preds, _ = normalize("probe_preds", probe_preds_raw, len(probe_features))
         raw_score = _qwk(dev_targets, dev_preds)
-        cal_score, dev_disc, chosen_th = _dev_nested_qwk(dev_targets, dev_preds)
-        probe_disc = _apply_thresholds(probe_preds, chosen_th) if chosen_th is not None else _discretize(probe_preds)
-        train_probe_qwk = _qwk(probe_targets, probe_disc)
-        overfit_gap = train_probe_qwk - cal_score
+        cal_score, dev_disc, _ = _dev_nested_qwk(dev_targets, dev_preds)
         dev_rmse = float(np.sqrt(np.mean((np.clip(dev_preds, 1.0, 8.0) - dev_targets) ** 2)))
         delta_str = ""
         if PARENT_DEV_REF.is_file():
@@ -309,16 +301,13 @@ def main() -> int:
             args.json_out.write_text(json.dumps({
                 "dev_metric": float(cal_score),
                 "raw_metric": float(raw_score),
-                "train_probe_metric": float(train_probe_qwk),
-                "overfit_gap": float(overfit_gap),
                 "dev_train_rows": len(dev_train),
                 "dev_val_rows": len(dev_val),
                 "elapsed_s": round(float(dev_elapsed), 3),
             }, indent=2))
         print(
             f"OK dev_slice: QWK={cal_score:.5f} (raw={raw_score:.5f}{delta_str}), "
-            f"train_probe={train_probe_qwk:.5f}, overfit_gap={overfit_gap:+.5f}, RMSE={dev_rmse:.4f} "
-            f"on {len(dev_train)}/{len(dev_val)} rows in {dev_elapsed:.2f}s"
+            f"RMSE={dev_rmse:.4f} on {len(dev_train)}/{len(dev_val)} rows in {dev_elapsed:.2f}s"
         )
         _print_dev_slices(dev_val, dev_targets, dev_disc)
         if dev_preds.std() < 1e-6:
@@ -328,8 +317,8 @@ def main() -> int:
         if dev_elapsed > 60.0:
             print("WARNING: dev_slice exceeded 60s on a subsampled split; full 5-fold training may time out")
         print(
-            "NOTE: dev_slice is a smaller fast-screening subset than a full 5-fold train split; "
-            "compare strictly via vs_parent_dev and do NOT shrink full-fold model capacity just to zero out dev overfit_gap."
+            "NOTE: dev_slice is a fast-screening subset; compare via vs_parent_dev "
+            "(full 5-fold CV is the sole judge of generalization)."
         )
     elif no_feedback:
         print("OK feedback_disabled: contract check only (Fold-0 scores and slices suppressed)")
