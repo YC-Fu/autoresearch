@@ -106,7 +106,6 @@ class ModelsConfig:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    islands: int = 4
     max_evaluations: int = 30
     num_agents: int = 2
     num_evaluators: int = 2
@@ -116,8 +115,6 @@ class SearchConfig:
     overfit_weight: float = 0.05
     overfit_margin: float = 0.025
     ensemble_min_gain: float = 0.0003
-    pivot_stagnation_threshold: int = 4
-    island_top_k: int = 5
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -130,7 +127,7 @@ class SearchConfig:
 
     @property
     def max_pending_jobs(self) -> int:
-        return 1 if self.islands == 1 else max(self.num_agents, self.num_evaluators) + 1
+        return max(self.num_agents, self.num_evaluators)
 
 
 @dataclass(frozen=True)
@@ -255,7 +252,6 @@ def build_config(
     *,
     task: str,
     model: str | Path | ModelSpec,
-    islands: int,
     num_agents: int,
     num_evaluators: int,
     max_evaluations: int = 30,
@@ -284,7 +280,6 @@ def build_config(
         task=task_spec.task,
         models=ModelsConfig(main=main_spec, director=director_spec),
         search=SearchConfig(
-            islands=islands,
             max_evaluations=max_evaluations,
             num_agents=num_agents,
             num_evaluators=num_evaluators,

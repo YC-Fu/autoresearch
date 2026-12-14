@@ -61,7 +61,7 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
             candidates = [
                 {
                     "program_id": int(row["id"]),
-                    "island": row["island"],
+                    "branch": row["branch"] if "branch" in row.keys() else f"T{row['island']}",
                     "solution_path": run / row["solution_path"],
                     "oof_path": run / row["oof_path"],
                     "primary_metric": float(row["primary_metric"]),
@@ -100,7 +100,7 @@ def main() -> None:
                         help="Raw competition data directory (defaults to <prepared_dir>/../raw)")
     parser.add_argument("--private-dir", type=Path, default=Path("private_test"))
     parser.add_argument("--ensemble", action="store_true",
-                        help="Blend top island champions using OOF convex weights")
+                        help="Blend top archive branches using OOF convex weights")
     parser.add_argument("--allow-incomplete", action="store_true",
                         help="Export a live or partially finished campaign without waiting for max_evaluations")
     args = parser.parse_args()

@@ -7,7 +7,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from autoresearch.agent_adapter import PiAgentAdapter, _parse_pi_usage
+from autoresearch.agent_adapter import PiAgentAdapter, ProviderQuotaError, _parse_pi_usage
 from autoresearch.config import (
     AblationConfig,
     Config,
@@ -22,7 +22,7 @@ from autoresearch.config import (
 from autoresearch.db import Store
 from autoresearch.director import (
     Route,
-    _collect_portfolio_snapshot,
+    _collect_tree_snapshot,
     apply_director_decision,
     build_director_prompt,
     parse_director_json,
@@ -219,10 +219,9 @@ def test_pi_adapter_retries_exit_and_upstream_stream_errors_and_plans(tmp_path, 
             body = json.dumps({
                 "portfolio_assessment": "Healthy diversity.",
                 "global_lessons": ["Avoid duplicate tree stacks"],
-                "prune_tracks": [],
                 "work_orders": [{
-                    "action": "seed", "track_id": 0, "parent_id": 1, "partner_id": None,
-                    "paradigm": "Ordinal GBDT", "goal": "Build ordinal GBDT seed", "runtime_budget_s": 120,
+                    "action": "branch", "branch": "ordinal-gbdt", "parent_id": 1, "partner_id": None,
+                    "goal": "Build ordinal GBDT branch", "runtime_budget_s": 120,
                 }],
             })
             return (
@@ -245,8 +244,55 @@ def test_pi_adapter_retries_exit_and_upstream_stream_errors_and_plans(tmp_path, 
     assert "--no-tools" in plan_calls["cmd"] and "--system-prompt" in plan_calls["cmd"]
     assert (plan_res.input_tokens, plan_res.output_tokens, plan_res.cost_usd) == (300, 80, 0.005)
     parsed = parse_director_json(plan_res.text)
-    assert parsed["work_orders"][0]["paradigm"] == "Ordinal GBDT"
+    assert parsed["work_orders"][0]["branch"] == "ordinal-gbdt"
     assert (plan_trace / "plan_meta.json").is_file()
+
+
+def test_pi_adapter_aborts_immediately_on_quota_or_auth_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLASH_LLM_BASE_URL", "https://os.example/v1")
+    monkeypatch.setenv("FLASH_LLM_API_KEY", "local-key")
+    model = load_model_spec("qwen4_35b_a3b")
+    (tmp_path / "round_brief.md").write_text("Improve baseline")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "solution.py").write_text("# original\n")
+    calls = {"count": 0}
+
+    class QuotaPopen:
+        def __init__(self, cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+            calls["count"] += 1
+            self.pid = 77770 + calls["count"]
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, timeout=None):
+            return (
+                json.dumps({
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "errorMessage": "429 insufficient_quota: monthly quota exceeded",
+                    },
+                }) + "\n",
+                "",
+            )
+
+    monkeypatch.setattr(subprocess, "Popen", QuotaPopen)
+    adapter = PiAgentAdapter(max_retries=4, retry_delay_s=0.0)
+    with pytest.raises(ProviderQuotaError, match="insufficient_quota"):
+        adapter.propose(tmp_path, model, round_id=1)
+    assert calls["count"] == 1
+
+    calls["count"] = 0
+    with pytest.raises(ProviderQuotaError, match="insufficient_quota"):
+        adapter.plan("Plan", model, system_prompt="sys")
+    assert calls["count"] == 1
 
 
 def test_config_models_tasks_and_cli_aliases(tmp_path):
@@ -256,10 +302,8 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
         SearchConfig(num_agents=True)
     with pytest.raises(ValueError, match="ensemble_min_gain"):
         SearchConfig(ensemble_min_gain=-0.1)
-    with pytest.raises(ValueError, match="island_top_k"):
-        SearchConfig(island_top_k=0)
-    assert SearchConfig(islands=1, num_agents=4, num_evaluators=2).max_pending_jobs == 1
-    assert SearchConfig(islands=4, num_agents=2, num_evaluators=2).max_pending_jobs == 3
+    assert SearchConfig(num_agents=4, num_evaluators=2).max_pending_jobs == 4
+    assert SearchConfig(num_agents=2, num_evaluators=2).max_pending_jobs == 2
     assert ExecutionConfig(timeout_s=60).smoke_timeout_s == 30
     assert ExecutionConfig(timeout_s=300).smoke_timeout_s == 75
     assert ExecutionConfig(timeout_s=1200).smoke_timeout_s == 120
@@ -271,7 +315,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
     assert taxi.fold_std_weight == 0.10 and taxi.overfit_weight == 0.05 and taxi.overfit_margin == 0.025
     pru = load_task_spec("prudential_life")
     assert pru.task == "prudential_life" and pru.timeout_s == 300 and pru.soft_runtime_s == 120
-    assert pru.fold_std_weight == 0.15 and pru.overfit_weight == 0.02 and pru.overfit_margin == 0.08
+    assert pru.fold_std_weight == 0.15 and pru.overfit_weight == 0.08 and pru.overfit_margin == 0.03
     with pytest.raises(FileNotFoundError, match="Unknown model profile"):
         load_model_spec("nonexistent_model")
 
@@ -284,7 +328,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
         parser.parse_args([
             "--task", "pkdd15_taxi", "--exp-id", "taxi-pro",
             "--model", "gpt62_sol_high", "--effort", "medium",
-            "--islands", "4", "--agents", "2", "--evaluators", "2",
+            "--agents", "2", "--evaluators", "2",
         ]),
         env_path=tmp_path / ".env",
     )
@@ -299,7 +343,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
             "--task", "prudential_life", "--exp-id", "pru-split",
             "--flash-model", "qwen4_35b_a3b", "--flash-effort", "high",
             "--pro-model", "deepseek_v4_flash", "--pro-effort", "medium",
-            "--islands", "4", "--agents", "2", "--evaluators", "2", "--max-evaluations", "30",
+            "--agents", "2", "--evaluators", "2", "--max-evaluations", "20",
         ]),
         env_path=tmp_path / ".env",
     )
@@ -307,6 +351,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
     assert cfg_split.director_model.model_id == "auto/deepseek-v4.1-flash"
     assert cfg_split.director_model.reasoning_effort == "medium"
     assert cfg_split.coder_model.reasoning_effort == "high"
+    assert cfg_split.search.max_evaluations == 20
 
     # Invalid combinations fail fast.
     with pytest.raises(ValueError, match="no active role"):
@@ -314,7 +359,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
             parser.parse_args([
                 "--task", "prudential_life", "--exp-id", "bad",
                 "--model", "qwen4_35b_a3b", "--director-model", "deepseek_v4_flash",
-                "--islands", "2", "--agents", "1", "--evaluators", "1", "--no-planning",
+                "--agents", "1", "--evaluators", "1", "--no-planning",
             ]),
             env_path=tmp_path / ".env",
         )
@@ -323,7 +368,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
             parser.parse_args([
                 "--task", "prudential_life", "--exp-id", "bad2",
                 "--model", "qwen4_35b_a3b", "--director-effort", "high",
-                "--islands", "2", "--agents", "1", "--evaluators", "1",
+                "--agents", "1", "--evaluators", "1",
             ]),
             env_path=tmp_path / ".env",
         )
@@ -333,7 +378,6 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     cfg = build_config(
         task="pkdd15_taxi",
         model="gpt62_sol_high",
-        islands=4,
         num_agents=2,
         num_evaluators=2,
         max_evaluations=10,
@@ -343,7 +387,7 @@ def test_campaign_extension_only_changes_budget_and_workers(tmp_path):
     new = deepcopy(old)
     new["search"].update(max_evaluations=30, num_agents=3, num_evaluators=2)
     validate_extension(old, new)
-    for key, value in (("islands", 2), ("fold_std_weight", 0.25)):
+    for key, value in (("overfit_margin", 0.01), ("fold_std_weight", 0.25)):
         invalid = deepcopy(new)
         invalid["search"][key] = value
         with pytest.raises(ValueError, match="Only max_evaluations, num_agents and num_evaluators"):
@@ -369,121 +413,107 @@ def test_objective_uses_primary_metric_and_per_task_penalties(direction, primary
         objective(candidate, search, "ascending")
 
 
-def test_dynamic_stage1_pruner_respects_actions_and_grace():
+def test_dynamic_stage1_pruner_respects_branch_and_iterate():
     search = SearchConfig(stage1_margin=0.15)
     parent = {"fold_metrics": [0.42]}
-    # deepen anchors against parent_fold0 (0.42 + 0.15 = 0.57).
-    p_deep = build_stage1_pruner({"reason": "deepen"}, parent, 0.60, search, Direction.MINIMIZE)
-    assert p_deep(0.59) is True and p_deep(0.50) is False
-    # pivot / seed / grace anchors against baseline_fold0 (0.60 + 0.15 = 0.75).
-    p_pivot = build_stage1_pruner({"reason": "pivot"}, parent, 0.60, search, Direction.MINIMIZE)
-    assert p_pivot(0.65) is False and p_pivot(0.76) is True
-    p_grace = build_stage1_pruner({"reason": "deepen"}, parent, 0.60, search, Direction.MINIMIZE, grace_remaining=1)
-    assert p_grace(0.65) is False and p_grace(0.76) is True
+    # iterate anchors against better of parent_fold0 and baseline_fold0 (0.42 + 0.15 = 0.57).
+    p_iter = build_stage1_pruner({"action": "iterate"}, parent, 0.60, search, Direction.MINIMIZE)
+    assert p_iter(0.59) is True and p_iter(0.50) is False
+    # branch anchors against baseline_fold0 (0.60 + 0.15 = 0.75).
+    p_branch = build_stage1_pruner({"action": "branch"}, parent, 0.60, search, Direction.MINIMIZE)
+    assert p_branch(0.65) is False and p_branch(0.76) is True
     # Maximize direction.
-    p_max = build_stage1_pruner({"reason": "deepen"}, {"fold_metrics": [0.85]}, 0.70, search, Direction.MAXIMIZE)
+    p_max = build_stage1_pruner({"action": "iterate"}, {"fold_metrics": [0.85]}, 0.70, search, Direction.MAXIMIZE)
     assert p_max(0.68) is True and p_max(0.75) is False
 
 
-def test_director_guardrails_prune_pivot_transfer_and_topup(tmp_path):
+def test_tree_director_validation_synthesize_and_topup(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 4)
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60)
     (tmp_path / "baseline").mkdir()
     (tmp_path / "baseline/solution.py").write_text("# base\n")
 
     with store.connection(write=True) as conn:
-        for tid, metric in [(0, 0.41), (1, 0.43), (2, 0.45), (3, 0.48)]:
-            (tmp_path / f"p{tid}.py").write_text(f"# T{tid}\n")
-            np.save(tmp_path / f"oof{tid}.npy", np.full(10, 100.0 + tid))
-            for k in range(2):
-                jid = conn.execute(
-                    "INSERT INTO jobs(state, island, generation, status, accepted, finished_order) VALUES ('done', ?, 0, 'evaluated', 1, ?) RETURNING id",
-                    (tid, tid * 2 + k + 1),
-                ).fetchone()[0]
-                if k == 1:
-                    conn.execute(
-                        """INSERT INTO programs(job_id, island, generation, solution_path, oof_path,
-                           primary_metric, mean_metric, fold_std, objective, accepted, active)
-                           VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
-                        (jid, tid, f"p{tid}.py", f"oof{tid}.npy", metric, metric, metric),
-                    )
-            conn.execute("UPDATE islands SET last_status='evaluated', grace_remaining=0 WHERE id=?", (tid,))
+        for idx, (branch, metric) in enumerate([("lgbm-core", 0.41), ("xgb-core", 0.43), ("ordinal", 0.45)], start=1):
+            (tmp_path / f"p{idx}.py").write_text(f"# {branch}\n")
+            np.save(tmp_path / f"oof{idx}.npy", np.full(10, 100.0 + idx))
+            jid = conn.execute(
+                "INSERT INTO jobs(state, branch, action, status, accepted, finished_order) VALUES ('done', ?, 'branch', 'evaluated', 1, ?) RETURNING id",
+                (branch, idx),
+            ).fetchone()[0]
+            conn.execute(
+                """INSERT INTO programs(job_id, parent_id, branch, solution_path, oof_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted)
+                   VALUES (?, 1, ?, ?, ?, ?, ?, 0.01, ?, 1)""",
+                (jid, branch, f"p{idx}.py", f"oof{idx}.npy", metric, metric, metric),
+            )
 
     cfg = Config(
         task="pkdd15_taxi",
         models=ModelsConfig(main=load_model_spec("gpt62_sol_high"), director=None),
-        search=SearchConfig(islands=4, max_evaluations=20, num_agents=2, num_evaluators=2),
+        search=SearchConfig(max_evaluations=20, num_agents=2, num_evaluators=2),
         ablation=AblationConfig(),
         execution=ExecutionConfig(),
     )
     task = load_task("pkdd15_taxi")
-    snapshot = _collect_portfolio_snapshot(store, cfg, task, data=None)
-    # Try to prune winner track 0 (MUST be blocked), prune track 3 (allowed, active drops 4 -> 3),
-    # and prune track 2 (MUST be blocked by diversity floor=3 in Phase 2!).
-    # Also try to pivot winner track 0 (blocked -> deepen), invalid partner_id=999 on transfer (downgraded -> deepen),
-    # and valid pivot on track 2!
+    snapshot = _collect_tree_snapshot(store, cfg, task, data=None)
+    # Invalid partner_id=999 on synthesize downgrades to iterate; invalid parent_id=999 falls back to winner P2;
+    # branch name is sanitized; missing second order is topped up deterministically.
     parsed = {
-        "portfolio_assessment": "Test guardrails",
+        "portfolio_assessment": "Test validation",
         "global_lessons": ["Lesson 1"],
-        "prune_tracks": [
-            {"track_id": 0, "reason": "bad attempt to prune winner"},
-            {"track_id": 3, "reason": "redundant slow track"},
-            {"track_id": 2, "reason": "should hit floor"},
-        ],
         "work_orders": [
-            {"action": "pivot", "track_id": 0, "parent_id": 1, "partner_id": None, "paradigm": "x", "goal": "g0", "runtime_budget_s": 200},
-            {"action": "transfer", "track_id": 1, "parent_id": 3, "partner_id": 999, "paradigm": None, "goal": "g1", "runtime_budget_s": 200},
+            {"action": "synthesize", "branch": "XGB Core!", "parent_id": 999, "partner_id": 999,
+             "goal": "Synthesize features", "runtime_budget_s": 200},
         ],
     }
     applied = apply_director_decision(store, cfg, task, snapshot, parsed, batch_size=2, plan_id=None)
-    active_ids = [r["id"] for r in store.active_tracks()]
-    assert active_ids == [0, 1, 2]  # Track 3 pruned; Track 0 (winner) and Track 2 (floor) protected!
     assert len(applied) == 2
-    assert applied[0]["track_id"] == 0 and applied[0]["action"] == "deepen"  # Winner pivot blocked -> deepen
-    assert applied[1]["track_id"] == 1 and applied[1]["action"] == "deepen" and applied[1]["partner_id"] is None
+    assert applied[0]["branch"] == "xgb-core"
+    assert applied[0]["action"] == "iterate" and applied[0]["partner_id"] is None
+    assert applied[0]["parent_id"] == 2  # global winner
+    assert applied[1]["branch"] == "lgbm-core"
 
 
-def test_brief_3_sections_transfer_no_conflict_and_ablation_leaks():
-    route_transfer = Route(island=2, generation=0, parent_id=6, partner_id=22, tier="main", reason="transfer")
-    parent = {"id": 6, "primary_metric": 0.431, "objective": 0.435, "fold_std": 0.02}
+def test_brief_3_sections_synthesize_no_conflict_and_ablation_leaks():
+    route_synth = Route(branch="xgb-core", parent_id=6, partner_id=22, tier="main", action="synthesize")
+    parent = {"id": 6, "branch": "xgb-core", "primary_metric": 0.431, "objective": 0.435, "fold_std": 0.02}
     brief = render_round_brief(
-        route=route_transfer,
+        route=route_synth,
         metric_name="RMSLE",
         direction=Direction.MINIMIZE,
-        goal="Graft partner's distance-ratio features into track 2.",
-        paradigm="Neural MLP",
-        grace_remaining=0,
+        goal="Graft partner's distance-ratio features into xgb-core.",
         runtime_budget_s=240,
         timeout_s=1200,
+        overfit_margin=0.025,
         parent=parent,
         parent_diag={"feedback_sentinel": 0.25},
         partner_source="# PARTNER_SENTINEL_CODE\n",
         partner_gaps=[{"slice": "prefix_length/>30", "count": 200, "share": 0.4, "partner_advantage": 0.05}],
         ensemble_weak=[],
         recent_history=[{"axis": "hist_axis", "hypothesis": "hist_hyp", "rationale": "r", "status": "evaluated", "accepted": True}],
-        global_confirmed=[{"track_id": 1, "axis": "win_axis", "hypothesis": "win_hyp"}],
-        peer_summaries=[{"track_id": 1, "paradigm": "GBDT", "axis": "peer_axis", "hypothesis": "peer_hyp"}],
+        global_confirmed=[{"branch": "lgbm-core", "axis": "win_axis", "hypothesis": "win_hyp"}],
+        peer_summaries=[{"branch": "lgbm-core", "program_id": 22, "axis": "peer_axis", "hypothesis": "peer_hyp"}],
         global_lessons=["global lesson sentinel"],
         ablation=AblationConfig(),
         has_check_script=True,
     )
     assert "## Mission" in brief and "## Context & Evidence" in brief and "## Contract" in brief
     assert "PARTNER_SENTINEL_CODE" in brief and "prefix_length/>30" in brief
-    # Transfer brief must NOT inject competing portfolio lessons / plan hypotheses!
-    assert "### Portfolio Guardrails & Lessons" not in brief
+    assert "### Director Guardrails & Lessons" not in brief
     assert "global lesson sentinel" not in brief
     assert "check_solution.py" in brief
 
-    # Ablation checks on a deepen brief.
-    route_deepen = Route(island=0, generation=0, parent_id=6, partner_id=None, tier="main", reason="deepen")
+    # Ablation checks on an iterate brief.
+    route_iter = Route(branch="lgbm-core", parent_id=6, partner_id=None, tier="main", action="iterate")
     common = dict(
-        route=route_deepen, metric_name="RMSLE", direction=Direction.MINIMIZE, goal="Improve speed features.",
-        paradigm="GBDT", grace_remaining=0, runtime_budget_s=240, timeout_s=1200, parent=parent,
+        route=route_iter, metric_name="RMSLE", direction=Direction.MINIMIZE, goal="Improve speed features.",
+        runtime_budget_s=240, timeout_s=1200, overfit_margin=0.025, parent=parent,
         parent_diag={"feedback_sentinel": 0.25}, partner_source=None, partner_gaps=[], ensemble_weak=[],
         recent_history=[{"axis": "hist_axis", "hypothesis": "hist_hyp", "rationale": "r", "status": "evaluated", "accepted": True}],
-        global_confirmed=[{"track_id": 1, "axis": "win_axis", "hypothesis": "win_hyp"}],
-        peer_summaries=[{"track_id": 1, "paradigm": "MLP", "axis": "peer_axis", "hypothesis": "peer_hyp"}],
+        global_confirmed=[{"branch": "lgbm-core", "axis": "win_axis", "hypothesis": "win_hyp"}],
+        peer_summaries=[{"branch": "xgb-core", "program_id": 7, "axis": "peer_axis", "hypothesis": "peer_hyp"}],
         global_lessons=["global lesson sentinel"], has_check_script=True,
     )
     no_mem = render_round_brief(**common, ablation=AblationConfig(enable_memory=False))
@@ -491,21 +521,21 @@ def test_brief_3_sections_transfer_no_conflict_and_ablation_leaks():
     no_fb = render_round_brief(**common, ablation=AblationConfig(enable_feedback=False))
     assert "feedback_sentinel" not in no_fb and "0.431" not in no_fb and "hist_hyp" in no_fb
     no_plan = render_round_brief(**common, ablation=AblationConfig(enable_planning=False))
-    assert "global lesson sentinel" not in no_plan and "Track paradigm:" not in no_plan
+    assert "global lesson sentinel" not in no_plan
 
 
 def test_director_prompt_full_code_ensemble_and_tiny_slice_filter(tmp_path):
     store = Store(tmp_path / "state.db")
     task = load_task("pkdd15_taxi")
     store.initialize(**task.metadata())
-    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60)
     (tmp_path / "baseline").mkdir()
     (tmp_path / "baseline/solution.py").write_text("# base\n")
 
-    # Write a 9,000-char champion file and verify FULL code (including middle sentinel) appears in Director prompt!
+    # Write a 9,000-char leader file and verify FULL code (including middle sentinel) appears in Director prompt!
     big_code = "# HEADER\n" + ("x = 1\n" * 600) + "# MIDDLE_SENTINEL_INTACT\n" + ("y = 2\n" * 600) + "# FOOTER\n"
     (tmp_path / "p0.py").write_text(big_code)
-    (tmp_path / "p1.py").write_text("# TRACK_1_CODE\n")
+    (tmp_path / "p1.py").write_text("# BRANCH_1_CODE\n")
     (tmp_path / "diag0.json").write_text(json.dumps({
         "overfit_gap": 0.015,
         "slices": {
@@ -525,33 +555,35 @@ def test_director_prompt_full_code_ensemble_and_tiny_slice_filter(tmp_path):
         },
     }))
     with store.connection(write=True) as conn:
-        for tid, sol, diag, m in [(0, "p0.py", "diag0.json", 0.42), (1, "p1.py", "diag1.json", 0.44)]:
+        for idx, (branch, sol, diag, m) in enumerate([
+            ("lgbm-core", "p0.py", "diag0.json", 0.42),
+            ("xgb-core", "p1.py", "diag1.json", 0.44),
+        ], start=1):
             jid = conn.execute(
-                "INSERT INTO jobs(state, island, generation, status, accepted, result, finished_order) VALUES ('done', ?, 0, 'evaluated', 1, ?, ?) RETURNING id",
-                (tid, json.dumps({"status": "evaluated", "duration_s": 120.0}), tid + 1),
+                "INSERT INTO jobs(state, branch, action, status, accepted, result, finished_order) VALUES ('done', ?, 'branch', 'evaluated', 1, ?, ?) RETURNING id",
+                (branch, json.dumps({"status": "evaluated", "duration_s": 120.0, "overfit_gap": 0.015}), idx),
             ).fetchone()[0]
             conn.execute(
-                """INSERT INTO programs(job_id, island, generation, solution_path, diagnostics_path,
-                   primary_metric, mean_metric, fold_std, objective, accepted, active)
-                   VALUES (?, ?, 0, ?, ?, ?, ?, 0.01, ?, 1, 1)""",
-                (jid, tid, sol, diag, m, m, m),
+                """INSERT INTO programs(job_id, parent_id, branch, solution_path, diagnostics_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted)
+                   VALUES (?, 1, ?, ?, ?, ?, ?, 0.01, ?, 1)""",
+                (jid, branch, sol, diag, m, m, m),
             )
-            conn.execute("UPDATE islands SET last_status='evaluated', grace_remaining=0 WHERE id=?", (tid,))
 
     cfg = Config(
         task="pkdd15_taxi",
         models=ModelsConfig(main=load_model_spec("gpt62_sol_high"), director=None),
-        search=SearchConfig(islands=2, max_evaluations=20, num_agents=2, num_evaluators=2),
+        search=SearchConfig(max_evaluations=20, num_agents=2, num_evaluators=2),
         ablation=AblationConfig(),
         execution=ExecutionConfig(),
     )
-    snapshot = _collect_portfolio_snapshot(store, cfg, task, data=None)
+    snapshot = _collect_tree_snapshot(store, cfg, task, data=None)
     assert len(snapshot["slices"]) == 1
     assert snapshot["slices"][0]["slice"] == "prefix_length/2-10"  # Tiny 10-row tail filtered out!
     prompt = build_director_prompt(store, cfg, task, snapshot, batch_size=2)
     assert "MIDDLE_SENTINEL_INTACT" in prompt
-    assert "## Compact Experiment Ledger" in prompt
-    assert "## Cross-Track Slice Comparison" in prompt
+    assert "## Full Experiment Tree" in prompt
+    assert "## Cross-Branch Slice Comparison" in prompt
 
     # Verify partner_slice_gaps also filters out tiny tails.
     gaps = partner_slice_gaps(

@@ -116,7 +116,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         "members": [
             {
                 "program_id": int(member["program_id"]),
-                "island": member["island"],
+                "branch": member.get("branch", member.get("island")),
                 "weight": round(float(weight), 6),
                 "oof_metric": float(ens.single_metrics[int(member["program_id"])]),
             }

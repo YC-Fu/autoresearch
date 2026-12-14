@@ -90,29 +90,59 @@ def export(runs: list[Path]) -> Path:
     ax.step(range(len(primary["best"])), primary["best"], where="post", color="#26648d", linewidth=2)
     save(fig, output, "best_metric")
 
-    fig, ax = figure("岛屿演化与候选结果", "评估完成顺序", "岛屿编号")
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    groups = {name: [] for name in LABELS}
-    for job in jobs:
-        status = job["status"]
-        group = "keep" if job["accepted"] else "revert"
-        if status == "stage1_pruned":
-            group = status
-        elif status in {"evaluation_failed", "smoke_failed"}:
-            group = "failed"
-        groups[group].append((job["finished_order"], job["island"] + 1))
-    groups["island_reset"] = [
-        (row["finished_order"], (json.loads(row["payload"]).get("island", json.loads(row["payload"]).get("track_id", 0))) + 1)
-        for row in primary["resets"]
-    ]
-    for key, points in groups.items():
-        if points:
-            x, y = zip(*points, strict=True)
-            ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="x" if key == "island_reset" else "o")
-    if jobs:
-        ax.set_yticks(range(1, max(job["island"] for job in jobs) + 2))
+    is_tree = bool(jobs and "branch" in jobs[0])
+    if is_tree:
+        branch_names: list[str] = []
+        for job in jobs:
+            b = str(job["branch"] or "main")
+            if b not in branch_names:
+                branch_names.append(b)
+        branch_idx = {b: idx + 1 for idx, b in enumerate(branch_names)}
+        fig, ax = figure("分枝演化与候选结果", "评估完成顺序", "分枝编号")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        groups = {name: [] for name in ("keep", "revert", "stage1_pruned", "failed")}
+        for job in jobs:
+            status = job["status"]
+            group = "keep" if job["accepted"] else "revert"
+            if status == "stage1_pruned":
+                group = status
+            elif status in {"evaluation_failed", "smoke_failed"}:
+                group = "failed"
+            groups[group].append((job["finished_order"], branch_idx[str(job["branch"] or "main")]))
+        for key, points in groups.items():
+            if points:
+                x, y = zip(*points, strict=True)
+                ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="o")
+        ax.set_yticks(range(1, len(branch_names) + 1), branch_names)
         ax.legend()
-    save(fig, output, "island_evolution")
+        evolution_file = "branch_evolution"
+        evolution_title = "分枝演化与候选结果"
+    else:
+        fig, ax = figure("岛屿演化与候选结果", "评估完成顺序", "岛屿编号")
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        groups = {name: [] for name in LABELS}
+        for job in jobs:
+            status = job["status"]
+            group = "keep" if job["accepted"] else "revert"
+            if status == "stage1_pruned":
+                group = status
+            elif status in {"evaluation_failed", "smoke_failed"}:
+                group = "failed"
+            groups[group].append((job["finished_order"], job["island"] + 1))
+        groups["island_reset"] = [
+            (row["finished_order"], (json.loads(row["payload"]).get("island", json.loads(row["payload"]).get("track_id", 0))) + 1)
+            for row in primary["resets"]
+        ]
+        for key, points in groups.items():
+            if points:
+                x, y = zip(*points, strict=True)
+                ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="x" if key == "island_reset" else "o")
+        if jobs:
+            ax.set_yticks(range(1, max(job["island"] for job in jobs) + 2))
+            ax.legend()
+        evolution_file = "island_evolution"
+        evolution_title = "岛屿演化与候选结果"
+    save(fig, output, evolution_file)
 
     fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
     primary_plans = primary["plans"]
@@ -153,7 +183,7 @@ def export(runs: list[Path]) -> Path:
                      f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |")
     if any(item["simulated"] for camp in campaigns for item in (*camp["jobs"], *camp["plans"])):
         lines.extend(["", "Mock 提案与规划的 token 与成本为模拟值。"])
-    lines.extend(["", "![最佳验证分数](best_metric.png)", "", "![岛屿演化与候选结果](island_evolution.png)",
+    lines.extend(["", "![最佳验证分数](best_metric.png)", "", f"![{evolution_title}]({evolution_file}.png)",
                   "", "![模型档位成本](model_cost.png)"])
     if len(campaigns) > 1:
         lines.extend(["", "![多组实验与消融对比](ablation_comparison.png)"])

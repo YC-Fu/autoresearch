@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ from .evaluate import (
     _BLEND_MEAN,
     _BLEND_STD,
     DEFAULT_THRESHOLDS,
+    ValidationData,
     _apply_thresholds,
     _evaluate_blend_oof,
     _evaluate_qwk_ensemble,
@@ -74,18 +76,47 @@ def _load_oof_layout(prepared: Path) -> tuple[int, np.ndarray, np.ndarray]:
     return n_folds, oof_targets, fold_ids
 
 
+def _predict_test_5fold_bagging(
+    solution: Path,
+    data: ValidationData,
+    test: pd.DataFrame,
+    output: Path,
+    *,
+    timeout_s: float,
+) -> tuple[np.ndarray, int]:
+    """Train on each prepared CV fold and average test predictions (5-fold CV bagging)."""
+    per_member_budget = max(float(timeout_s) * 1.5, float(timeout_s))
+    started = time.monotonic()
+    fold_preds: list[np.ndarray] = []
+    peak_rss = 0
+    for fold_idx, (val, _) in enumerate(data.folds):
+        train_path, _, _ = data.fold_inputs(fold_idx)
+        remaining = per_member_budget - (time.monotonic() - started)
+        _, test_preds, rss = run_candidate(
+            solution, None, val, test,
+            timeout_s=remaining, scratch_dir=output, train_path=train_path,
+        )
+        peak_rss = max(peak_rss, rss)
+        fold_preds.append(validate_predictions(test_preds, len(test)))
+    return np.mean(np.column_stack(fold_preds), axis=1), peak_rss
+
+
 def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, private_dir: Path,
                timeout_s: float, oof_path: Path | None = None) -> dict:
-    train_path, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
-    _, estimates, rss = run_candidate(
-        solution, None, test.iloc[:1], test, timeout_s=timeout_s,
-        scratch_dir=output, train_path=train_path,
-    )
+    _, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
+    val_data = ValidationData(prepared)
+    try:
+        n_folds = val_data.n_folds
+        estimates, rss = _predict_test_5fold_bagging(
+            solution, val_data, test, output, timeout_s=timeout_s,
+        )
+    finally:
+        val_data.close()
     chosen_thresholds = None
     if oof_path is not None and Path(oof_path).is_file():
-        n_folds, oof_targets, fold_ids = _load_oof_layout(prepared)
+        oof_n_folds, oof_targets, fold_ids = _load_oof_layout(prepared)
         oof = validate_predictions(np.load(oof_path, allow_pickle=False), len(oof_targets))
-        _, chosen_thresholds = _evaluate_blend_oof(oof, oof_targets, fold_ids, n_folds)
+        _, chosen_thresholds = _evaluate_blend_oof(oof, oof_targets, fold_ids, oof_n_folds)
     if chosen_thresholds is not None:
         responses = _apply_thresholds(estimates, chosen_thresholds)
     else:
@@ -93,6 +124,7 @@ def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, p
     results = {
         "source": source,
         "mode": "single",
+        "bagging_folds": n_folds,
         "rows": len(test),
         "peak_rss_kib": rss,
         "thresholds": [round(float(t), 5) for t in chosen_thresholds] if chosen_thresholds is not None else None,
@@ -129,23 +161,27 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     used_standardized = bool(ens.extra.get("standardized", False))
     member_stats: dict[int, dict[str, float]] = ens.extra.get("member_stats", {})
 
-    train_path, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
+    _, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
     member_preds = []
     peak_rss = 0
-    for member in kept:
-        _, estimates, rss = run_candidate(
-            member["solution_path"], None, test.iloc[:1], test, timeout_s=timeout_s,
-            scratch_dir=output, train_path=train_path,
-        )
-        peak_rss = max(peak_rss, rss)
-        est = validate_predictions(estimates, len(test))
-        if used_standardized:
-            stats = member_stats.get(int(member["program_id"]), {})
-            std = float(stats.get("std", 0.0))
-            mean = float(stats.get("mean", 0.0))
-            if std > 1e-8:
-                est = (est - mean) / std * _BLEND_STD + _BLEND_MEAN
-        member_preds.append(est)
+    val_data = ValidationData(prepared)
+    try:
+        bagging_folds = val_data.n_folds
+        for member in kept:
+            estimates, rss = _predict_test_5fold_bagging(
+                member["solution_path"], val_data, test, output, timeout_s=timeout_s,
+            )
+            peak_rss = max(peak_rss, rss)
+            est = validate_predictions(estimates, len(test))
+            if used_standardized:
+                stats = member_stats.get(int(member["program_id"]), {})
+                std = float(stats.get("std", 0.0))
+                mean = float(stats.get("mean", 0.0))
+                if std > 1e-8:
+                    est = (est - mean) / std * _BLEND_STD + _BLEND_MEAN
+            member_preds.append(est)
+    finally:
+        val_data.close()
 
     blended_test = np.column_stack(member_preds) @ weights
     if chosen_thresholds is not None:
@@ -156,6 +192,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     results = {
         "source": source,
         "mode": "ensemble",
+        "bagging_folds": bagging_folds,
         "rows": len(test),
         "peak_rss_kib": peak_rss,
         "single_winner_oof_metric": ens.best_single_metric,
@@ -165,7 +202,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         "members": [
             {
                 "program_id": int(member["program_id"]),
-                "island": member["island"],
+                "branch": member.get("branch", member.get("island")),
                 "weight": round(float(weight), 6),
                 "oof_metric": float(ens.single_metrics[int(member["program_id"])]),
             }

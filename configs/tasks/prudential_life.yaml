@@ -4,6 +4,6 @@ timeout_s: 300
 soft_runtime_s: 120
 stage1_margin: 0.08
 fold_std_weight: 0.15
-overfit_weight: 0.02
-overfit_margin: 0.08
+overfit_weight: 0.08
+overfit_margin: 0.03
 ensemble_min_gain: 0.0003

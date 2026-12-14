@@ -133,7 +133,8 @@ def test_prudential_task_and_model_profiles():
     assert spec.timeout_s == 300
     assert spec.soft_runtime_s == 120
     assert spec.stage1_margin == 0.08
-    assert spec.overfit_margin == 0.08
+    assert spec.overfit_weight == 0.08
+    assert spec.overfit_margin == 0.03
     ds = load_model_spec("deepseek_v4_flash")
     assert ds.model_id == "auto/deepseek-v4.1-flash"
     assert ds.reasoning_effort == "high"
@@ -220,7 +221,6 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
         task="prudential_life",
         model="qwen4_35b_a3b",
         director_model="deepseek_v4_flash",
-        islands=2,
         num_agents=2,
         num_evaluators=2,
         max_evaluations=4,
@@ -245,6 +245,7 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
     sub = pd.read_csv(sub_path)
     test = pd.read_pickle(private_dir / "test.pkl")
     assert single["mode"] == "single"
+    assert single["bagging_folds"] == 5
     assert single["rows"] == len(test)
     assert list(sub.columns) == ["Id", "Response"]
     assert sub["Id"].tolist() == test["Id"].tolist()
@@ -254,11 +255,14 @@ def test_prudential_mock_campaign_and_final_exports(tmp_path, prudential_prepare
     ens = final_test(run, None, private_dir, ensemble=True)
     ens_sub = pd.read_csv(sub_path)
     assert ens["mode"] == "ensemble"
+    assert ens["bagging_folds"] == 5
+    assert all("branch" in m for m in ens["members"])
     assert ens["ensemble_oof_metric"] >= ens["single_winner_oof_metric"] - 1e-12
     assert pytest.approx(sum(m["weight"] for m in ens["members"]), abs=1e-4) == 1.0
     assert ens_sub["Response"].between(1, 8).all()
 
     report_dir = analyze([run])
+    assert (report_dir / "branch_evolution.png").is_file()
     assert "验证指标为 QWK（越高越好）" in (report_dir / "summary.md").read_text()
 
 

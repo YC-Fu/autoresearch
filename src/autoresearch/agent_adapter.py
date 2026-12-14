@@ -15,6 +15,16 @@ from typing import Protocol
 from autoresearch.config import ModelSpec
 
 
+class ProviderQuotaError(RuntimeError):
+    """Non-retryable upstream authentication or quota exhaustion error."""
+
+
+_HARD_PROVIDER_ERROR = re.compile(
+    r"insufficient_quota|invalid_api_key|authentication_error|account_deactivated|"
+    r"billing_hard_limit|quota exceeded|\b(?:401|403)\b",
+    re.IGNORECASE,
+)
+
 _RETRYABLE_PROVIDER_ERROR = re.compile(
     r"upstream stream closed|stream closed|premature close|socket hang up|"
     r"connection reset|econnreset|econnrefused|etimedout|broken pipe|"
@@ -104,12 +114,16 @@ class PiAgentAdapter:
                     stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
                                                    trace_dir=trace_dir)
                 except RuntimeError as exc:
+                    if _is_hard_provider_error(str(exc)):
+                        raise ProviderQuotaError(str(exc)) from exc
                     if attempt > self.max_retries or "exceeded " in str(exc):
                         raise
                     continue
                 provider_error = _extract_pi_error(stdout)
                 if provider_error is not None:
                     _write_failure_trace(trace_dir, stdout, stderr)
+                    if _is_hard_provider_error(provider_error):
+                        raise ProviderQuotaError(f"pi provider quota/auth error: {provider_error}")
                     if attempt <= self.max_retries and _is_retryable_pi_error(provider_error):
                         continue
                     raise RuntimeError(f"pi provider error: {provider_error}")
@@ -180,12 +194,16 @@ class PiAgentAdapter:
                     stdout, stderr = _run_isolated(cmd, cwd=cwd, env=env, timeout=config["timeout_s"],
                                                    trace_dir=trace_dir, trace_prefix="plan")
                 except RuntimeError as exc:
+                    if _is_hard_provider_error(str(exc)):
+                        raise ProviderQuotaError(str(exc)) from exc
                     if attempt > self.max_retries or "exceeded " in str(exc):
                         raise
                     continue
                 provider_error = _extract_pi_error(stdout)
                 if provider_error is not None:
                     _write_failure_trace(trace_dir, stdout, stderr, prefix="plan")
+                    if _is_hard_provider_error(provider_error):
+                        raise ProviderQuotaError(f"pi plan quota/auth error: {provider_error}")
                     if attempt <= self.max_retries and _is_retryable_pi_error(provider_error):
                         continue
                     raise RuntimeError(f"pi plan provider error: {provider_error}")
@@ -337,7 +355,13 @@ def _extract_pi_error(stdout: str) -> str | None:
     return None
 
 
+def _is_hard_provider_error(message: str) -> bool:
+    return bool(_HARD_PROVIDER_ERROR.search(message))
+
+
 def _is_retryable_pi_error(message: str) -> bool:
+    if _is_hard_provider_error(message):
+        return False
     return bool(_RETRYABLE_PROVIDER_ERROR.search(message))
 
 
@@ -448,42 +472,64 @@ class MockAgentAdapter:
         if self.mock_plan is not None:
             text = self.mock_plan(prompt, system_prompt)
         else:
-            avail_match = re.search(r"available_tracks[^\[]*\[([^\]]*)\]", prompt)
-            if avail_match:
-                avail = [int(x.strip()) for x in avail_match.group(1).split(",") if x.strip().isdigit()]
-            else:
-                avail = [0]
             batch_match = re.search(r"requested batch_size:\s*(\d+)", prompt)
-            batch_size = int(batch_match.group(1)) if batch_match else len(avail)
-            phase_match = re.search(r"# Portfolio Director Decision \(([^)]+)\)", prompt)
-            phase = phase_match.group(1) if phase_match else "phase2_adaptive"
-            paradigms = [
-                "Tree-based gradient boosting with rich interaction features",
-                "Ordinal / threshold-calibrated probabilistic model",
-                "Regularized linear + target-encoded representation model",
-                "Rank-based or smooth non-parametric residual model",
-            ]
-            action = "seed" if phase == "phase1_opening" else (
-                "ensemble_polish" if phase == "phase3_polish" else "deepen"
-            )
-            orders = [
-                {
-                    "action": action,
-                    "track_id": tid,
-                    "parent_id": None,
-                    "partner_id": None,
-                    "paradigm": paradigms[tid % len(paradigms)] if action == "seed" else None,
-                    "goal": f"Execute focused {action} improvement on track {tid} ({phase}).",
-                    "runtime_budget_s": 180,
-                }
-                for tid in avail[:batch_size]
-            ]
+            batch_size = int(batch_match.group(1)) if batch_match else 1
+            prog_match = re.search(r"progress:\s*(\d+)/(\d+)", prompt)
+            completed = int(prog_match.group(1)) if prog_match else 0
+            base_match = re.search(r"Baseline:\s*P(\d+)", prompt)
+            base_id = int(base_match.group(1)) if base_match else 1
+            win_match = re.search(r"Global Winner:\s*P(\d+)\s*\[([^\]]+)\]", prompt)
+            winner_id = int(win_match.group(1)) if win_match else base_id
+            winner_branch = win_match.group(2) if win_match else "main"
+            if winner_branch == "baseline":
+                winner_branch = "lgbm-core"
+
+            branch_matches = re.findall(r"### Branch `([^`]+)` \(best=P(\d+)", prompt)
+            default_branches = ["lgbm-core", "xgb-core", "ordinal-gbdt", "extra-trees"]
+            orders = []
+            if completed == 0:
+                for idx in range(batch_size):
+                    branch = default_branches[idx % len(default_branches)]
+                    if idx >= len(default_branches):
+                        branch = f"{branch}-{idx + 1}"
+                    orders.append({
+                        "action": "branch",
+                        "branch": branch,
+                        "parent_id": base_id,
+                        "partner_id": None,
+                        "goal": f"Build a strong orthogonal standalone {branch} model from baseline P{base_id}.",
+                        "runtime_budget_s": 180,
+                    })
+            else:
+                leaders = [(b, int(pid)) for b, pid in branch_matches if b != "baseline"]
+                if not leaders:
+                    leaders = [(winner_branch, winner_id)]
+                for idx in range(batch_size):
+                    branch, pid = leaders[idx % len(leaders)]
+                    if idx >= len(leaders):
+                        new_branch = f"branch-{completed + idx + 1}"
+                        orders.append({
+                            "action": "branch",
+                            "branch": new_branch,
+                            "parent_id": winner_id,
+                            "partner_id": None,
+                            "goal": f"Fork orthogonal branch {new_branch} from leader P{winner_id}.",
+                            "runtime_budget_s": 180,
+                        })
+                    else:
+                        orders.append({
+                            "action": "iterate",
+                            "branch": branch,
+                            "parent_id": pid,
+                            "partner_id": None,
+                            "goal": f"Execute a cohesive module-level upgrade on branch {branch} from P{pid}.",
+                            "runtime_budget_s": 180,
+                        })
             payload = {
-                "portfolio_assessment": f"Mock Director ({phase}) dispatching {len(orders)} order(s).",
+                "portfolio_assessment": f"Mock Tree Director dispatching {len(orders)} order(s) at {completed} done.",
                 "global_lessons": [
-                    f"Director ({phase}): prioritize generalizable features and monitor fold_std and overfit_gap.",
+                    "Prioritize high-ceiling orthogonal model families and monitor fold_std and overfit_gap.",
                 ],
-                "prune_tracks": [],
                 "work_orders": orders,
             }
             text = json.dumps(payload, indent=2)

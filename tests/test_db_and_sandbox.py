@@ -9,8 +9,8 @@ import pytest
 
 from autoresearch.agent_adapter import MockAgentAdapter
 from autoresearch.config import SearchConfig, load_model_spec
-from autoresearch.db import Store, population
-from autoresearch.evaluator import evaluate_ensemble_admission, record_result
+from autoresearch.db import Store
+from autoresearch.evaluator import evaluate_ensemble_gain, record_result
 from autoresearch.metrics import Direction
 from autoresearch.sandbox import capture_sandbox, create_sandbox
 from autoresearch.task import load_task
@@ -19,20 +19,20 @@ from autoresearch.task import load_task
 def test_wal_atomic_claims_work_orders_and_crash_recovery(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 3)
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60)
 
     # Empty queue requests a plan.
     assert store.claim_work_order_and_reserve(30, 2) == ("need_plan", None, None)
 
     store.enqueue_work_orders(None, [
-        {"action": "seed", "track_id": 0, "parent_id": 1, "goal": "seed 0"},
-        {"action": "seed", "track_id": 1, "parent_id": 1, "goal": "seed 1"},
-        {"action": "seed", "track_id": 2, "parent_id": 1, "goal": "seed 2"},
+        {"action": "branch", "branch": "lgbm-core", "parent_id": 1, "goal": "branch lgbm"},
+        {"action": "branch", "branch": "xgb-core", "parent_id": 1, "goal": "branch xgb"},
+        {"action": "branch", "branch": "ordinal", "parent_id": 1, "goal": "branch ordinal"},
     ])
     state1, job1, order1 = store.claim_work_order_and_reserve(30, 2)
     state2, job2, order2 = store.claim_work_order_and_reserve(30, 2)
-    assert (state1, order1["track_id"]) == ("reserved", 0)
-    assert (state2, order2["track_id"]) == ("reserved", 1)
+    assert (state1, order1["branch"]) == ("reserved", "lgbm-core")
+    assert (state2, order2["branch"]) == ("reserved", "xgb-core")
     # Pending limit=2 blocks 3rd claim.
     assert store.claim_work_order_and_reserve(30, 2) == ("full", None, None)
 
@@ -63,22 +63,19 @@ def test_wal_atomic_claims_work_orders_and_crash_recovery(tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM jobs WHERE state='pending'").fetchone()[0] == 24
 
 
-def test_pivot_grace_window_3path_acceptance_and_archive_pool(tmp_path):
+def test_dynamic_tree_archiving_floor_and_ensemble_pool(tmp_path):
     store = Store(tmp_path / "state.db")
     store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
-    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60, 2)
-    search = SearchConfig(islands=2, island_top_k=2, ensemble_min_gain=0.0005)
+    store.register_baseline({"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.0}, 0.60)
+    search = SearchConfig(stage1_margin=0.20, ensemble_min_gain=0.0005)
 
-    def run_job(track_id, parent_id, score, *, action="deepen", ens_gain=None, oof_vec=None):
+    def run_job(branch, parent_id, score, *, action="iterate", ens_gain=None, oof_vec=None):
         store.enqueue_work_orders(None, [
-            {"action": action, "track_id": track_id, "parent_id": parent_id, "goal": f"goal {score}"},
+            {"action": action, "branch": branch, "parent_id": parent_id, "goal": f"goal {score}"},
         ])
         state, job_id, _ = store.claim_work_order_and_reserve(50, 50)
         assert state == "reserved"
-        with store.connection() as conn:
-            gen = conn.execute("SELECT generation FROM islands WHERE id=?", (track_id,)).fetchone()[0]
-        route = {"island": track_id, "generation": gen, "parent_id": parent_id,
-                 "partner_id": None, "tier": "main", "reason": action}
+        route = {"branch": branch, "parent_id": parent_id, "partner_id": None, "tier": "main", "action": action}
         hyp = {"hypothesis": f"h{score}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
         meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
         store.enqueue(job_id, route, f"s{job_id}.py", hyp, meta, None)
@@ -88,66 +85,44 @@ def test_pivot_grace_window_3path_acceptance_and_archive_pool(tmp_path):
             eval_dir.mkdir(parents=True, exist_ok=True)
             np.save(eval_dir / "oof_preds.npy", oof_vec, allow_pickle=False)
         result = {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.0}
-        return job_id, record_result(store, job, result, search, Direction.MINIMIZE, ensemble_admission_gain=ens_gain)
+        return job_id, record_result(store, job, result, search, Direction.MINIMIZE, ensemble_gain=ens_gain)
 
-    # Path 2: standalone track objective improvement + Top-K trim.
-    j1, r1 = run_job(0, 1, 0.52, oof_vec=np.array([10.0, 20.0, 30.0, 40.0]))
-    j2, r2 = run_job(0, 2, 0.48, oof_vec=np.array([11.0, 19.0, 31.0, 39.0]))
-    j3, r3 = run_job(0, 3, 0.45, oof_vec=np.array([10.5, 20.5, 29.5, 40.5]))
-    assert r1["disposition"] == "keep" and r2["disposition"] == "keep" and r3["disposition"] == "keep"
+    # New global bests recorded cleanly as new_best.
+    _, r1 = run_job("lgbm-core", 1, 0.52, action="branch", oof_vec=np.array([10.0, 20.0, 30.0, 40.0]))
+    _, r2 = run_job("lgbm-core", r1["program_id"], 0.45, oof_vec=np.array([10.5, 20.5, 29.5, 40.5]))
+    assert r1["disposition"] == "new_best" and r2["disposition"] == "new_best"
 
-    # Regression rejected when no ensemble gain.
-    j4, r4 = run_job(0, 4, 0.50)
-    assert r4["accepted"] is False and r4["disposition"] == "revert"
+    # Orthogonal candidate worse standalone (0.47 > 0.45) with ensemble_gain is archived as ensemble_gain.
+    _, r3 = run_job("xgb-core", 1, 0.47, action="branch", ens_gain=0.002, oof_vec=np.array([40.0, 30.0, 20.0, 10.0]))
+    assert r3["accepted"] is True and r3["disposition"] == "ensemble_gain"
 
-    # Path 3: orthogonal candidate worse standalone (0.47 > 0.45) admitted via ensemble_admission_gain!
-    j5, r5 = run_job(0, 4, 0.47, ens_gain=0.002, oof_vec=np.array([40.0, 30.0, 20.0, 10.0]))
-    assert r5["accepted"] is True and r5["disposition"] == "keep_ensemble"
+    # Non-best candidate still within baseline floor (0.55 < 0.60 + 0.20) is archived cleanly for tree memory & branching.
+    _, r4 = run_job("ordinal", 1, 0.55, action="branch", oof_vec=np.array([15.0, 25.0, 15.0, 25.0]))
+    assert r4["accepted"] is True and r4["disposition"] == "archived"
 
-    # Pivot track 0 cleanly to baseline with 2-round grace window.
-    new_gen, seed_id = store.pivot_track(0, "Neural MLP paradigm", grace_rounds=2)
-    assert new_gen == 1 and seed_id == 1
+    # Catastrophic candidate outside baseline + stage1_margin (0.95 > 0.80) is rejected as below_floor.
+    _, r5 = run_job("bad-branch", 1, 0.95, action="branch", oof_vec=np.array([1.0, 1.0, 1.0, 1.0]))
+    assert r5["accepted"] is False and r5["disposition"] == "below_floor"
 
-    # Path 1: grace-window round 1 beats baseline (0.55 < 0.60) -> keep_grace, even though worse than gen0 0.45!
-    j6, r6 = run_job(0, 1, 0.55, action="pivot", oof_vec=np.array([15.0, 25.0, 15.0, 25.0]))
-    assert r6["accepted"] is True and r6["disposition"] == "keep_grace"
-    with store.connection() as conn:
-        tr0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert tr0["grace_remaining"] == 1 and tr0["stagnation"] == 0
-
-    # Grace-window round 2 beats round-1 seed (0.51 < 0.55) -> keep_grace, grace decrements to 0.
-    with store.connection() as conn:
-        p6_id = conn.execute("SELECT id FROM programs WHERE job_id=?", (j6,)).fetchone()[0]
-    j7, r7 = run_job(0, p6_id, 0.51, action="deepen", oof_vec=np.array([14.0, 26.0, 16.0, 24.0]))
-    assert r7["accepted"] is True and r7["disposition"] == "keep_grace"
-    with store.connection() as conn:
-        tr0 = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert tr0["grace_remaining"] == 0
-
-    # Archive ensemble pool preserves BOTH gen0 champion (0.45), gen1 champion (0.51), and diverse runner-up (0.47)!
+    # Archive ensemble pool includes best per distinct valid branch (0.45, 0.47, 0.55), excludes below_floor (0.95)
+    # and skips near-identical clone (0.52 correlates > 0.999 with 0.45).
     pool = store.archive_ensemble_pool(max_pool=8, corr_threshold=0.990)
     pool_metrics = [round(p["primary_metric"], 2) for p in pool]
-    assert 0.45 in pool_metrics and 0.51 in pool_metrics and 0.47 in pool_metrics
+    assert pool_metrics == [0.45, 0.47, 0.55]
 
-    # Strong-baseline grace test (MAXIMIZE, e.g. Prudential baseline 0.655):
-    # A clean new paradigm seed (0.635) below baseline but within stage1_margin (0.08) is kept via keep_grace,
-    # then a follow-up deepen (0.648 > 0.635) improves the track's own champion (not shadowed by P1) -> keep!
-    # A catastrophic seed (0.50 < 0.655 - 0.08) is still rejected!
+    # Strong-baseline MAXIMIZE check (e.g. Prudential baseline 0.655, stage1_margin 0.08):
     store2 = Store(tmp_path / "state2.db")
     store2.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
-    store2.register_baseline({"primary_metric": 0.655, "mean_metric": 0.655, "fold_std": 0.005}, 0.654, 2)
-    search2 = SearchConfig(islands=2, stage1_margin=0.08, island_top_k=3, ensemble_min_gain=0.0003)
+    store2.register_baseline({"primary_metric": 0.655, "mean_metric": 0.655, "fold_std": 0.005}, 0.654)
+    search2 = SearchConfig(stage1_margin=0.08, ensemble_min_gain=0.0003)
 
-    def run_max_job(track_id, parent_id, score, *, action="seed"):
+    def run_max_job(branch, parent_id, score, *, action="branch"):
         store2.enqueue_work_orders(None, [
-            {"action": action, "track_id": track_id, "parent_id": parent_id, "goal": f"goal {score}"},
+            {"action": action, "branch": branch, "parent_id": parent_id, "goal": f"goal {score}"},
         ])
         state, jid, _ = store2.claim_work_order_and_reserve(50, 50)
         assert state == "reserved"
-        with store2.connection() as conn:
-            gen = conn.execute("SELECT generation FROM islands WHERE id=?", (track_id,)).fetchone()[0]
-        route = {"island": track_id, "generation": gen, "parent_id": parent_id,
-                 "partner_id": None, "tier": "main", "reason": action}
+        route = {"branch": branch, "parent_id": parent_id, "partner_id": None, "tier": "main", "action": action}
         hyp = {"hypothesis": f"h{score}", "rationale": "r", "axis": "model", "expected_slice_impact": "all"}
         meta = {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0, "simulated": True}
         store2.enqueue(jid, route, f"s{jid}.py", hyp, meta, None)
@@ -155,25 +130,15 @@ def test_pivot_grace_window_3path_acceptance_and_archive_pool(tmp_path):
         res = {"status": "evaluated", "primary_metric": score, "mean_metric": score, "fold_std": 0.005}
         return jid, record_result(store2, job, res, search2, Direction.MAXIMIZE)
 
-    j_seed, r_seed = run_max_job(0, 1, 0.635, action="seed")
-    assert r_seed["accepted"] is True and r_seed["disposition"] == "keep_grace"
-    with store2.connection() as conn:
-        p_seed = conn.execute("SELECT id FROM programs WHERE job_id=?", (j_seed,)).fetchone()[0]
-    j_deep, r_deep = run_max_job(0, p_seed, 0.648, action="deepen")
-    assert r_deep["accepted"] is True and r_deep["disposition"] == "keep"
-    with store2.connection() as conn:
-        p_deep = conn.execute("SELECT id FROM programs WHERE job_id=?", (j_deep,)).fetchone()[0]
-        tr0_after = conn.execute("SELECT * FROM islands WHERE id=0").fetchone()
-        assert tr0_after["grace_remaining"] == 0 and tr0_after["stagnation"] == 0
-    # After grace expires, continuing to beat the track's own champion (0.652 > 0.648) is still accepted via Path 2!
-    _, r_deep2 = run_max_job(0, p_deep, 0.652, action="deepen")
-    assert r_deep2["accepted"] is True and r_deep2["disposition"] == "keep"
-    # Catastrophic seed below baseline - stage1_margin (0.50 < 0.575) is reverted!
-    _, r_cat = run_max_job(1, 1, 0.50, action="seed")
-    assert r_cat["accepted"] is False and r_cat["disposition"] == "revert"
+    _, r_seed = run_max_job("xgb-core", 1, 0.635, action="branch")
+    assert r_seed["accepted"] is True and r_seed["disposition"] == "archived"
+    _, r_iter = run_max_job("xgb-core", r_seed["program_id"], 0.662, action="iterate")
+    assert r_iter["accepted"] is True and r_iter["disposition"] == "new_best"
+    _, r_cat = run_max_job("weak-linear", 1, 0.50, action="branch")
+    assert r_cat["accepted"] is False and r_cat["disposition"] == "below_floor"
 
 
-def test_evaluate_ensemble_admission_with_real_taxi_task(tmp_path, prepared):
+def test_evaluate_ensemble_gain_with_real_taxi_task(tmp_path, prepared):
     from tasks.pkdd15_taxi.evaluate import ValidationData, rmsle
 
     task = load_task("pkdd15_taxi")
@@ -194,26 +159,25 @@ def test_evaluate_ensemble_admission_with_real_taxi_task(tmp_path, prepared):
         store.initialize(**task.metadata())
         (tmp_path / "baseline").mkdir()
         np.save(tmp_path / "baseline/oof_preds.npy", oof_base, allow_pickle=False)
-        store.register_baseline({"primary_metric": m_base, "mean_metric": m_base, "fold_std": 0.0}, m_base, 2)
+        store.register_baseline({"primary_metric": m_base, "mean_metric": m_base, "fold_std": 0.0}, m_base)
 
-        # Seed track 0 with champion A.
         (tmp_path / "evaluations/1").mkdir(parents=True)
         np.save(tmp_path / "evaluations/1/oof_preds.npy", oof_a, allow_pickle=False)
         with store.connection(write=True) as conn:
-            conn.execute("INSERT INTO jobs(state, island, generation, parent_id, status, accepted) VALUES ('done', 0, 0, 1, 'evaluated', 1)")
+            conn.execute("INSERT INTO jobs(state, branch, action, parent_id, status, accepted) VALUES ('done', 'lgbm-core', 'branch', 1, 'evaluated', 1)")
             conn.execute(
-                """INSERT INTO programs(job_id, island, generation, parent_id, solution_path, oof_path,
-                   primary_metric, mean_metric, fold_std, objective, accepted, active)
-                   VALUES (1, 0, 0, 1, 's1.py', 'evaluations/1/oof_preds.npy', ?, ?, 0.0, ?, 1, 1)""",
+                """INSERT INTO programs(job_id, parent_id, branch, solution_path, oof_path,
+                   primary_metric, mean_metric, fold_std, objective, accepted)
+                   VALUES (1, 1, 'lgbm-core', 's1.py', 'evaluations/1/oof_preds.npy', ?, ?, 0.0, ?, 1)""",
                 (m_a, m_a, m_a),
             )
-            conn.execute("INSERT INTO jobs(state, island, generation, parent_id) VALUES ('running', 0, 0, 2)")
+            conn.execute("INSERT INTO jobs(state, branch, action, parent_id) VALUES ('running', 'xgb-core', 'branch', 1)")
             job_b = conn.execute("SELECT * FROM jobs WHERE id=2").fetchone()
         (tmp_path / "evaluations/2").mkdir(parents=True)
         np.save(tmp_path / "evaluations/2/oof_preds.npy", oof_b, allow_pickle=False)
 
-        search = SearchConfig(islands=2, ensemble_min_gain=0.0003)
-        gain = evaluate_ensemble_admission(
+        search = SearchConfig(ensemble_min_gain=0.0003)
+        gain = evaluate_ensemble_gain(
             store, job_b, {"status": "evaluated", "primary_metric": m_b, "mean_metric": m_b, "fold_std": 0.0},
             search, task, data,
         )

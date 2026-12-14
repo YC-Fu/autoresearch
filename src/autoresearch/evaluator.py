@@ -9,7 +9,7 @@ from threading import Condition, Event
 import numpy as np
 
 from autoresearch.config import Config, SearchConfig
-from autoresearch.db import Store, event, population, trim_island_top_k
+from autoresearch.db import Store, event
 from autoresearch.log import emit
 from autoresearch.metrics import Direction, is_better, objective, signed_improvement
 from autoresearch.task import CandidateError, Task, evaluate_task_ensemble
@@ -19,7 +19,7 @@ def accepts(candidate: dict, parent: dict, search: SearchConfig, direction: Dire
     return is_better(objective(candidate, search, direction), float(parent["objective"]), direction)
 
 
-def evaluate_ensemble_admission(
+def evaluate_ensemble_gain(
     store: Store,
     job,
     result: dict,
@@ -27,49 +27,19 @@ def evaluate_ensemble_admission(
     task: Task,
     data: object | None,
 ) -> float | None:
-    """Path-3 check: admit an orthogonal candidate that materially boosts task-native OOF ensemble."""
+    """Measure marginal task-native OOF ensemble gain of a completed candidate outside SQLite locks."""
     if data is None or result.get("status") != "evaluated":
         return None
     direction = task.direction
-    with store.connection() as conn:
-        island = conn.execute("SELECT * FROM islands WHERE id=?", (job["island"],)).fetchone()
-        parent = conn.execute("SELECT * FROM programs WHERE id=?", (job["parent_id"],)).fetchone()
-        baseline = conn.execute("SELECT * FROM programs WHERE job_id IS NULL").fetchone()
-        if island is None or parent is None or baseline is None:
-            return None
-        if island["generation"] != job["generation"]:
-            return None
-        pop = population(conn, island, direction)
-        active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
-        track_best = active_non_seed[0] if active_non_seed else pop[0]
-        winner_row = conn.execute(
-            f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
-        ).fetchone()
-    if winner_row is None:
+    baseline = store.baseline()
+    if baseline is None:
         return None
-
-    cand_obj = objective(result, search, direction)
-    grace = int(island["grace_remaining"] or 0)
+    winner = store.winner()
     cand_metric = float(result["primary_metric"])
     base_metric = float(baseline["primary_metric"])
-    best_metric = float(winner_row["primary_metric"])
-    beats_baseline_obj = is_better(cand_obj, float(baseline["objective"]), direction)
-    beats_parent = is_better(cand_obj, float(parent["objective"]), direction)
-    improves_best = is_better(cand_obj, float(track_best["objective"]), direction)
-    within_grace_floor = signed_improvement(cand_metric, base_metric, direction) >= -search.stage1_margin
-    enters_top_k = beats_parent and (
-        len(active_non_seed) < search.island_top_k
-        or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
-    )
-    # Skip expensive OOF ensemble scoring when Path 1 or Path 2 will already accept.
-    if grace > 0 and (not active_non_seed or beats_parent) and within_grace_floor:
+    best_metric = float(winner["primary_metric"])
+    if signed_improvement(cand_metric, base_metric, direction) < -search.stage1_margin:
         return None
-    if not active_non_seed and (beats_parent or beats_baseline_obj):
-        return None
-    if active_non_seed and (improves_best or enters_top_k):
-        return None
-
-    # Loose sanity floor: skip only catastrophically weak candidates before running true task-native OOF ensemble check.
     if signed_improvement(cand_metric, best_metric, direction) < -search.stage1_margin:
         return None
 
@@ -78,21 +48,15 @@ def evaluate_ensemble_admission(
         return None
     cand_oof = np.load(oof_path, allow_pickle=False).astype(np.float64, copy=False)
 
-    champions = list(store.current_track_champions(active_only=True))
-    winner_prog = store.winner()
-    if all(int(row["id"]) != int(winner_prog["id"]) for row in champions):
-        champions.insert(0, winner_prog)
+    pool = store.archive_ensemble_pool()
     before_cands = []
-    seen_ids: set[int] = set()
-    for row in champions:
-        pid = int(row["id"])
-        if pid in seen_ids or not row["oof_path"]:
+    for row in pool:
+        if not row["oof_path"]:
             continue
         p = store.root / row["oof_path"]
         if p.is_file():
-            seen_ids.add(pid)
             before_cands.append({
-                "program_id": pid,
+                "program_id": int(row["id"]),
                 "oof": np.load(p, allow_pickle=False).astype(np.float64, copy=False),
                 "primary_metric": float(row["primary_metric"]),
             })
@@ -117,93 +81,77 @@ def record_result(
     search: SearchConfig,
     direction: Direction,
     *,
-    ensemble_admission_gain: float | None = None,
+    ensemble_gain: float | None = None,
 ) -> dict:
     job_id = job["id"]
     with store.connection(write=True) as conn:
-        island = conn.execute("SELECT * FROM islands WHERE id=?", (job["island"],)).fetchone()
         parent = conn.execute("SELECT * FROM programs WHERE id=?", (job["parent_id"],)).fetchone()
         baseline = conn.execute("SELECT * FROM programs WHERE job_id IS NULL").fetchone()
+        prev_best_obj_row = conn.execute(
+            f"SELECT objective FROM programs WHERE accepted=1 ORDER BY objective {direction.sql_order}, id LIMIT 1"
+        ).fetchone()
+        prev_best_metric_row = conn.execute(
+            f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
+        ).fetchone()
+
         status = result["status"]
         complete = status == "evaluated"
-        delta = result["primary_metric"] - parent["primary_metric"] if complete else None
-        current = island["generation"] == job["generation"]
-
-        pop = population(conn, island, direction)
-        active_non_seed = [p for p in pop if p["id"] != island["seed_id"]]
-        track_best = active_non_seed[0] if active_non_seed else pop[0]
-        grace = int(island["grace_remaining"] or 0)
-
+        delta = result["primary_metric"] - parent["primary_metric"] if (complete and parent is not None) else None
         cand_obj = objective(result, search, direction) if complete else None
-        improves_best = complete and is_better(cand_obj, float(track_best["objective"]), direction)
-        beats_parent = complete and is_better(cand_obj, float(parent["objective"]), direction)
-        beats_baseline = (
-            complete and baseline is not None and is_better(cand_obj, float(baseline["objective"]), direction)
-        )
-        within_grace_floor = (
+
+        within_floor = (
             complete
             and baseline is not None
             and signed_improvement(float(result["primary_metric"]), float(baseline["primary_metric"]), direction)
             >= -search.stage1_margin
         )
-        enters_top_k = complete and beats_parent and (
-            len(active_non_seed) < search.island_top_k
-            or is_better(cand_obj, float(active_non_seed[search.island_top_k - 1]["objective"]), direction)
+        beats_global_best = (
+            complete
+            and prev_best_obj_row is not None
+            and is_better(cand_obj, float(prev_best_obj_row["objective"]), direction)
+        )
+        beats_global_metric = (
+            complete
+            and prev_best_metric_row is not None
+            and is_better(float(result["primary_metric"]), float(prev_best_metric_row["primary_metric"]), direction)
         )
 
-        disposition = "revert"
         accepted = False
+        disposition = status
         if complete:
-            if not current:
+            if not within_floor:
                 accepted = False
-                disposition = "stale_generation"
-            elif grace > 0 and (not active_non_seed or beats_parent) and within_grace_floor:
-                # Path 1: Grace-window seed / follow-up after initial paradigm launch or clean pivot.
-                accepted = True
-                disposition = (
-                    "keep"
-                    if (job["generation"] == 0 and (beats_parent or beats_baseline))
-                    else "keep_grace"
-                )
-            elif not active_non_seed and (beats_parent or beats_baseline):
-                accepted = True
-                disposition = "keep"
-            elif active_non_seed and (improves_best or enters_top_k):
-                # Path 2: Standalone track objective improvement or Top-K admission.
-                accepted = True
-                disposition = "keep"
-            elif ensemble_admission_gain is not None and ensemble_admission_gain >= search.ensemble_min_gain:
-                # Path 3: Scale-free task-native OOF ensemble utility admission.
-                accepted = True
-                disposition = "keep_ensemble"
-                result["ensemble_admission_gain"] = round(float(ensemble_admission_gain), 6)
+                disposition = "below_floor"
             else:
-                accepted = False
-                disposition = "revert"
-        else:
-            accepted = False
-            disposition = "stale_generation" if not current else "revert"
+                accepted = True
+                if beats_global_best or beats_global_metric:
+                    disposition = "new_best"
+                elif ensemble_gain is not None and ensemble_gain >= search.ensemble_min_gain:
+                    disposition = "ensemble_gain"
+                    result["ensemble_gain"] = round(float(ensemble_gain), 6)
+                else:
+                    disposition = "archived"
 
         result["disposition"] = disposition
         artifact_dir = f"evaluations/{job_id}"
-        conn.execute(
-            """INSERT INTO programs(job_id, island, generation, parent_id, solution_path, diagnostics_path,
-               oof_path, primary_metric, mean_metric, fold_std, objective, accepted, active)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (job_id, job["island"], job["generation"], job["parent_id"], job["solution_path"],
-             f"{artifact_dir}/diagnostics.json" if complete else None,
-             f"{artifact_dir}/oof_preds.npy" if complete else None, result.get("primary_metric"),
-             result.get("mean_metric"), result.get("fold_std"), cand_obj,
-             accepted, accepted),
-        )
-        if accepted:
-            trim_island_top_k(conn, job["island"], island["generation"], search.island_top_k, direction)
+        prog_id = conn.execute(
+            """INSERT INTO programs(job_id, parent_id, branch, solution_path, diagnostics_path,
+               oof_path, primary_metric, mean_metric, fold_std, objective, accepted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+            (
+                job_id, job["parent_id"], job["branch"] or "main", job["solution_path"],
+                f"{artifact_dir}/diagnostics.json" if complete else None,
+                f"{artifact_dir}/oof_preds.npy" if complete else None,
+                result.get("primary_metric"), result.get("mean_metric"),
+                result.get("fold_std"), cand_obj, int(accepted),
+            ),
+        ).fetchone()[0]
 
         completed = conn.execute("SELECT COUNT(*) + 1 FROM jobs WHERE state='done'").fetchone()[0]
         updated = conn.execute(
             """UPDATE jobs SET state='done', status=?, accepted=?, result=?, finished_order=?
-            WHERE id=? AND state='running'""",
-            (status, accepted, json.dumps(result, allow_nan=False), completed, job_id),
+               WHERE id=? AND state='running'""",
+            (status, int(accepted), json.dumps(result, allow_nan=False), completed, job_id),
         )
         if updated.rowcount != 1:
             raise RuntimeError(f"Job {job_id} is not running")
@@ -211,28 +159,24 @@ def record_result(
 
         hypothesis = json.loads(job["hypothesis"])
         conn.execute(
-            """INSERT INTO beliefs(job_id, island, generation, axis, hypothesis, rationale, status, accepted, delta)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (job_id, job["island"], job["generation"], hypothesis["axis"], hypothesis["hypothesis"],
-             hypothesis.get("rationale", ""), status, accepted, delta),
+            """INSERT INTO beliefs(job_id, branch, axis, hypothesis, rationale, status, accepted, delta)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                job_id, job["branch"] or "main", hypothesis["axis"], hypothesis["hypothesis"],
+                hypothesis.get("rationale", ""), status, int(accepted), delta,
+            ),
         )
-        event(conn, "evaluation", {"status": status, "disposition": disposition, "order": completed}, job_id)
-        if current:
-            next_grace = max(0, grace - 1) if grace > 0 else 0
-            resets_stagnation = improves_best or disposition in {"keep_grace", "keep_ensemble"}
-            next_stagnation = 0 if resets_stagnation else int(island["stagnation"]) + 1
-            if not active_non_seed and not accepted and status in {"smoke_failed", "evaluation_failed"}:
-                next_last_status = None
-            else:
-                next_last_status = status
-            conn.execute(
-                "UPDATE islands SET stagnation=?, last_status=?, grace_remaining=? WHERE id=?",
-                (next_stagnation, next_last_status, next_grace, job["island"]),
-            )
+        event(
+            conn,
+            "evaluation",
+            {"program_id": int(prog_id), "status": status, "disposition": disposition, "order": completed},
+            job_id,
+        )
         best_row = conn.execute(
             f"SELECT primary_metric FROM programs WHERE accepted=1 ORDER BY primary_metric {direction.sql_order}, id LIMIT 1"
         ).fetchone()
         return {
+            "program_id": int(prog_id),
             "completed": completed,
             "accepted": accepted,
             "disposition": disposition,
@@ -247,21 +191,17 @@ def build_stage1_pruner(
     baseline_fold0: float | None,
     search: SearchConfig,
     direction: Direction,
-    *,
-    grace_remaining: int = 0,
 ) -> Callable[[float], bool] | None:
     if baseline_fold0 is None:
         return None
     parent_folds = parent.get("fold_metrics") if isinstance(parent, dict) else None
     parent_fold0 = float(parent_folds[0]) if parent_folds else baseline_fold0
     sign = direction.sign
-    reason = job["reason"] or "deepen"
-    if reason in {"seed", "pivot"} or grace_remaining > 0:
+    action = job["action"] or "iterate"
+    if action == "branch":
         anchor = baseline_fold0
-    elif reason in {"deepen", "ensemble_polish", "routine"}:
-        anchor = parent_fold0
     else:
-        anchor = parent_fold0 if sign * parent_fold0 >= sign * baseline_fold0 else baseline_fold0
+        anchor = parent_fold0 if sign * parent_fold0 <= sign * baseline_fold0 else baseline_fold0
     threshold = anchor + sign * search.stage1_margin
     return lambda score: sign * score > sign * threshold
 
@@ -275,56 +215,58 @@ def consume(store: Store, config: Config, task: Task, data: object,
                 return
             job = store.claim()
             if job is None:
-                if store.completed() == config.search.max_evaluations:
+                if store.completed() >= config.search.max_evaluations:
                     return
                 changed.wait()
                 continue
-            changed.notify_all()
-        task.verify_integrity()
         started = time.monotonic()
+        branch = job["branch"] or "main"
+        action = job["action"] or "iterate"
         if job["smoke_error"]:
-            result = {"status": "smoke_failed", "error": job["smoke_error"]}
+            result = {"status": "smoke_failed", "error": job["smoke_error"], "duration_s": 0.0}
         else:
-            emit(store.root, f"J{job['id']} T{job['island']} evaluating ({job['tier']}/{job['reason']})...")
-            with store.connection() as conn:
-                parent_path = conn.execute("SELECT diagnostics_path FROM programs WHERE id=?",
-                                           (job["parent_id"],)).fetchone()[0]
-                grace_row = conn.execute("SELECT grace_remaining FROM islands WHERE id=?",
-                                         (job["island"],)).fetchone()
-                grace = int(grace_row["grace_remaining"]) if grace_row is not None else 0
-            parent = json.loads((store.root / parent_path).read_text())
-            prune_stage1 = build_stage1_pruner(
-                job, parent, baseline_fold0, config.search, task.direction, grace_remaining=grace,
-            )
+            emit(store.root, f"J{job['id']} [{branch}] evaluating ({job['tier']}/{action})...")
             output = store.root / "evaluations" / str(job["id"])
             if output.exists():
                 shutil.rmtree(output)
-            output.mkdir(parents=True)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with store.connection() as conn:
+                parent_row = conn.execute(
+                    "SELECT diagnostics_path FROM programs WHERE id=?", (job["parent_id"],)
+                ).fetchone()
+            parent = json.loads((store.root / parent_row["diagnostics_path"]).read_text()) if parent_row and parent_row["diagnostics_path"] else {}
+            prune = build_stage1_pruner(job, parent, baseline_fold0, config.search, task.direction)
             try:
-                result = task.evaluate(store.root / job["solution_path"], data, output,
-                                       timeout_s=execution.timeout_s, prune_stage1=prune_stage1,
-                                       parent=parent)
-                if result["status"] not in {"evaluated", "stage1_pruned"}:
-                    raise ValueError(f"Invalid task evaluation status: {result['status']!r}")
+                task.verify_integrity()
+                result = task.evaluate(
+                    store.root / job["solution_path"], data, output,
+                    timeout_s=execution.timeout_s, prune_stage1=prune, parent=parent,
+                )
+                task.verify_integrity()
             except CandidateError as exc:
-                result = {"status": "evaluation_failed", "error": str(exc)}
-        task.verify_integrity()
-        ens_gain = evaluate_ensemble_admission(store, job, result, config.search, task, data)
-        elapsed_s = time.monotonic() - started
+                task.verify_integrity()
+                result = {"status": "evaluation_failed", "error": str(exc), "duration_s": time.monotonic() - started}
+        if "duration_s" not in result:
+            result["duration_s"] = time.monotonic() - started
+
+        # Evaluate task-native OOF ensemble gain outside SQLite write lock.
+        ens_gain = evaluate_ensemble_gain(store, job, result, config.search, task, data)
         with changed:
-            info = record_result(
-                store, job, result, config.search, task.direction,
-                ensemble_admission_gain=ens_gain,
+            outcome = record_result(
+                store, job, result, config.search, task.direction, ensemble_gain=ens_gain,
             )
             changed.notify_all()
-        metric_str = (
-            f"{task.metric_name}={result['primary_metric']:.5f} obj={info['objective']:.5f}"
-            if result["status"] == "evaluated"
-            else (f"stage1={result['stage1_metric']:.5f}" if result["status"] == "stage1_pruned" else "no_metric")
+        metric = result.get("primary_metric")
+        metric_text = (
+            f"{task.metric_name}={metric:.5f} obj={outcome['objective']:.5f}"
+            if metric is not None and outcome["objective"] is not None
+            else (f"stage1={result['stage1_metric']:.5f}" if "stage1_metric" in result else "no_metric")
         )
-        best_str = f"best={info['best_metric']:.5f}" if info["best_metric"] is not None else "best=n/a"
+        best_text = f" best={outcome['best_metric']:.5f}" if outcome["best_metric"] is not None else ""
+        ens_text = f" ens_gain=+{result['ensemble_gain']:.5f}" if "ensemble_gain" in result else ""
         emit(
             store.root,
-            f"J{job['id']} T{job['island']} {result['status']} ({info['disposition']}) {metric_str} "
-            f"in {elapsed_s:.1f}s [{info['completed']}/{config.search.max_evaluations}] {best_str}",
+            f"J{job['id']}->P{outcome['program_id']} [{branch}] {result['status']} ({outcome['disposition']}) "
+            f"{metric_text}{ens_text} in {result.get('duration_s', 0.0):.1f}s "
+            f"[{outcome['completed']}/{config.search.max_evaluations}]{best_text}",
         )

@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from threading import Condition, Event, Lock
 
-from autoresearch.agent_adapter import AgentAdapter, ProposalResult
+from autoresearch.agent_adapter import AgentAdapter, ProposalResult, ProviderQuotaError
 from autoresearch.config import Config
 from autoresearch.db import Store
 from autoresearch.director import build_brief_for_order, ensure_work_orders
@@ -79,7 +79,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         partner_tag = f"+P{route.partner_id}" if route.partner_id is not None else ""
         emit(
             store.root,
-            f"J{job_id} T{route.island} {route.tier}({model.model_id}) {route.reason} "
+            f"J{job_id} [{route.branch}] {route.tier}({model.model_id}) {route.action} "
             f"par=P{route.parent_id}{partner_tag} -> proposing...",
         )
         started = time.monotonic()
@@ -89,12 +89,19 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                                     check_script_path=check_script)
             try:
                 metadata = adapter.propose(sandbox, model, round_id=job_id, trace_dir=output)
+            except ProviderQuotaError as exc:
+                propose_s = time.monotonic() - started
+                emit(
+                    store.root,
+                    f"J{job_id} [{route.branch}] {route.tier} ABORTING on hard provider error in {propose_s:.1f}s: {exc}",
+                )
+                raise
             except (RuntimeError, OSError) as exc:
                 propose_s = time.monotonic() - started
                 task.verify_integrity()
                 emit(
                     store.root,
-                    f"J{job_id} T{route.island} {route.tier} proposal_failed in {propose_s:.1f}s: {exc}",
+                    f"J{job_id} [{route.branch}] {route.tier} proposal_failed in {propose_s:.1f}s: {exc}",
                 )
                 failed_meta = ProposalResult(0, 0, 0.0, False)
                 with changed:
@@ -118,7 +125,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
                 task.verify_integrity()
                 emit(
                     store.root,
-                    f"J{job_id} T{route.island} {route.tier} contract_failed in {propose_s:.1f}s "
+                    f"J{job_id} [{route.branch}] {route.tier} contract_failed in {propose_s:.1f}s "
                     f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag}): {exc}",
                 )
                 with changed:
@@ -139,7 +146,7 @@ def produce(store: Store, config: Config, adapter: AgentAdapter, task: Task, dat
         smoke_tag = "smoke=ok" if smoke_error is None else "smoke=FAIL"
         emit(
             store.root,
-            f"J{job_id} T{route.island} {route.tier} proposed in {propose_s:.1f}s "
+            f"J{job_id} [{route.branch}] {route.tier} proposed in {propose_s:.1f}s "
             f"(tok={metadata.input_tokens}/{metadata.output_tokens}{check_tag} {smoke_tag})",
         )
         solution = (output / "solution.py").relative_to(store.root).as_posix()

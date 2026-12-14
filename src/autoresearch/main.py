@@ -84,7 +84,7 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
             emit(
                 run,
                 f"START exp={run.name} task={task.name} director={director_tag} "
-                f"islands={config.search.islands} agents={config.search.num_agents} "
+                f"agents={config.search.num_agents} "
                 f"evaluators={config.search.num_evaluators} evals={config.search.max_evaluations} "
                 f"model={config.models.main.model_id} director_model={director_id}",
             )
@@ -99,7 +99,7 @@ def run_campaign(config: Config, run: Path, *, adapter: AgentAdapter | None = No
                 task.verify_integrity()
                 if result["status"] != "evaluated":
                     raise ValueError(f"Baseline must complete all folds, received {result['status']!r}")
-                store.register_baseline(result, objective(result, config.search, task.direction), config.search.islands)
+                store.register_baseline(result, objective(result, config.search, task.direction))
                 baseline = store.baseline()
                 emit(
                     run,
@@ -160,7 +160,6 @@ def build_parser() -> argparse.ArgumentParser:
     required.add_argument("--exp-id", required=True, help="Experiment directory name under runs/<exp-id>")
     required.add_argument("--model", "--flash-model", dest="model", required=True,
                           help="Primary model profile name in configs/models/ or YAML path")
-    required.add_argument("--islands", required=True, type=int, help="Number of portfolio tracks / islands")
     required.add_argument("--agents", required=True, type=int, help="Concurrent agent proposal workers")
     required.add_argument("--evaluators", required=True, type=int, help="Concurrent evaluation workers")
 
@@ -179,11 +178,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     ablation = parser.add_argument_group("ablation switches")
     ablation.add_argument("--no-memory", action="store_true",
-                          help="Disable experiment memory and peer track summaries")
+                          help="Disable experiment memory and peer branch summaries")
     ablation.add_argument("--no-feedback", action="store_true",
                           help="Disable evaluation diagnostics and metric feedback")
     ablation.add_argument("--no-planning", action="store_true",
-                          help="Disable LLM Portfolio Director (uses deterministic fallback)")
+                          help="Disable LLM Tree Director (uses deterministic fallback)")
     return parser
 
 
@@ -192,7 +191,6 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         task=args.task,
         model=args.model,
         director_model=args.director_model,
-        islands=args.islands,
         num_agents=args.agents,
         num_evaluators=args.evaluators,
         max_evaluations=args.max_evaluations,

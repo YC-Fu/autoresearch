@@ -6,7 +6,7 @@ import pytest
 import tasks
 from PIL import Image
 
-from autoresearch.agent_adapter import MockAgentAdapter
+from autoresearch.agent_adapter import MockAgentAdapter, ProviderQuotaError
 from autoresearch.config import (
     AblationConfig,
     Config,
@@ -33,7 +33,6 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
             task="pkdd15_taxi",
             model="qwen4_35b_a3b",
             director_model="claude_opus_5_5",
-            islands=3,
             num_agents=workers,
             num_evaluators=workers,
             max_evaluations=3,
@@ -54,7 +53,7 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
             jobs = list(conn.execute("SELECT * FROM jobs ORDER BY id"))
             plans = list(conn.execute("SELECT * FROM plans ORDER BY id"))
             assert all(job["state"] == "done" and job["cost_usd"] > 0 for job in jobs)
-            assert len(plans) == 1 and plans[0]["trigger"] == "phase1_opening" and plans[0]["tier"] == "director"
+            assert len(plans) >= 2 and plans[0]["trigger"] == "opening" and plans[0]["tier"] == "director"
             assert plans[0]["status"] == "ok" and plans[0]["cost_usd"] > 0
             assert {job["status"] for job in jobs} >= {"evaluated", "stage1_pruned"}
             assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='claimed'").fetchone()[0] == 3
@@ -64,7 +63,7 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
         assert "## Mission" in (run / "proposals/1/round_brief.md").read_text()
         assert (run / "proposals/1/proposal.diff").stat().st_size > 0
         assert (run / "proposals/1/agent_meta.json").is_file()
-        assert (run / "plans/001_phase1_opening/plan_meta.json").is_file()
+        assert (run / "plans/001_opening/plan_meta.json").is_file()
         assert (run / "campaign.log").is_file() and "DONE exp=" in (run / "campaign.log").read_text()
         assert not list((run / "scratch").iterdir())
         runs.append(run)
@@ -89,7 +88,7 @@ def test_mock_campaigns_and_exports(tmp_path, prepared):
     assert (ens_sub["TRAVEL_TIME"] >= elapsed_time(test)).all()
 
     output = analyze(runs)
-    for name in ("best_metric", "island_evolution", "model_cost", "ablation_comparison"):
+    for name in ("best_metric", "branch_evolution", "model_cost", "ablation_comparison"):
         path = output / f"{name}.png"
         assert path.stat().st_size > 1000
         with Image.open(path) as image:
@@ -171,7 +170,7 @@ def mock_proposal(code, brief, round_id):
     config = Config(
         task="auc_example",
         models=ModelsConfig(main=load_model_spec("qwen4_35b_a3b"), director=load_model_spec("claude_opus_5_5")),
-        search=SearchConfig(islands=1, max_evaluations=3, num_agents=1, num_evaluators=1),
+        search=SearchConfig(max_evaluations=3, num_agents=1, num_evaluators=1),
         ablation=AblationConfig(),
         execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
@@ -194,7 +193,6 @@ def test_proposal_and_director_failures_use_instant_fallback(tmp_path, prepared)
         task="pkdd15_taxi",
         model="qwen4_35b_a3b",
         director_model="claude_opus_5_5",
-        islands=2,
         num_agents=1,
         num_evaluators=1,
         max_evaluations=3,
@@ -219,14 +217,48 @@ def test_proposal_and_director_failures_use_instant_fallback(tmp_path, prepared)
     with store.connection() as conn:
         jobs = list(conn.execute("SELECT id, status, smoke_error FROM jobs ORDER BY id"))
         plans = list(conn.execute("SELECT trigger, status, error FROM plans ORDER BY id"))
-        # Director retried on Phase 2 with ZERO cooldown after Phase 1 failure!
-        assert len(plans) == 2
+        assert len(plans) == 3
         assert all(p["status"] == "failed" and "Simulated director" in p["error"] for p in plans)
         assert jobs[0]["status"] == "smoke_failed"
         assert "Simulated 502" in jobs[0]["smoke_error"]
         assert any(j["status"] == "evaluated" for j in jobs[1:])
         belief0 = conn.execute("SELECT axis FROM beliefs WHERE job_id=1").fetchone()
         assert belief0["axis"] == "proposal_adapter"
+
+
+def test_provider_quota_error_aborts_campaign_without_burning_budget(tmp_path, prepared):
+    data, sample, _ = prepared
+    task = load_task("pkdd15_taxi")
+    config = build_config(
+        task="pkdd15_taxi",
+        model="qwen4_35b_a3b",
+        num_agents=1,
+        num_evaluators=1,
+        max_evaluations=5,
+        prepared_dir=str(data),
+        sample_dir=str(sample),
+        env_path=tmp_path / ".env",
+    )
+
+    class QuotaProposeAdapter(MockAgentAdapter):
+        def propose(self, sandbox, model, *, round_id, trace_dir=None):
+            raise ProviderQuotaError("429 insufficient_quota")
+
+    run_p = tmp_path / "quota_propose"
+    with pytest.raises(ProviderQuotaError, match="insufficient_quota"):
+        run_campaign(config, run_p, adapter=QuotaProposeAdapter(task.mock_proposal))
+    with Store(run_p / "state.db").connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE state='done'").fetchone()[0] == 0
+
+    class QuotaPlanAdapter(MockAgentAdapter):
+        def plan(self, prompt, model, *, system_prompt, trace_dir=None):
+            raise ProviderQuotaError("401 invalid_api_key")
+
+    run_d = tmp_path / "quota_plan"
+    with pytest.raises(ProviderQuotaError, match="invalid_api_key"):
+        run_campaign(config, run_d, adapter=QuotaPlanAdapter(task.mock_proposal))
+    with Store(run_d / "state.db").connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
 
 
 def test_director_phases_and_no_planning_end_to_end(tmp_path, monkeypatch):
@@ -281,11 +313,11 @@ def mock_proposal(code, brief, round_id):
     main_model = load_model_spec("gpt62_sol_high")
     task = load_task("portfolio_example")
 
-    # 1. Single-model Pro-only Director across 3 phases (islands=2, evals=8, agents=2, evaluators=2).
+    # 1. Single-model Pro-only Tree Director across opening -> adaptive -> endgame (evals=8, agents=2, evaluators=2).
     cfg = Config(
         task="portfolio_example",
         models=ModelsConfig(main=main_model, director=None),
-        search=SearchConfig(islands=2, max_evaluations=8, num_agents=2, num_evaluators=2),
+        search=SearchConfig(max_evaluations=8, num_agents=2, num_evaluators=2),
         ablation=AblationConfig(),
         execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
@@ -295,18 +327,18 @@ def mock_proposal(code, brief, round_id):
     assert "director=on(main)" in (run_dir / "campaign.log").read_text()
     with Store(run_dir / "state.db").connection() as conn:
         triggers = [r["trigger"] for r in conn.execute("SELECT trigger FROM plans ORDER BY id")]
-        actions = [r["reason"] for r in conn.execute("SELECT reason FROM jobs ORDER BY id")]
-    assert triggers[0] == "phase1_opening"
-    assert "phase2_adaptive" in triggers
-    assert "phase3_polish" in triggers
-    assert actions[:2] == ["seed", "seed"]
-    assert "ensemble_polish" in actions
+        actions = [r["action"] for r in conn.execute("SELECT action FROM jobs ORDER BY id")]
+    assert triggers[0] == "opening"
+    assert "adaptive" in triggers
+    assert "endgame" in triggers
+    assert actions[:2] == ["branch", "branch"]
+    assert "iterate" in actions
 
     # 2. --no-planning uses zero LLM Director calls and runs deterministic fallback cleanly.
     no_plan_cfg = Config(
         task="portfolio_example",
         models=ModelsConfig(main=main_model, director=None),
-        search=SearchConfig(islands=2, max_evaluations=6, num_agents=2, num_evaluators=2),
+        search=SearchConfig(max_evaluations=6, num_agents=2, num_evaluators=2),
         ablation=AblationConfig(enable_planning=False),
         execution=ExecutionConfig(prepared_dir=str(data), sample_dir=str(sample)),
     )
@@ -316,7 +348,7 @@ def mock_proposal(code, brief, round_id):
     assert summary_np["completed"] == 6
     assert adapter_np.plan_calls == []
     assert "director=off(fallback)" in (run_np / "campaign.log").read_text()
-    assert "### Portfolio Guardrails & Lessons" not in (run_np / "proposals/1/round_brief.md").read_text()
+    assert "### Director Guardrails & Lessons" not in (run_np / "proposals/1/round_brief.md").read_text()
 
 
 def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
@@ -328,7 +360,6 @@ def test_final_test_allow_incomplete_exports_while_locked(tmp_path, prepared):
         task="pkdd15_taxi",
         model="qwen4_35b_a3b",
         director_model="claude_opus_5_5",
-        islands=1,
         num_agents=1,
         num_evaluators=1,
         max_evaluations=1,
