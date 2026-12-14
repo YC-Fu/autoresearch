@@ -6,6 +6,7 @@ from .evaluate import (
     ensemble_diagnostics,
     evaluate,
     evaluate_ensemble,
+    generate_eda,
     smoke_test,
 )
 from .final_test import final_test, final_test_ensemble

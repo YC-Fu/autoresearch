@@ -1,0 +1,234 @@
+"""Core v5 tests: config, hardware env, Step 0 EDA, Milestone Advisor, and ablation isolation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from autoresearch.advisor import (
+    apply_advisor_decision,
+    build_round_brief,
+    detect_advisor_trigger,
+    parse_advisor_json,
+    resolve_branch_ensemble_reference,
+)
+from autoresearch.config import AblationConfig, ModelSpec, build_config, build_worker_env, default_evaluator_threads
+from autoresearch.db import Store
+from autoresearch.eda import strip_baseline_slices_section
+from autoresearch.task import EnsembleResult, load_task
+
+
+def _mock_model() -> ModelSpec:
+    return ModelSpec(
+        provider="mock",
+        base_url_env="MOCK_BASE_URL",
+        api_key_env="MOCK_API_KEY",
+        model_id="mock-model",
+        reasoning_effort="medium",
+        timeout_s=60,
+    )
+
+
+def test_default_evaluator_threads_and_worker_env():
+    threads = default_evaluator_threads(2)
+    assert 2 <= threads <= 6
+    env = build_worker_env(4, gpu_mem_fraction=0.45, isolated=True)
+    assert env["OMP_NUM_THREADS"] == "4"
+    assert env["AUTORESEARCH_NUM_THREADS"] == "4"
+    assert env["AUTORESEARCH_GPU_MEM_FRACTION"] == "0.45"
+    assert "PYTORCH_CUDA_ALLOC_CONF" in env
+    if Path("/usr/lib/wsl/lib").is_dir():
+        assert "/usr/lib/wsl/lib" in env.get("LD_LIBRARY_PATH", "")
+
+
+def test_build_config_and_ablation_flags():
+    cfg = build_config(
+        task="prudential_life",
+        model=_mock_model(),
+        num_agents=2,
+        num_evaluators=2,
+        max_evaluations=15,
+        milestone_every=5,
+        ablation=AblationConfig(enable_memory=False, enable_feedback=False, enable_planning=False),
+    )
+    assert cfg.task == "prudential_life"
+    assert cfg.models.main.model_id == "mock-model"
+    assert cfg.search.milestone_every == 5
+    assert cfg.execution.timeout_s == 600
+    assert cfg.search.soft_runtime_s == 300
+    assert cfg.ablation.enable_planning is False
+    assert cfg.ablation.enable_memory is False
+    assert cfg.ablation.enable_feedback is False
+
+
+def test_strip_baseline_slices_section():
+    md = (
+        "# Step 0 EDA\n\n"
+        "## Dataset Overview\n- rows=100\n\n"
+        "## Baseline High-Weight Error Slice Profile (P1)\n- slice A: 0.5\n\n"
+        "## Domain EDA\n- detail\n"
+    )
+    stripped = strip_baseline_slices_section(md)
+    assert "Dataset Overview" in stripped
+    assert "Domain EDA" in stripped
+    assert "Baseline High-Weight Error Slice Profile" not in stripped
+
+
+def test_advisor_trigger_cadence_and_family_dedup(tmp_path: Path):
+    task = load_task("prudential_life")
+    cfg = build_config(
+        task="prudential_life",
+        model=_mock_model(),
+        num_agents=2,
+        num_evaluators=2,
+        max_evaluations=20,
+        milestone_every=5,
+    )
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    store.register_baseline(
+        {"primary_metric": 0.55, "mean_metric": 0.55, "fold_std": 0.01, "overfit_gap": 0.02},
+        0.55,
+    )
+
+    assert detect_advisor_trigger(store, cfg.search) == "opening"
+
+    raw = json.dumps({
+        "summary": "Opening tracks",
+        "global_lessons": ["Lesson 1"],
+        "branches": [
+            {"name": "lgbm-reg", "family": "lightgbm", "strategy": "LGBM", "priority": 2},
+            {"name": "lgbm-dup", "family": "lightgbm", "strategy": "Dup", "priority": 1},
+            {"name": "cat-ord", "family": "catboost", "strategy": "Cat", "priority": 2},
+            {"name": "mlp-tab", "family": "pytorch_mlp", "strategy": "MLP", "priority": 1},
+        ],
+        "retire_branches": [],
+    })
+    parsed = parse_advisor_json(raw)
+    apply_advisor_decision(store, cfg, task, parsed, trigger="opening", advisory_id=None)
+    active = store.branches(active_only=True)
+    assert len(active) == 3
+    assert {str(b["name"]) for b in active} == {"lgbm-reg", "cat-ord", "mlp-tab"}
+    assert store.global_lessons() == ["Lesson 1"]
+
+    # Between milestones: 0 advisor triggers
+    assert detect_advisor_trigger(store, cfg.search) is None
+
+    # All branches stagnant >= 3 after >= 3 completed evals -> stagnation trigger
+    with store.connection(write=True) as conn:
+        for jid in (1, 2, 3):
+            conn.execute(
+                "INSERT INTO jobs(id, parent_id, branch, action, state, finished_order) VALUES (?, 1, 'lgbm-reg', 'iterate', 'done', ?)",
+                (jid, jid),
+            )
+        conn.execute("UPDATE branches SET stagnation=3 WHERE state='active'")
+    assert detect_advisor_trigger(store, cfg.search) == "stagnation"
+
+
+def test_round_brief_ablation_isolation_and_ensemble_reference(tmp_path: Path):
+    task = load_task("prudential_life")
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    p1 = store.register_baseline(
+        {"primary_metric": 0.55, "mean_metric": 0.55, "fold_std": 0.01, "overfit_gap": 0.02},
+        0.55,
+    )
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline" / "solution.py").write_text("# p1\n")
+    (tmp_path / "baseline" / "diagnostics.json").write_text(json.dumps({
+        "primary_metric": 0.55, "overfit_gap": 0.02, "fold_std": 0.01,
+        "slices": {"BMI": {"<0.38": {"count": 100, "qwk": 0.50}}},
+    }))
+
+    store.upsert_branch(name="lgbm-reg", family="lightgbm", strategy="LGBM reg", priority=2)
+    with store.connection(write=True) as conn:
+        conn.execute(
+            """INSERT INTO jobs(id, parent_id, branch, action, state) VALUES (1, ?, 'lgbm-reg', 'iterate', 'done')""",
+            (p1,),
+        )
+        conn.execute(
+            """INSERT INTO jobs(id, parent_id, branch, action, state) VALUES (2, ?, 'lgbm-reg', 'iterate', 'done')""",
+            (p1,),
+        )
+        conn.execute(
+            """INSERT INTO programs(job_id, parent_id, branch, solution_path, oof_path, diagnostics_path,
+               primary_metric, mean_metric, fold_std, overfit_gap, objective, accepted)
+               VALUES (1, ?, 'lgbm-reg', 'programs/p2/solution.py', 'programs/p2/oof_preds.npy',
+                       'programs/p2/diagnostics.json', 0.58, 0.58, 0.01, 0.05, 0.58, 1)""",
+            (p1,),
+        )
+        p2 = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            """INSERT INTO branch_ledger(branch, job_id, program_id, parent_id, outcome, reason,
+               axis, changes_json, hypothesis, rationale, primary_metric, delta_vs_parent)
+               VALUES ('lgbm-reg', 1, ?, ?, 'win', 'new_best', 'features',
+                       '["Added BMI*Age"]', 'BMI*Age', 'Interaction', 0.58, 0.03)""",
+            (p2, p1),
+        )
+    (tmp_path / "programs" / "p2").mkdir(parents=True)
+    (tmp_path / "programs" / "p2" / "solution.py").write_text("# p2\n")
+    (tmp_path / "programs" / "p2" / "diagnostics.json").write_text(json.dumps({
+        "primary_metric": 0.58, "overfit_gap": 0.05, "fold_std": 0.01,
+        "slices": {"BMI": {"<0.38": {"count": 100, "qwk": 0.52}}},
+    }))
+    store.replace_global_lessons(None, ["Missing count is predictive."])
+
+    # Ensemble reference resolves when branch's highest-weight node differs from parent_id
+    with store.connection(write=True) as conn:
+        conn.execute(
+            """INSERT INTO programs(job_id, parent_id, branch, solution_path, oof_path, diagnostics_path,
+               primary_metric, mean_metric, fold_std, overfit_gap, objective, accepted)
+               VALUES (2, ?, 'lgbm-reg', 'programs/p3/solution.py', 'programs/p3/oof_preds.npy',
+                       'programs/p3/diagnostics.json', 0.57, 0.57, 0.01, 0.02, 0.57, 1)""",
+            (p1,),
+        )
+        p3 = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    ens = EnsembleResult(
+        weights={p3: 0.6, p2: 0.4},
+        ensemble_metric=0.60,
+        best_single_metric=0.58,
+        best_single_id=p2,
+        single_metrics={p2: 0.58, p3: 0.57},
+        gain=0.02,
+        loo_drops={p3: 0.02, p2: 0.03},
+        blended_oof=np.zeros(10),
+        pairwise_corr={},
+        extra={},
+    )
+    ref = resolve_branch_ensemble_reference(store, "lgbm-reg", p2, ens)
+    assert ref is not None and ref["program_id"] == p3
+
+    assignment = {
+        "branch": "lgbm-reg", "family": "lightgbm", "strategy": "LGBM reg",
+        "action": "iterate", "parent_id": p2, "partner_id": None, "directive": "Focus on BMI",
+    }
+
+    # Full mode
+    cfg_full = build_config(task="prudential_life", model=_mock_model(), num_agents=2, num_evaluators=2)
+    _, full_brief, _, _ = build_round_brief(store, 1, assignment, cfg_full, task, None, has_check_script=True)
+    assert "Validated Wins" in full_brief
+    assert "Missing count is predictive." in full_brief
+    assert "overfit_gap" in full_brief
+    assert "Focus on BMI" in full_brief
+
+    # --no-memory
+    cfg_nm = build_config(
+        task="prudential_life", model=_mock_model(), num_agents=2, num_evaluators=2,
+        ablation=AblationConfig(enable_memory=False),
+    )
+    _, nm_brief, _, _ = build_round_brief(store, 1, assignment, cfg_nm, task, None, has_check_script=True)
+    assert "Validated Wins" not in nm_brief
+    assert "Missing count is predictive." not in nm_brief
+
+    # --no-feedback
+    cfg_nf = build_config(
+        task="prudential_life", model=_mock_model(), num_agents=2, num_evaluators=2,
+        ablation=AblationConfig(enable_feedback=False),
+    )
+    _, nf_brief, _, _ = build_round_brief(store, 1, assignment, cfg_nf, task, None, has_check_script=True)
+    assert "overfit_gap" not in nf_brief
+    assert "fold_std" not in nf_brief
+    assert "<0.38" not in nf_brief
+    assert "Error Slices" not in nf_brief

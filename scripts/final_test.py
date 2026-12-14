@@ -1,4 +1,4 @@
-"""Evaluate the winner of a finished campaign using the task's final test."""
+"""Evaluate the winner or ensemble of a finished campaign using the task's final test."""
 
 from __future__ import annotations
 
@@ -54,6 +54,7 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
             raise ValueError("Prepared inputs differ from the campaign manifest")
         output = run / "final_eval"
         output.mkdir(exist_ok=True)
+        num_threads = int(execution.get("evaluator_threads", 4))
         if ensemble:
             if task.final_test_ensemble is None:
                 raise ValueError(f"Task {task.name!r} does not implement final_test_ensemble")
@@ -61,24 +62,32 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
             candidates = [
                 {
                     "program_id": int(row["id"]),
-                    "branch": row["branch"] if "branch" in row.keys() else f"T{row['island']}",
+                    "branch": row["branch"],
                     "solution_path": run / row["solution_path"],
                     "oof_path": run / row["oof_path"],
+                    "oof_proba_path": (run / row["oof_proba_path"]) if row["oof_proba_path"] else None,
                     "primary_metric": float(row["primary_metric"]),
                 }
                 for row in pool
             ]
+            extra_kwargs = {}
+            if "num_threads" in inspect.signature(task.final_test_ensemble).parameters:
+                extra_kwargs["num_threads"] = num_threads
             result = task.final_test_ensemble(
                 candidates, prepared, output,
                 raw_dir=resolved_raw_dir, private_dir=private_dir, timeout_s=execution["timeout_s"],
+                **extra_kwargs,
             )
             task.verify_integrity()
             report = {**result, **metadata, "program_ids": [m["program_id"] for m in result["members"]]}
         else:
             winner = store.winner()
+            sig_params = inspect.signature(task.final_test).parameters
             extra_kwargs = {}
-            if winner["oof_path"] and "oof_path" in inspect.signature(task.final_test).parameters:
+            if winner["oof_path"] and "oof_path" in sig_params:
                 extra_kwargs["oof_path"] = run / winner["oof_path"]
+            if "num_threads" in sig_params:
+                extra_kwargs["num_threads"] = num_threads
             result = task.final_test(
                 run / winner["solution_path"], prepared, output,
                 raw_dir=resolved_raw_dir, private_dir=private_dir, timeout_s=execution["timeout_s"],
@@ -100,7 +109,7 @@ def main() -> None:
                         help="Raw competition data directory (defaults to <prepared_dir>/../raw)")
     parser.add_argument("--private-dir", type=Path, default=Path("private_test"))
     parser.add_argument("--ensemble", action="store_true",
-                        help="Blend top archive branches using OOF convex weights")
+                        help="Blend or stack top archive branches using OOF nested-CV")
     parser.add_argument("--allow-incomplete", action="store_true",
                         help="Export a live or partially finished campaign without waiting for max_evaluations")
     args = parser.parse_args()

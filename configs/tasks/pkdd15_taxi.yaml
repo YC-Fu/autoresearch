@@ -1,7 +1,7 @@
 prepared_dir: data/prepared
 sample_dir: data/sample
 timeout_s: 1200
-soft_runtime_s: 240
+soft_runtime_s: 360
 stage1_margin: 0.20
 fold_std_weight: 0.10
 overfit_weight: 0.05

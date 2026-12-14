@@ -82,6 +82,7 @@ class Task:
     final_test_ensemble: Callable[..., dict] | None = None
     evaluate_ensemble: Callable[..., EnsembleResult] | None = None
     ensemble_diagnostics: Callable[..., dict] | None = None
+    generate_eda: Callable[[object, dict], str] | None = None
 
     @property
     def program_md_path(self) -> Path:
@@ -172,7 +173,6 @@ def default_evaluate_ensemble(
     oof_matrix = np.column_stack(oofs)
     pairwise_corr = pairwise_correlations(program_ids, residual_matrix)
 
-    # Use provided primary_metric when available; otherwise fall back to residual RMSE for minimize tasks.
     single_metrics: dict[int, float] = {}
     has_primary = all(c.get("primary_metric") is not None for c in candidates)
     for pid, cand, res in zip(program_ids, candidates, residuals, strict=True):
@@ -188,7 +188,6 @@ def default_evaluate_ensemble(
     best_single_id = program_ids[best_single_idx]
     best_single_metric = single_metrics[best_single_id]
 
-    # Never optimize residual MSE on maximize tasks without a task-native metric hook.
     if len(candidates) == 1 or task.direction is Direction.MAXIMIZE or has_primary:
         return EnsembleResult(
             weights={best_single_id: 1.0},
@@ -200,7 +199,7 @@ def default_evaluate_ensemble(
             loo_drops={best_single_id: 0.0},
             blended_oof=oofs[best_single_idx].copy(),
             pairwise_corr=pairwise_corr,
-            extra={"fallback": True},
+            extra={"method": "single", "fallback": True},
         )
 
     raw_weights = _fit_residual_convex_weights(residual_matrix)
@@ -223,7 +222,7 @@ def default_evaluate_ensemble(
             loo_drops={best_single_id: 0.0},
             blended_oof=oofs[best_single_idx].copy(),
             pairwise_corr=pairwise_corr,
-            extra={"fallback": True},
+            extra={"method": "single", "fallback": True},
         )
 
     loo_drops: dict[int, float] = {}
@@ -247,7 +246,7 @@ def default_evaluate_ensemble(
         loo_drops=loo_drops,
         blended_oof=oof_matrix[:, keep_idx] @ weights,
         pairwise_corr=pairwise_corr,
-        extra={"fallback": True},
+        extra={"method": "linear_blend", "fallback": True},
     )
 
 
@@ -259,7 +258,7 @@ def evaluate_task_ensemble(
     min_weight: float = 0.05,
     max_members: int = 5,
 ) -> EnsembleResult:
-    """Single authoritative ensemble evaluation entry point for Director, acceptance, and tests."""
+    """Single authoritative ensemble/stacking evaluation entry point."""
     if task.evaluate_ensemble is not None:
         return task.evaluate_ensemble(data, candidates, min_weight=min_weight, max_members=max_members)
     return default_evaluate_ensemble(task, data, candidates, min_weight=min_weight, max_members=max_members)
@@ -291,23 +290,18 @@ def load_task(name: str, *, expected_hashes: dict[str, str] | None = None) -> Ta
         if not callable(function):
             raise TypeError(f"Task {name!r} must define a callable {hook}")
         hooks[hook] = function
-    mock_proposal = getattr(module, "mock_proposal", None)
-    if mock_proposal is not None and not callable(mock_proposal):
-        raise TypeError(f"Task {name!r} mock_proposal must be callable")
-    final_test_ensemble = getattr(module, "final_test_ensemble", None)
-    if final_test_ensemble is not None and not callable(final_test_ensemble):
-        raise TypeError(f"Task {name!r} final_test_ensemble must be callable")
-    evaluate_ensemble = getattr(module, "evaluate_ensemble", None)
-    if evaluate_ensemble is not None and not callable(evaluate_ensemble):
-        raise TypeError(f"Task {name!r} evaluate_ensemble must be callable")
-    ensemble_diagnostics = getattr(module, "ensemble_diagnostics", None)
-    if ensemble_diagnostics is not None and not callable(ensemble_diagnostics):
-        raise TypeError(f"Task {name!r} ensemble_diagnostics must be callable")
+    optional = {}
+    for hook in ("mock_proposal", "final_test_ensemble", "evaluate_ensemble", "ensemble_diagnostics", "generate_eda"):
+        fn = getattr(module, hook, None)
+        if fn is not None and not callable(fn):
+            raise TypeError(f"Task {name!r} {hook} must be callable")
+        optional[hook] = fn
     return Task(
-        name, directory, hashes, metric_name, direction,
-        mock_proposal=mock_proposal,
-        final_test_ensemble=final_test_ensemble,
-        evaluate_ensemble=evaluate_ensemble,
-        ensemble_diagnostics=ensemble_diagnostics,
+        name,
+        directory,
+        hashes,
+        metric_name,
+        direction,
+        **optional,
         **hooks,
     )

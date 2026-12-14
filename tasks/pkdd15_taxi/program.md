@@ -32,16 +32,17 @@ def fit_and_predict(
 
 训练表含 `TRAVEL_TIME`（完整历史语料约 170 万行）。验证表与可选测试表只含输入字段。按各输入表的行顺序返回一维 NumPy 数组 `(val_preds, test_preds)`，单位为秒，长度与对应输入表一致，所有值必须有限且非负。`test_df` 为 `None` 时 `test_preds` 必须为 `None`。评估器也会使用按快照长度偏倚抽样的训练前缀作为可选测试输入，测量训练拟合误差。
 
-遵守竞赛规则和数据使用条款。只从训练表拟合模型和特征统计，只在预测阶段使用验证及测试特征。禁止访问验证或测试标签、修改评估层、利用样本标识推断标签、跨折共享拟合状态，或用最终测试结果调参。
+遵守防泄漏硬底线：只从训练表拟合模型和特征统计，只在预测阶段使用验证及测试特征。禁止访问验证或测试标签、修改评估层、利用样本标识推断标签、跨折共享拟合状态，或用最终测试结果调参。
 
 ## 运行环境与沙箱自检
 
-- 可用核心库：`numpy`、`pandas`、`scipy`（含 `scipy.spatial.cKDTree`）、`scikit-learn`、`lightgbm`、`xgboost`。
-- 正式评估在单线程环境（`OMP_NUM_THREADS=1`）下执行 **5 折时间切分验证**：每折覆盖一个完整历史周，包含与官方 `test.csv` 同星期同时刻的 5 个快照（5 折共 25 个快照，约 1,300 行验证样本），总限时通常为 1,200 秒（单折平均约 240 秒）。请根据单核预算合理控制训练样本量和特征计算开销。
-- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`，它会校验接口、`test_df=None`、`hypothesis.json` 格式，并在一份与正式 5 折验证集完全隔离的早期训练集内部小开发集（`data_sample/dev_*`）上输出内部 dev RMSLE、切片表现与耗时，帮助及早发现字段写反、常数退化或超时风险。不要自行编写完整 CV 或扫参脚本。
+- 可用核心库：`numpy`、`pandas`、`scipy`（含 `scipy.spatial.cKDTree`）、`scikit-learn`、`lightgbm`、`xgboost`、`catboost`、`optuna`、`torch`（CUDA 可用）。
+- 多核与 GPU：评估器根据并行度动态分配 CPU 线程（可通过 `int(os.environ.get("AUTORESEARCH_NUM_THREADS", "4"))` 读取并传给 `n_jobs`/`thread_count`），并透传本机 NVIDIA GPU。使用 PyTorch 或 GPU 加速时注意控制显存占用与 batch size，训练结束后及时释放显存。
+- 正式评估执行 **5 折时间切分验证**：每折覆盖一个完整历史周，包含与官方 `test.csv` 同星期同时刻的 5 个快照（5 折共 25 个快照，约 1,300 行验证样本），默认硬超时 1,200 秒。多分支融合时评估器会自动对比 log 空间凸组合与正则化嵌套 CV Level-2 Ridge Stacking。
+- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`（每轮最多 2–3 次快筛），它会校验接口、`test_df=None`、`hypothesis.json` 格式，并在隔离的 Fold-0 开发切片上输出 RMSLE、`overfit_gap`、误差切片与耗时。
 
 ## 本地准备与最终测试
 
 - 合成数据：`uv run python tasks/pkdd15_taxi/prepare_data.py --synthetic`
 - 正式数据：将 Kaggle 官方 `train.csv` 和 `test.csv` 放入 `data/raw/`，运行 `uv run python tasks/pkdd15_taxi/prepare_data.py`
-- 最终测试：`uv run python scripts/final_test.py runs/<exp_id>`
+- 最终测试：`uv run python scripts/final_test.py runs/<exp_id>`（或加 `--ensemble` 导出多分支融合/Stacking 提交）

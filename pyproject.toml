@@ -3,7 +3,19 @@ name = "autoresearch"
 version = "0.1.0"
 description = "Reproducible model search with pluggable research tasks"
 requires-python = ">=3.11"
-dependencies = ["numpy", "pandas", "scikit-learn", "lightgbm", "xgboost", "pyyaml", "matplotlib"]
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "scikit-learn",
+    "lightgbm",
+    "xgboost",
+    "catboost",
+    "optuna",
+    "torch",
+    "pyyaml",
+    "matplotlib",
+]
 
 [dependency-groups]
 dev = [
@@ -26,3 +38,11 @@ packages = ["src/autoresearch", "tasks"]
 name = "pypi"
 url = "https://pypi.org/simple"
 default = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

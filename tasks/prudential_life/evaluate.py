@@ -1,4 +1,4 @@
-"""Frozen QWK metric, isolated candidate runner and slice diagnostics for Prudential."""
+"""Frozen QWK metric, isolated candidate runner, nested-CV stacking, and EDA for Prudential."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import Ridge
 from sklearn.metrics import cohen_kappa_score
 
+from autoresearch.config import build_worker_env
 from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import FEATURE_COLUMNS, TARGET
@@ -29,6 +31,7 @@ TASK_DIR = Path(__file__).resolve().parent
 KEYWORD_COLUMNS = [f"Medical_Keyword_{i}" for i in range(1, 49)]
 DEFAULT_THRESHOLDS = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], dtype=np.float64)
 _QWK_WEIGHTS = np.square(np.subtract.outer(np.arange(8), np.arange(8))).astype(np.float64)
+_RIDGE_ALPHAS = (0.1, 1.0, 10.0, 100.0, 500.0)
 
 
 def discretize_predictions(predictions: np.ndarray) -> np.ndarray:
@@ -101,7 +104,6 @@ def _fit_thresholds(oof_preds: np.ndarray, oof_targets: np.ndarray) -> tuple[np.
     lo_bound = min(1.0, p_min) - 0.5 * spread
     hi_bound = max(8.0, p_max) + 0.5 * spread
 
-    # Compare default midpoints and empirical target-CDF quantiles (affine-invariant).
     cum_freq = np.clip(np.cumsum(hist_t)[:-1] / n, 1e-6, 1.0 - 1e-6)
     q_init = np.quantile(sorted_preds, cum_freq).astype(np.float64)
     for k in range(1, 7):
@@ -215,6 +217,118 @@ def _evaluate_blend_oof(blended_oof: np.ndarray, oof_targets: np.ndarray,
     return float(score), chosen
 
 
+def _build_stacking_features(
+    candidates: list[dict],
+    n_rows: int,
+    selected_indices: list[int],
+) -> tuple[np.ndarray, list[tuple[int, int, int]], list[int]]:
+    """Build meta-feature matrix from 1D OOF + optional 2D OOF probabilities."""
+    blocks: list[np.ndarray] = []
+    member_slices: list[tuple[int, int, int]] = []
+    use_proba_ids: list[int] = []
+    col_offset = 0
+    for idx in selected_indices:
+        cand = candidates[idx]
+        pid = int(cand["program_id"])
+        oof_1d = validate_predictions(np.asarray(cand["oof"], dtype=np.float64), n_rows).reshape(-1, 1)
+        proba = cand.get("oof_proba")
+        if (
+            isinstance(proba, np.ndarray)
+            and proba.ndim == 2
+            and proba.shape[0] == n_rows
+            and proba.shape[1] in (7, 8)
+            and np.isfinite(proba).all()
+        ):
+            block = np.hstack([oof_1d, proba.astype(np.float64)])
+            use_proba_ids.append(pid)
+        else:
+            block = oof_1d
+        blocks.append(block)
+        member_slices.append((pid, col_offset, col_offset + block.shape[1]))
+        col_offset += block.shape[1]
+    return np.hstack(blocks), member_slices, use_proba_ids
+
+
+def _ridge_loo_predictions(x_tr: np.ndarray, y_tr: np.ndarray, alpha: float) -> tuple[Ridge, np.ndarray]:
+    """Fit Ridge(alpha) and return exact closed-form LOO predictions on training rows."""
+    model = Ridge(alpha=float(alpha))
+    model.fit(x_tr, y_tr)
+    y_hat = model.predict(x_tr)
+    x_c = x_tr - np.mean(x_tr, axis=0, keepdims=True)
+    u, s, _ = np.linalg.svd(x_c, full_matrices=False)
+    shrink = (s ** 2) / (s ** 2 + float(alpha))
+    h_diag = np.sum((u ** 2) * shrink[None, :], axis=1) + 1.0 / max(len(y_tr), 1)
+    denom = np.maximum(1.0 - h_diag, 1e-6)
+    y_loo = y_tr - (y_tr - y_hat) / denom
+    return model, y_loo
+
+
+def _evaluate_qwk_ridge_stacking(
+    oof_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+    candidates: list[dict],
+    selected_indices: list[int],
+) -> tuple[float, np.ndarray, np.ndarray | None, float, dict[int, float], list[int]]:
+    """Strict nested-CV Level-2 Ridge stacking with exact Ridge LOO threshold fitting per outer fold."""
+    y_true = np.asarray(oof_targets, dtype=np.int64)
+    y_float = y_true.astype(np.float64)
+    x_meta, member_slices, use_proba_ids = _build_stacking_features(candidates, len(y_true), selected_indices)
+
+    best_score = -1.0
+    best_oof = np.zeros(len(y_true), dtype=np.float64)
+    best_thresholds: np.ndarray | None = None
+    best_alpha = _RIDGE_ALPHAS[0]
+    best_coef_abs: np.ndarray | None = None
+
+    for alpha in _RIDGE_ALPHAS:
+        oof_pred = np.empty(len(y_true), dtype=np.float64)
+        oof_disc = np.empty(len(y_true), dtype=np.int64)
+        fold_thresholds: list[np.ndarray] = []
+        fold_coefs: list[np.ndarray] = []
+        valid = True
+        for fold_idx in range(n_folds):
+            train_mask = fold_ids != fold_idx
+            val_mask = ~train_mask
+            if not np.any(train_mask) or not np.any(val_mask):
+                valid = False
+                break
+            x_tr = x_meta[train_mask]
+            x_va = x_meta[val_mask]
+            mean = np.mean(x_tr, axis=0)
+            std = np.std(x_tr, axis=0)
+            std = np.where(std > 1e-8, std, 1.0)
+            x_tr_s = (x_tr - mean) / std
+            x_va_s = (x_va - mean) / std
+            model, y_loo = _ridge_loo_predictions(x_tr_s, y_float[train_mask], alpha)
+            th, _ = _fit_thresholds(y_loo, y_true[train_mask])
+            fold_thresholds.append(th)
+            fold_coefs.append(np.abs(np.asarray(model.coef_, dtype=np.float64)))
+            va_pred = model.predict(x_va_s)
+            oof_pred[val_mask] = va_pred
+            oof_disc[val_mask] = _apply_thresholds(va_pred, th)
+        if not valid:
+            continue
+        score = float(qwk(y_true, oof_disc))
+        if score > best_score:
+            best_score = score
+            best_oof = oof_pred
+            best_thresholds = np.sort(np.mean(fold_thresholds, axis=0))
+            best_alpha = float(alpha)
+            best_coef_abs = np.mean(fold_coefs, axis=0)
+
+    member_weights: dict[int, float] = {}
+    if best_coef_abs is not None:
+        raw = {pid: float(np.sum(best_coef_abs[s:e])) for pid, s, e in member_slices}
+        total = sum(raw.values())
+        if total > 1e-12:
+            member_weights = {pid: val / total for pid, val in raw.items()}
+        else:
+            equal = 1.0 / len(member_slices)
+            member_weights = {pid: equal for pid, _, _ in member_slices}
+    return best_score, best_oof, best_thresholds, best_alpha, member_weights, use_proba_ids
+
+
 def _select_qwk_ensemble(
     oof_matrix: np.ndarray,
     oof_targets: np.ndarray,
@@ -246,8 +360,6 @@ def _select_qwk_ensemble(
             blend_matrix = oof_matrix
 
         cap = max(1, min(n_models, max_members))
-        # Stage 1: diversity-aware greedy forward selection from best_single_idx.
-        # Avoids locking all `cap` slots to near-clone top-k singles when n_models > cap.
         while True:
             n_active = int(np.count_nonzero(weights > 0.0))
             if n_active >= cap:
@@ -272,7 +384,6 @@ def _select_qwk_ensemble(
                 break
             best_score, best_thresholds, weights = best_add
 
-        # Stage 2: refine weights on active members + prune + single swap check if full.
         for step in (0.25, 0.125, 0.0625):
             if step < min_weight - 1e-12:
                 continue
@@ -359,11 +470,10 @@ def _evaluate_qwk_ensemble(
         member_stats[pid] = {"mean": mean, "std": std}
     blend_matrix = np.column_stack(std_cols) if standardize else oof_matrix
 
-    # Scale-invariant ordinal error correlation between candidates.
     y_std, _, _ = _standardize_for_blend(y_true.astype(np.float64))
     pairwise_corr = pairwise_correlations(program_ids, np.column_stack(std_cols) - y_std[:, None])
 
-    keep_idx, weights, ensemble_metric, chosen_thresholds, single_scores, best_single_idx, best_single_metric = (
+    keep_idx, weights, linear_metric, chosen_thresholds, single_scores, best_single_idx, best_single_metric = (
         _select_qwk_ensemble(
             oof_matrix, y_true, fold_ids, n_folds,
             min_weight=min_weight, min_gain=min_gain, max_members=max_members, standardize=standardize,
@@ -371,29 +481,93 @@ def _evaluate_qwk_ensemble(
     )
     single_metrics = {pid: float(score) for pid, score in zip(program_ids, single_scores, strict=True)}
     best_single_id = program_ids[best_single_idx]
+
+    # Compare linear simplex blend vs regularized nested-CV Level-2 Ridge Stacking.
+    stack_indices = list(keep_idx)
+    if len(stack_indices) < min(len(candidates), max_members):
+        order = [int(i) for i in np.argsort(single_scores)[::-1]]
+        for idx in order:
+            if idx not in stack_indices:
+                stack_indices.append(idx)
+            if len(stack_indices) >= min(len(candidates), max_members):
+                break
+
+    use_stacking = False
+    stack_score = -1.0
+    stack_oof: np.ndarray | None = None
+    stack_thresholds: np.ndarray | None = None
+    stack_alpha = 10.0
+    stack_weights: dict[int, float] = {}
+    stack_proba_ids: list[int] = []
+    if len(stack_indices) >= 2 and n_folds >= 2:
+        (
+            stack_score,
+            stack_oof,
+            stack_thresholds,
+            stack_alpha,
+            stack_weights,
+            stack_proba_ids,
+        ) = _evaluate_qwk_ridge_stacking(y_true, fold_ids, n_folds, candidates, stack_indices)
+        if stack_score > max(linear_metric, best_single_metric) + min_gain:
+            use_stacking = True
+
+    if use_stacking and stack_oof is not None:
+        ensemble_metric = float(stack_score)
+        blended_oof = stack_oof
+        final_weights = stack_weights
+        loo_drops = {
+            pid: max(0.0, ensemble_metric - single_metrics.get(pid, best_single_metric))
+            for pid in final_weights
+        }
+        extra: dict[str, object] = {
+            "method": "ridge_stacking",
+            "ridge_alpha": stack_alpha,
+            "stack_member_ids": [program_ids[idx] for idx in stack_indices],
+            "use_proba_ids": stack_proba_ids,
+            "linear_blend_metric": float(linear_metric),
+            "thresholds": [round(float(t), 5) for t in stack_thresholds] if stack_thresholds is not None else None,
+            "thresholds_raw": stack_thresholds,
+            "standardized": True,
+            "member_stats": {program_ids[idx]: member_stats[program_ids[idx]] for idx in stack_indices},
+        }
+        return EnsembleResult(
+            weights=final_weights,
+            ensemble_metric=ensemble_metric,
+            best_single_metric=float(best_single_metric),
+            best_single_id=best_single_id,
+            single_metrics=single_metrics,
+            gain=max(0.0, float(ensemble_metric - best_single_metric)),
+            loo_drops=loo_drops,
+            blended_oof=blended_oof,
+            pairwise_corr=pairwise_corr,
+            extra=extra,
+        )
+
     used_standardized = bool(standardize and len(keep_idx) > 1)
     if used_standardized:
         blended_oof = blend_matrix[:, keep_idx] @ weights
     else:
         blended_oof = oof_matrix[:, keep_idx[0]].copy()
 
-    loo_drops: dict[int, float] = {}
+    loo_drops = {}
     for pos, idx in enumerate(keep_idx):
         pid = program_ids[idx]
         if len(keep_idx) == 1:
             loo_drops[pid] = 0.0
         elif len(keep_idx) == 2:
             other_idx = keep_idx[1 - pos]
-            loo_drops[pid] = max(0.0, ensemble_metric - single_scores[other_idx])
+            loo_drops[pid] = max(0.0, linear_metric - single_scores[other_idx])
         else:
             rem_positions = [p for p in range(len(keep_idx)) if p != pos]
             rem_idx = [keep_idx[p] for p in rem_positions]
             rem_w = weights[rem_positions].copy()
             rem_w /= float(rem_w.sum())
             loo_metric, _ = _evaluate_blend_oof(blend_matrix[:, rem_idx] @ rem_w, y_true, fold_ids, n_folds)
-            loo_drops[pid] = max(0.0, ensemble_metric - loo_metric)
+            loo_drops[pid] = max(0.0, linear_metric - loo_metric)
 
-    extra: dict[str, object] = {
+    extra = {
+        "method": "linear_blend" if len(keep_idx) > 1 else "single",
+        "stacking_oof_metric": round(float(stack_score), 6) if stack_score >= 0.0 else None,
         "thresholds": [round(float(t), 5) for t in chosen_thresholds] if chosen_thresholds is not None else None,
         "thresholds_raw": chosen_thresholds,
         "standardized": used_standardized,
@@ -401,11 +575,11 @@ def _evaluate_qwk_ensemble(
     }
     return EnsembleResult(
         weights={program_ids[idx]: float(w) for idx, w in zip(keep_idx, weights, strict=True)},
-        ensemble_metric=float(ensemble_metric),
+        ensemble_metric=float(linear_metric),
         best_single_metric=float(best_single_metric),
         best_single_id=best_single_id,
         single_metrics=single_metrics,
-        gain=max(0.0, float(ensemble_metric - best_single_metric)),
+        gain=max(0.0, float(linear_metric - best_single_metric)),
         loo_drops=loo_drops,
         blended_oof=blended_oof,
         pairwise_corr=pairwise_corr,
@@ -446,9 +620,18 @@ def ensemble_diagnostics(data: ValidationData, blended_oof: np.ndarray) -> dict:
     )
 
 
-def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame, test: pd.DataFrame | None,
-                  *, timeout_s: float, scratch_dir: Path,
-                  train_path: Path | None = None) -> tuple[np.ndarray, np.ndarray | None, int]:
+def run_candidate_full(
+    solution: Path,
+    train: pd.DataFrame | None,
+    val: pd.DataFrame,
+    test: pd.DataFrame | None,
+    *,
+    timeout_s: float,
+    scratch_dir: Path,
+    train_path: Path | None = None,
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
     scratch_dir.mkdir(parents=True, exist_ok=True)
     if timeout_s <= 0:
         raise CandidateError("Candidate wall-clock budget exhausted")
@@ -465,10 +648,13 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
         val.to_pickle(stage / "val.pkl")
         if test is not None:
             test.to_pickle(stage / "test.pkl")
-        env = {"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1",
-               "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-        if resolved_train is not None:
-            env["AUTORESEARCH_TRAIN_PKL"] = str(resolved_train)
+        extra_env = {"AUTORESEARCH_TRAIN_PKL": str(resolved_train)} if resolved_train is not None else None
+        env = build_worker_env(
+            num_threads,
+            gpu_mem_fraction=gpu_mem_fraction,
+            isolated=True,
+            extra=extra_env,
+        )
         command = [sys.executable, "-I", "worker.py"]
         started = time.monotonic()
         if started >= deadline:
@@ -496,12 +682,40 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
             if rss <= 0:
                 raise ValueError("Expected a positive peak RSS")
             val_preds = validate_predictions(np.load(stage / "val_preds.npy", allow_pickle=False), len(val))
+            val_proba = None
+            val_proba_path = stage / "val_proba.npy"
+            if val_proba_path.is_file():
+                val_proba = np.load(val_proba_path, allow_pickle=False).astype(np.float64)
             test_preds = None
+            test_proba = None
             if test is not None:
                 test_preds = validate_predictions(np.load(stage / "test_preds.npy", allow_pickle=False), len(test))
+                test_proba_path = stage / "test_proba.npy"
+                if test_proba_path.is_file():
+                    test_proba = np.load(test_proba_path, allow_pickle=False).astype(np.float64)
         except (OSError, ValueError) as exc:
             raise CandidateError(f"Invalid candidate outputs: {exc}") from exc
-        return val_preds, test_preds, rss
+        return val_preds, test_preds, val_proba, test_proba, rss
+
+
+def run_candidate(
+    solution: Path,
+    train: pd.DataFrame | None,
+    val: pd.DataFrame,
+    test: pd.DataFrame | None,
+    *,
+    timeout_s: float,
+    scratch_dir: Path,
+    train_path: Path | None = None,
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, int]:
+    val_preds, test_preds, _, _, rss = run_candidate_full(
+        solution, train, val, test,
+        timeout_s=timeout_s, scratch_dir=scratch_dir, train_path=train_path,
+        num_threads=num_threads, gpu_mem_fraction=gpu_mem_fraction,
+    )
+    return val_preds, test_preds, rss
 
 
 def training_probe(train: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, np.ndarray]:
@@ -513,7 +727,8 @@ def training_probe(train: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, np.nda
 def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
                 fold_scores: list[float], train_metric: float, parent: dict | None = None, *,
                 discrete_preds: np.ndarray | None = None,
-                thresholds: np.ndarray | None = None) -> dict:
+                thresholds: np.ndarray | None = None,
+                pred_dim: int = 1) -> dict:
     y_true = np.asarray(targets, dtype=np.int64)
     y_raw = validate_predictions(predictions, len(y_true))
     y_disc = discretize_predictions(y_raw) if discrete_preds is None else np.asarray(discrete_preds, dtype=np.int64)
@@ -589,6 +804,7 @@ def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
         "fold_metrics": [round(float(s), 6) for s in fold_scores],
         "oof_rmse": round(float(np.sqrt(np.mean((y_cont - y_true) ** 2))), 5),
         "unique_pred_count": int(np.unique(np.round(y_raw, 6)).size),
+        "pred_dim": int(pred_dim),
         "calibrated_thresholds": [round(float(t), 5) for t in thresholds] if thresholds is not None else None,
         "slices": slices,
     }
@@ -637,7 +853,6 @@ class ValidationData:
                 self._fold_train_paths[fold] = target_path
                 self._probe_cache[fold] = training_probe(train, fold)
                 if len(self._fold_train_paths) == len(self.folds):
-                    # Release full training corpus once every fold pickle is materialized on disk.
                     self._corpus = None
                     gc.collect()
             probe, probe_targets = self._probe_cache[fold]
@@ -661,18 +876,66 @@ def compute_residuals(data: ValidationData, predictions: np.ndarray) -> np.ndarr
     return ordinal_residuals(data.targets(), predictions)
 
 
-def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_s: float,
-             prune_stage1: Callable[[float], bool] | None = None, parent: dict | None = None) -> dict:
+def generate_eda(data: ValidationData, _baseline_diag: dict | None = None) -> str:
+    """Prudential domain-specific EDA supplement for Step 0."""
+    df = pd.concat([val for val, _ in data.folds], ignore_index=True)
+    y = data.targets().astype(np.float64)
+    lines = ["## Domain EDA (Prudential Life Insurance)"]
+    if "Product_Info_2" in df.columns:
+        prod = df["Product_Info_2"].astype(str)
+        top_prods = prod.value_counts().head(8)
+        parts = [f"{k} (n={int(v)}, mean_y={float(y[prod == k].mean()):.2f})" for k, v in top_prods.items()]
+        lines.append("- Top `Product_Info_2` categories: " + ", ".join(parts))
+    kw_cols = [c for c in KEYWORD_COLUMNS if c in df.columns]
+    if kw_cols:
+        kw_mat = df[kw_cols].to_numpy(dtype=np.float64)
+        kw_sum = kw_mat.sum(axis=1)
+        lines.append(
+            f"- `Medical_Keyword_*` sum per applicant: mean={float(kw_sum.mean()):.2f}, "
+            f"p90={float(np.percentile(kw_sum, 90)):.1f}, max={int(kw_sum.max())}."
+        )
+        kw_corrs = []
+        for idx, col in enumerate(kw_cols):
+            col_vals = kw_mat[:, idx]
+            if float(np.std(col_vals)) > 1e-12:
+                corr = float(np.corrcoef(col_vals, y)[0, 1])
+                if np.isfinite(corr):
+                    kw_corrs.append((abs(corr), corr, float(col_vals.mean()), col))
+        kw_corrs.sort(reverse=True)
+        if kw_corrs:
+            top_kw = ", ".join(f"`{c}` (r={r:+.3f}, rate={rate:.1%})" for _, r, rate, c in kw_corrs[:6])
+            lines.append("- Most target-correlated medical keywords: " + top_kw)
+    na_count = df.isna().sum(axis=1).to_numpy(dtype=np.int64)
+    buckets = [("<=5", na_count <= 5), ("6", na_count == 6), ("7", na_count == 7), (">=8", na_count >= 8)]
+    b_parts = [f"{name}: n={int(m.sum())}, mean_y={float(y[m].mean()):.2f}" for name, m in buckets if m.any()]
+    if b_parts:
+        lines.append("- Row missingness vs mean Response: " + "; ".join(b_parts))
+    return "\n".join(lines)
+
+
+def evaluate(
+    solution: Path,
+    data: ValidationData,
+    output_dir: Path,
+    *,
+    timeout_s: float,
+    prune_stage1: Callable[[float], bool] | None = None,
+    parent: dict | None = None,
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> dict:
     started = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
-    vals, targets, predictions, train_targets, train_predictions = [], [], [], [], []
+    vals, targets, predictions, probas, train_targets, train_predictions = [], [], [], [], [], []
     peak_rss = 0
     stage1_score = 0.0
     for index, (val, truth) in enumerate(data.folds):
         train_path, probe, probe_targets = data.fold_inputs(index)
-        val_preds, probe_preds, rss = run_candidate(
-            solution, None, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
+        val_preds, probe_preds, val_proba, _, rss = run_candidate_full(
+            solution, None, val, probe,
+            timeout_s=timeout_s - (time.monotonic() - started),
             scratch_dir=output_dir, train_path=train_path,
+            num_threads=num_threads, gpu_mem_fraction=gpu_mem_fraction,
         )
         peak_rss = max(peak_rss, rss)
         if index == 0:
@@ -689,6 +952,8 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
         vals.append(val)
         targets.append(truth)
         predictions.append(val_preds)
+        if val_proba is not None:
+            probas.append(val_proba)
         train_targets.append(probe_targets)
         train_predictions.append(probe_preds)
     oof_preds = np.concatenate(predictions)
@@ -708,9 +973,14 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
         else discretize_predictions(all_train_preds)
     )
     train_metric = qwk(all_train_targets, train_disc)
+    pred_dim = 1
+    if len(probas) == len(data.folds) and len({p.shape[1] for p in probas}) == 1:
+        oof_proba = np.vstack(probas)
+        pred_dim = int(oof_proba.shape[1])
+        np.save(output_dir / "oof_proba.npy", oof_proba, allow_pickle=False)
     report = diagnostics(
         pd.concat(vals, ignore_index=True), oof_targets, oof_preds, fold_scores, train_metric, parent,
-        discrete_preds=oof_disc, thresholds=chosen_thresholds,
+        discrete_preds=oof_disc, thresholds=chosen_thresholds, pred_dim=pred_dim,
     )
     np.save(output_dir / "oof_preds.npy", oof_preds, allow_pickle=False)
     (output_dir / "diagnostics.json").write_text(json.dumps(report, indent=2, allow_nan=False))
@@ -718,6 +988,9 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
             "duration_s": time.monotonic() - started, **report}
 
 
-def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, scratch_dir: Path) -> None:
-    run_candidate(solution, pd.read_pickle(sample_dir / "train.pkl"), pd.read_pickle(sample_dir / "val.pkl"),
-                  None, timeout_s=timeout_s, scratch_dir=scratch_dir)
+def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, scratch_dir: Path,
+               num_threads: int = 2) -> None:
+    run_candidate(
+        solution, pd.read_pickle(sample_dir / "train.pkl"), pd.read_pickle(sample_dir / "val.pkl"),
+        None, timeout_s=timeout_s, scratch_dir=scratch_dir, num_threads=num_threads,
+    )

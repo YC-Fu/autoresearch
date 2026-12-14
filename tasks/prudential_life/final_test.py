@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,20 +12,16 @@ import pandas as pd
 from .evaluate import (
     _BLEND_MEAN,
     _BLEND_STD,
-    DEFAULT_THRESHOLDS,
     ValidationData,
     _apply_thresholds,
+    _build_stacking_features,
     _evaluate_blend_oof,
     _evaluate_qwk_ensemble,
-    _fast_qwk_discrete,
     _fit_thresholds,
-    _prep_sorted_prefix,
-    _qwk_from_prefix,
-    _select_qwk_ensemble,
+    _ridge_loo_predictions,
     discretize_predictions,
-    nested_cv_qwk,
     qwk,
-    run_candidate,
+    run_candidate_full,
 )
 from .prepare_data import ID_COL, TARGET, read_applicants
 from .worker import validate_predictions
@@ -83,32 +79,42 @@ def _predict_test_5fold_bagging(
     output: Path,
     *,
     timeout_s: float,
-) -> tuple[np.ndarray, int]:
-    """Train on each prepared CV fold and average test predictions (5-fold CV bagging)."""
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, int]:
+    """Train on each prepared CV fold and average 1D test predictions + optional 2D probabilities."""
     per_member_budget = max(float(timeout_s) * 1.5, float(timeout_s))
     started = time.monotonic()
     fold_preds: list[np.ndarray] = []
+    fold_probas: list[np.ndarray] = []
     peak_rss = 0
     for fold_idx, (val, _) in enumerate(data.folds):
         train_path, _, _ = data.fold_inputs(fold_idx)
         remaining = per_member_budget - (time.monotonic() - started)
-        _, test_preds, rss = run_candidate(
+        _, test_preds, _, test_proba, rss = run_candidate_full(
             solution, None, val, test,
             timeout_s=remaining, scratch_dir=output, train_path=train_path,
+            num_threads=num_threads, gpu_mem_fraction=gpu_mem_fraction,
         )
         peak_rss = max(peak_rss, rss)
         fold_preds.append(validate_predictions(test_preds, len(test)))
-    return np.mean(np.column_stack(fold_preds), axis=1), peak_rss
+        if test_proba is not None:
+            fold_probas.append(test_proba)
+    mean_preds = np.mean(np.column_stack(fold_preds), axis=1)
+    mean_proba = None
+    if len(fold_probas) == len(data.folds) and len({p.shape for p in fold_probas}) == 1:
+        mean_proba = np.mean(np.stack(fold_probas, axis=0), axis=0)
+    return mean_preds, mean_proba, peak_rss
 
 
 def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, private_dir: Path,
-               timeout_s: float, oof_path: Path | None = None) -> dict:
+               timeout_s: float, oof_path: Path | None = None, num_threads: int = 4) -> dict:
     _, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
     val_data = ValidationData(prepared)
     try:
         n_folds = val_data.n_folds
-        estimates, rss = _predict_test_5fold_bagging(
-            solution, val_data, test, output, timeout_s=timeout_s,
+        estimates, _, rss = _predict_test_5fold_bagging(
+            solution, val_data, test, output, timeout_s=timeout_s, num_threads=num_threads,
         )
     finally:
         val_data.close()
@@ -137,7 +143,7 @@ def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, p
 
 def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *, raw_dir: Path,
                         private_dir: Path, timeout_s: float, min_weight: float = 0.05,
-                        max_members: int = 5) -> dict:
+                        max_members: int = 5, num_threads: int = 4) -> dict:
     if not candidates:
         raise ValueError("Ensemble final test requires at least one candidate")
     n_folds, oof_targets, fold_ids = _load_oof_layout(prepared)
@@ -147,14 +153,23 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     for cand in candidates:
         oof = validate_predictions(np.load(cand["oof_path"], allow_pickle=False), len(oof_targets))
         pid = int(cand["program_id"])
-        eval_candidates.append({"program_id": pid, "oof": oof})
+        oof_proba = None
+        proba_path = cand.get("oof_proba_path")
+        if proba_path and Path(proba_path).is_file():
+            oof_proba = np.load(proba_path, allow_pickle=False).astype(np.float64)
+        eval_candidates.append({"program_id": pid, "oof": oof, "oof_proba": oof_proba})
         cand_by_id[pid] = cand
 
     ens = _evaluate_qwk_ensemble(
         oof_targets, fold_ids, n_folds, eval_candidates,
         min_weight=min_weight, max_members=max_members,
     )
-    kept_ids = list(ens.weights.keys())
+    method = str(ens.extra.get("method", "linear_blend"))
+    kept_ids = (
+        [int(pid) for pid in ens.extra.get("stack_member_ids", [])]
+        if method == "ridge_stacking"
+        else list(ens.weights.keys())
+    )
     kept = [cand_by_id[pid] for pid in kept_ids]
     weights = np.array([ens.weights[pid] for pid in kept_ids], dtype=np.float64)
     chosen_thresholds = ens.extra.get("thresholds_raw")
@@ -162,28 +177,59 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     member_stats: dict[int, dict[str, float]] = ens.extra.get("member_stats", {})
 
     _, test, targets, source = _load_final_inputs(prepared, raw_dir, private_dir)
-    member_preds = []
+    member_preds: list[np.ndarray] = []
+    member_probas: dict[int, np.ndarray | None] = {}
     peak_rss = 0
     val_data = ValidationData(prepared)
     try:
         bagging_folds = val_data.n_folds
         for member in kept:
-            estimates, rss = _predict_test_5fold_bagging(
-                member["solution_path"], val_data, test, output, timeout_s=timeout_s,
+            pid = int(member["program_id"])
+            estimates, test_proba, rss = _predict_test_5fold_bagging(
+                member["solution_path"], val_data, test, output,
+                timeout_s=timeout_s, num_threads=num_threads,
             )
             peak_rss = max(peak_rss, rss)
-            est = validate_predictions(estimates, len(test))
+            member_preds.append(validate_predictions(estimates, len(test)))
+            member_probas[pid] = test_proba
+    finally:
+        val_data.close()
+
+    if method == "ridge_stacking":
+        alpha = float(ens.extra.get("ridge_alpha", 10.0))
+        use_proba_ids = set(int(pid) for pid in ens.extra.get("use_proba_ids", []))
+        id_to_eval_idx = {int(c["program_id"]): i for i, c in enumerate(eval_candidates)}
+        sel_indices = [id_to_eval_idx[pid] for pid in kept_ids]
+        x_oof, _, _ = _build_stacking_features(eval_candidates, len(oof_targets), sel_indices)
+        test_blocks = []
+        for pid, est in zip(kept_ids, member_preds, strict=True):
+            col = est.reshape(-1, 1)
+            proba = member_probas.get(pid)
+            if pid in use_proba_ids and proba is not None:
+                test_blocks.append(np.hstack([col, proba]))
+            else:
+                test_blocks.append(col)
+        x_test = np.hstack(test_blocks)
+        mean = np.mean(x_oof, axis=0)
+        std = np.std(x_oof, axis=0)
+        std = np.where(std > 1e-8, std, 1.0)
+        model, y_loo = _ridge_loo_predictions((x_oof - mean) / std, oof_targets.astype(np.float64), alpha)
+        blended_test = model.predict((x_test - mean) / std)
+        if chosen_thresholds is None:
+            chosen_thresholds, _ = _fit_thresholds(y_loo, oof_targets)
+    else:
+        scaled_preds = []
+        for member, est in zip(kept, member_preds, strict=True):
+            arr = est
             if used_standardized:
                 stats = member_stats.get(int(member["program_id"]), {})
                 std = float(stats.get("std", 0.0))
                 mean = float(stats.get("mean", 0.0))
                 if std > 1e-8:
-                    est = (est - mean) / std * _BLEND_STD + _BLEND_MEAN
-            member_preds.append(est)
-    finally:
-        val_data.close()
+                    arr = (arr - mean) / std * _BLEND_STD + _BLEND_MEAN
+            scaled_preds.append(arr)
+        blended_test = np.column_stack(scaled_preds) @ weights
 
-    blended_test = np.column_stack(member_preds) @ weights
     if chosen_thresholds is not None:
         responses = _apply_thresholds(blended_test, chosen_thresholds)
     else:
@@ -192,6 +238,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
     results = {
         "source": source,
         "mode": "ensemble",
+        "ensemble_method": method,
         "bagging_folds": bagging_folds,
         "rows": len(test),
         "peak_rss_kib": peak_rss,
@@ -202,7 +249,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         "members": [
             {
                 "program_id": int(member["program_id"]),
-                "branch": member.get("branch", member.get("island")),
+                "branch": member.get("branch"),
                 "weight": round(float(weight), 6),
                 "oof_metric": float(ens.single_metrics[int(member["program_id"])]),
             }

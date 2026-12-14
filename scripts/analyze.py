@@ -1,4 +1,4 @@
-"""Export Simplified Chinese campaign charts from the experiment ledger."""
+"""Export Simplified Chinese campaign charts from the v5 experiment ledger."""
 
 from __future__ import annotations
 
@@ -20,10 +20,18 @@ from autoresearch.metrics import Direction
 
 
 FONT = Path(__file__).parent / "assets" / "NotoSansSC-Report.ttf"
-COLORS = {"keep": "#158169", "revert": "#c05a46", "stage1_pruned": "#976d27",
-          "failed": "#5c526f", "island_reset": "#375c96"}
-LABELS = {"keep": "保留", "revert": "回退", "stage1_pruned": "首轮剪枝",
-          "failed": "失败", "island_reset": "岛屿重置"}
+COLORS = {
+    "win": "#158169",
+    "dead_end": "#c05a46",
+    "stage1_pruned": "#976d27",
+    "failed": "#5c526f",
+}
+LABELS = {
+    "win": "保留",
+    "dead_end": "回退",
+    "stage1_pruned": "首轮剪枝",
+    "failed": "失败",
+}
 
 
 def campaign(run: Path) -> dict:
@@ -37,20 +45,20 @@ def campaign(run: Path) -> dict:
             raise ValueError(f"Campaign database metadata differ from the manifest: {run}")
         baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()[0]
         jobs = [dict(row) for row in conn.execute("SELECT * FROM jobs WHERE state='done' ORDER BY finished_order")]
-        resets = [dict(row) for row in conn.execute(
-            """SELECT jobs.finished_order, events.payload FROM events JOIN jobs ON jobs.id=events.job_id
-            WHERE events.kind IN ('island_reset', 'track_pivot') ORDER BY jobs.finished_order"""
-        )]
-        has_plans = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plans'"
-        ).fetchone() is not None
-        plans = [dict(row) for row in conn.execute("SELECT * FROM plans ORDER BY id")] if has_plans else []
+        advisories = [dict(row) for row in conn.execute("SELECT * FROM advisories ORDER BY id")]
     direction = Direction(metadata["direction"])
-    accepted = [json.loads(job["result"])["primary_metric"] if job["accepted"] else direction.sign * np.inf
-                for job in jobs]
+    accepted = [
+        json.loads(job["result"])["primary_metric"] if job["accepted"] else direction.sign * np.inf
+        for job in jobs
+    ]
     accumulate = np.minimum.accumulate if direction is Direction.MINIMIZE else np.maximum.accumulate
-    return {"run": run, "jobs": jobs, "plans": plans, "resets": resets, "metadata": metadata,
-            "best": accumulate([baseline, *accepted])}
+    return {
+        "run": run,
+        "jobs": jobs,
+        "advisories": advisories,
+        "metadata": metadata,
+        "best": accumulate([baseline, *accepted]),
+    }
 
 
 def figure(title: str, xlabel: str, ylabel: str):
@@ -82,6 +90,7 @@ def export(runs: list[Path]) -> Path:
         raise ValueError("Compared runs must use the same task, metric and direction")
     metric_name = metadata["metric_name"]
     jobs = primary["jobs"]
+    advisories = primary["advisories"]
     output = runs[0] / "analysis"
     output.mkdir(parents=True, exist_ok=True)
 
@@ -90,74 +99,37 @@ def export(runs: list[Path]) -> Path:
     ax.step(range(len(primary["best"])), primary["best"], where="post", color="#26648d", linewidth=2)
     save(fig, output, "best_metric")
 
-    is_tree = bool(jobs and "branch" in jobs[0])
-    if is_tree:
-        branch_names: list[str] = []
-        for job in jobs:
-            b = str(job["branch"] or "main")
-            if b not in branch_names:
-                branch_names.append(b)
-        branch_idx = {b: idx + 1 for idx, b in enumerate(branch_names)}
-        fig, ax = figure("分枝演化与候选结果", "评估完成顺序", "分枝编号")
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        groups = {name: [] for name in ("keep", "revert", "stage1_pruned", "failed")}
-        for job in jobs:
-            status = job["status"]
-            group = "keep" if job["accepted"] else "revert"
-            if status == "stage1_pruned":
-                group = status
-            elif status in {"evaluation_failed", "smoke_failed"}:
-                group = "failed"
-            groups[group].append((job["finished_order"], branch_idx[str(job["branch"] or "main")]))
-        for key, points in groups.items():
-            if points:
-                x, y = zip(*points, strict=True)
-                ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="o")
+    branch_names: list[str] = []
+    for job in jobs:
+        b = str(job["branch"] or "track-1")
+        if b not in branch_names:
+            branch_names.append(b)
+    branch_idx = {b: idx + 1 for idx, b in enumerate(branch_names)}
+    fig, ax = figure("分枝演化与候选结果", "评估完成顺序", "分枝编号")
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    groups = {name: [] for name in ("win", "dead_end", "stage1_pruned", "failed")}
+    for job in jobs:
+        status = job["status"]
+        group = "win" if job["accepted"] else "dead_end"
+        if status == "stage1_pruned":
+            group = "stage1_pruned"
+        elif status in {"evaluation_failed", "smoke_failed"}:
+            group = "failed"
+        groups[group].append((job["finished_order"], branch_idx[str(job["branch"] or "track-1")]))
+    for key, points in groups.items():
+        if points:
+            x, y = zip(*points, strict=True)
+            ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="o")
+    if branch_names:
         ax.set_yticks(range(1, len(branch_names) + 1), branch_names)
         ax.legend()
-        evolution_file = "branch_evolution"
-        evolution_title = "分枝演化与候选结果"
-    else:
-        fig, ax = figure("岛屿演化与候选结果", "评估完成顺序", "岛屿编号")
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        groups = {name: [] for name in LABELS}
-        for job in jobs:
-            status = job["status"]
-            group = "keep" if job["accepted"] else "revert"
-            if status == "stage1_pruned":
-                group = status
-            elif status in {"evaluation_failed", "smoke_failed"}:
-                group = "failed"
-            groups[group].append((job["finished_order"], job["island"] + 1))
-        groups["island_reset"] = [
-            (row["finished_order"], (json.loads(row["payload"]).get("island", json.loads(row["payload"]).get("track_id", 0))) + 1)
-            for row in primary["resets"]
-        ]
-        for key, points in groups.items():
-            if points:
-                x, y = zip(*points, strict=True)
-                ax.scatter(x, y, label=LABELS[key], color=COLORS[key], marker="x" if key == "island_reset" else "o")
-        if jobs:
-            ax.set_yticks(range(1, max(job["island"] for job in jobs) + 2))
-            ax.legend()
-        evolution_file = "island_evolution"
-        evolution_title = "岛屿演化与候选结果"
-    save(fig, output, evolution_file)
+    save(fig, output, "branch_evolution")
 
     fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
-    primary_plans = primary["plans"]
-    seen_tiers = {job["tier"] for job in jobs if job["tier"]} | {plan["tier"] for plan in primary_plans if plan["tier"]}
-    if seen_tiers & {"main", "director"}:
-        tier_specs = [("main", "Main 模型", "#26648d"), ("director", "Director 模型", "#158169")]
-    else:
-        tier_specs = [("flash", "Flash 模型", "#26648d"), ("pro", "Pro 模型", "#158169")]
-    costs = [
-        sum(job["cost_usd"] for job in jobs if job["tier"] == tier)
-        + sum(plan["cost_usd"] for plan in primary_plans if plan["tier"] == tier)
-        for tier, _, _ in tier_specs
-    ]
-    ax.bar([label for _, label, _ in tier_specs], costs, width=0.45, color=[c for _, _, c in tier_specs])
-    billable = [*jobs, *primary_plans]
+    agent_cost = sum(job["cost_usd"] for job in jobs)
+    advisor_cost = sum(adv["cost_usd"] for adv in advisories)
+    ax.bar(["Research Agent", "Milestone Advisor"], [agent_cost, advisor_cost], width=0.45, color=["#26648d", "#158169"])
+    billable = [*jobs, *advisories]
     if billable and all(item["simulated"] for item in billable):
         ax.set_title("模型档位模拟成本")
     save(fig, output, "model_cost")
@@ -172,19 +144,32 @@ def export(runs: list[Path]) -> Path:
 
     direction_label = "越低越好" if Direction(metadata["direction"]) is Direction.MINIMIZE else "越高越好"
     metric_column = metric_name.replace("|", "\\|")
-    lines = ["# 实验分析", "", f"任务 `{metadata['task']}` 的验证指标为 {metric_name}（{direction_label}）。", "",
-             f"| 编号 | 实验 | 评估数 | 保留数 | 基线 {metric_column} | 最佳 {metric_column} | 成本（美元） |",
-             "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    lines = [
+        "# 实验分析",
+        "",
+        f"任务 `{metadata['task']}` 的验证指标为 {metric_name}（{direction_label}）。",
+        "",
+        f"| 编号 | 实验 | 评估数 | 胜出数 | 顾问调用 | 基线 {metric_column} | 最佳 {metric_column} | 成本（美元） |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
     for index, item in enumerate(campaigns, start=1):
-        costs = sum(job["cost_usd"] for job in item["jobs"]) + sum(plan["cost_usd"] for plan in item["plans"])
+        costs = sum(job["cost_usd"] for job in item["jobs"]) + sum(adv["cost_usd"] for adv in item["advisories"])
         kept = sum(job["accepted"] for job in item["jobs"])
         run_name = item["run"].name.replace("|", "\\|")
-        lines.append(f"| {index} | {run_name} | {len(item['jobs'])} | {kept} | "
-                     f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |")
-    if any(item["simulated"] for camp in campaigns for item in (*camp["jobs"], *camp["plans"])):
-        lines.extend(["", "Mock 提案与规划的 token 与成本为模拟值。"])
-    lines.extend(["", "![最佳验证分数](best_metric.png)", "", f"![{evolution_title}]({evolution_file}.png)",
-                  "", "![模型档位成本](model_cost.png)"])
+        lines.append(
+            f"| {index} | {run_name} | {len(item['jobs'])} | {kept} | {len(item['advisories'])} | "
+            f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |"
+        )
+    if any(item["simulated"] for camp in campaigns for item in (*camp["jobs"], *camp["advisories"])):
+        lines.extend(["", "Mock 提案与顾问的 token 与成本为模拟值。"])
+    lines.extend([
+        "",
+        "![最佳验证分数](best_metric.png)",
+        "",
+        "![分枝演化与候选结果](branch_evolution.png)",
+        "",
+        "![模型档位成本](model_cost.png)",
+    ])
     if len(campaigns) > 1:
         lines.extend(["", "![多组实验与消融对比](ablation_comparison.png)"])
     (output / "summary.md").write_text("\n".join(lines) + "\n")

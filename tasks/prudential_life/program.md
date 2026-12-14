@@ -29,23 +29,25 @@ def fit_and_predict(
     ...
 ```
 
-训练表含 `Response`，验证表与可选测试表只含输入字段。按输入行顺序返回一维有限数值 NumPy 数组 `(val_preds, test_preds)`，`test_df` 为 `None` 时 `test_preds` 必须为 `None`。
+训练表含 `Response`，验证表与可选测试表只含输入字段。`test_df` 为 `None` 时 `test_preds` 必须为 `None`。支持三种合法返回格式（按输入行顺序）：
+
+1. **一维连续风险分数 `(N,)`**：接近 `[1, 8]` 的连续回归分数或期望值（不要在 `fit_and_predict()` 内提前取整）。
+2. **二维 8 类概率 `(N, 8)`**：每行对应 `Response=1..8` 的类别概率（行和为 1），评估器自动计算期望值 $\hat{y} = \sum_{k=1}^8 k \cdot p_k$ 并保留完整概率矩阵供离线 Level-2 Ridge Stacking 使用。
+3. **二维 7 阈值有序累计概率 `(N, 7)`**：每列对应 $P(Y > k),\, k=1..7$，评估器自动计算期望值 $\hat{y} = 1 + \sum_{k=1}^7 P(Y > k)$ 并保留完整概率矩阵供离线 Level-2 Ridge Stacking 使用。
 
 评估器计分规则：
-- **必须输出连续风险潜分数（不要在 `fit_and_predict()` 内提前取整或离散化为整数 `1..8`）**：推荐返回接近 `[1, 8]` 尺度的连续回归预测或有序期望值 $\sum_{k=1}^8 k \cdot p_k$。保留连续输出能为多分支连续融合（Blending/Ensembling）保留排序与置信度信息。
-- **外部嵌套 CV 阈值优化由评估器统一完成**：评估器收集 5 折连续折外预测后，对每一折仅用其余 4 折拟合 7 个最优 QWK 切分阈值并在该折无泄漏计分（取外部嵌套 CV 阈值与默认四舍五入中的较高者）；最终单模导出与多分支融合也会统一在 5 折 CV Bagging 连续分数（或加权融合后的连续分数）上应用无泄漏 OOF 阈值映射得到整数 `1..8`。因此候选脚本应将算力集中在更强的特征表示、损失函数、正则化与异构模型族上，无需在脚本内部手写 7 阈值坐标上升或离散化。
-- 跨分支互补性与残差基于连续预测计算；注意单纯依赖 MSE 回归时关注尾部样本排序与异常值鲁棒性（如 Huber / L1 / Tweedie / 有序累计二分类期望 / Soft-QWK 连续目标），同时控制 `overfit_gap`（评估目标函数会对过高的训练-验证过拟合差值施加惩罚）。
-
-遵守竞赛规则与防泄漏原则：只从 `train_df` 拟合编码器、模型与阈值（包含任何内部 K-fold 阈值校准），禁止访问验证/测试标签、使用 `Id` 推断标签、跨折共享拟合状态，或用最终测试结果调参。
+- **外部嵌套 CV 阈值优化与离线 Level-2 Stacking 由评估器统一完成**：评估器收集 5 折折外预测后，对每一折仅用其余 4 折无泄漏拟合 7 个最优 QWK 切分阈值并在该折计分；多分支融合时会自动对比线性融合与正则化嵌套 CV Level-2 Ridge Stacking（同时利用 1D 连续分数与 2D 概率输出）。
+- 遵守防泄漏硬底线：只从 `train_df` 拟合编码器、缩放器、模型与任何内部阈值，禁止访问验证/测试标签、使用 `Id` 推断标签、跨折共享拟合状态，或用最终测试结果调参。
 
 ## 运行环境与沙箱自检
 
-- 可用核心库：`numpy`、`pandas`、`scipy`（含 `scipy.optimize`）、`scikit-learn`、`lightgbm`、`xgboost`。
-- 正式评估在单线程环境（`OMP_NUM_THREADS=1`）下执行 **分层 5 折交叉验证（Stratified 5-Fold CV）**：每折约 47,505 行训练、11,876 行验证，总限时默认 300 秒（单折平均约 60 秒）。请根据单核预算合理控制树模型数量与内部阈值校准开销。
-- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`，它会校验接口、`test_df=None`、`hypothesis.json` 格式，并在 4,000 行训练 / 1,000 行验证的本地开发切片（`data_sample/dev_*`）上输出 dev QWK、RMSE、分组切片与类别分布，帮助及早发现编码错误、常数退化或超时风险。不要自行编写完整 CV 或扫参脚本。
+- 可用核心库：`numpy`、`pandas`、`scipy`、`scikit-learn`、`lightgbm`、`xgboost`、`catboost`、`optuna`、`torch`（CUDA 可用）。
+- 多核与 GPU：评估器根据并行度动态分配 CPU 线程（可通过 `int(os.environ.get("AUTORESEARCH_NUM_THREADS", "4"))` 读取并传给 `n_jobs`/`thread_count`），并透传本机 NVIDIA GPU。使用 PyTorch 或 GPU 加速时注意控制显存占用与 batch size，训练结束后及时释放显存。
+- 正式评估执行 **分层 5 折交叉验证（Stratified 5-Fold CV）**，每折约 47,505 行训练、11,876 行验证，默认硬超时 600 秒。
+- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`（每轮最多 2–3 次快筛），它会校验接口、1D/2D 输出格式、`hypothesis.json` 结构，并在隔离的 Fold-0 开发切片上输出 QWK、`overfit_gap`、高权重误差切片与耗时，帮助及早筛掉弱改动或超时风险。
 
 ## 本地准备与最终测试
 
 - 合成数据：`uv run python tasks/prudential_life/prepare_data.py --synthetic`
 - 正式数据：将 Kaggle 官方 `train.csv` 和 `test.csv` 放入 `data/prudential/raw/`，运行 `uv run python tasks/prudential_life/prepare_data.py`
-- 最终测试：`uv run python scripts/final_test.py runs/<exp_id>`（或加 `--ensemble` 导出多分支融合提交）
+- 最终测试：`uv run python scripts/final_test.py runs/<exp_id>`（或加 `--ensemble` 导出多分支融合/Stacking 提交）

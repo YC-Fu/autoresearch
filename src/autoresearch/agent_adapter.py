@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from autoresearch.config import ModelSpec
+from autoresearch.config import ModelSpec, build_worker_env
 
 
 class ProviderQuotaError(RuntimeError):
@@ -53,11 +53,25 @@ class PlanCallResult:
 
 
 class AgentAdapter(Protocol):
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
-                trace_dir: Path | None = None) -> ProposalResult: ...
+    def propose(
+        self,
+        sandbox: Path,
+        model: ModelSpec,
+        *,
+        round_id: int,
+        trace_dir: Path | None = None,
+        sandbox_threads: int = 2,
+        extra_env: dict[str, str] | None = None,
+    ) -> ProposalResult: ...
 
-    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
-             trace_dir: Path | None = None) -> PlanCallResult: ...
+    def plan(
+        self,
+        prompt: str,
+        model: ModelSpec,
+        *,
+        system_prompt: str,
+        trace_dir: Path | None = None,
+    ) -> PlanCallResult: ...
 
 
 class PiAgentAdapter:
@@ -70,14 +84,26 @@ class PiAgentAdapter:
 
     def build_runtime_env(self, model: ModelSpec) -> dict[str, str]:
         config = model.resolve_runtime()
-        return {"OPENAI_BASE_URL": config["base_url"], "OPENAI_API_KEY": config["api_key"],
-                "PI_MODEL_ID": config["model_id"], "PI_REASONING_EFFORT": config["reasoning_effort"],
-                "PI_TIMEOUT_S": str(config["timeout_s"])}
+        return {
+            "OPENAI_BASE_URL": config["base_url"],
+            "OPENAI_API_KEY": config["api_key"],
+            "PI_MODEL_ID": config["model_id"],
+            "PI_REASONING_EFFORT": config["reasoning_effort"],
+            "PI_TIMEOUT_S": str(config["timeout_s"]),
+        }
 
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
-                trace_dir: Path | None = None) -> ProposalResult:
+    def propose(
+        self,
+        sandbox: Path,
+        model: ModelSpec,
+        *,
+        round_id: int,
+        trace_dir: Path | None = None,
+        sandbox_threads: int = 2,
+        extra_env: dict[str, str] | None = None,
+    ) -> ProposalResult:
         config = model.resolve_runtime()
-        brief = (sandbox / "round_brief.md").read_text()
+        brief = (sandbox / "round_brief.md").read_text(encoding="utf-8")
         solution_path = sandbox / "workspace" / "solution.py"
         initial_solution = solution_path.read_bytes() if solution_path.is_file() else None
         hypothesis_path = sandbox / "workspace" / "hypothesis.json"
@@ -99,7 +125,12 @@ class PiAgentAdapter:
                 str(config["reasoning_effort"]),
                 brief,
             ]
-            env = _base_pi_env()
+            env = build_worker_env(
+                sandbox_threads,
+                gpu_mem_fraction=0.40,
+                extra=extra_env,
+                isolated=False,
+            )
             stdout, stderr = "", ""
             for attempt in range(1, self.max_retries + 2):
                 attempts = attempt
@@ -111,8 +142,9 @@ class PiAgentAdapter:
                     if self.retry_delay_s > 0:
                         time.sleep(self.retry_delay_s * (attempt - 1))
                 try:
-                    stdout, stderr = _run_isolated(cmd, cwd=sandbox, env=env, timeout=config["timeout_s"],
-                                                   trace_dir=trace_dir)
+                    stdout, stderr = _run_isolated(
+                        cmd, cwd=sandbox, env=env, timeout=config["timeout_s"], trace_dir=trace_dir,
+                    )
                 except RuntimeError as exc:
                     if _is_hard_provider_error(str(exc)):
                         raise ProviderQuotaError(str(exc)) from exc
@@ -151,12 +183,18 @@ class PiAgentAdapter:
             (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return ProposalResult(input_tokens, output_tokens, cost_usd, False)
 
-    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
-             trace_dir: Path | None = None) -> PlanCallResult:
+    def plan(
+        self,
+        prompt: str,
+        model: ModelSpec,
+        *,
+        system_prompt: str,
+        trace_dir: Path | None = None,
+    ) -> PlanCallResult:
         config = model.resolve_runtime()
         started = time.monotonic()
         attempts = 0
-        with tempfile.TemporaryDirectory(prefix="pi-plan-") as work_dir:
+        with tempfile.TemporaryDirectory(prefix="pi-advisor-") as work_dir:
             agent_dir = Path(work_dir) / "agent"
             cwd = Path(work_dir) / "cwd"
             agent_dir.mkdir()
@@ -184,15 +222,17 @@ class PiAgentAdapter:
                 str(config["reasoning_effort"]),
                 prompt,
             ]
-            env = _base_pi_env()
+            env = build_worker_env(2, isolated=False)
             stdout, stderr, text = "", "", ""
             for attempt in range(1, self.max_retries + 2):
                 attempts = attempt
                 if attempt > 1 and self.retry_delay_s > 0:
                     time.sleep(self.retry_delay_s * (attempt - 1))
                 try:
-                    stdout, stderr = _run_isolated(cmd, cwd=cwd, env=env, timeout=config["timeout_s"],
-                                                   trace_dir=trace_dir, trace_prefix="plan")
+                    stdout, stderr = _run_isolated(
+                        cmd, cwd=cwd, env=env, timeout=config["timeout_s"],
+                        trace_dir=trace_dir, trace_prefix="advisor",
+                    )
                 except RuntimeError as exc:
                     if _is_hard_provider_error(str(exc)):
                         raise ProviderQuotaError(str(exc)) from exc
@@ -201,28 +241,28 @@ class PiAgentAdapter:
                     continue
                 provider_error = _extract_pi_error(stdout)
                 if provider_error is not None:
-                    _write_failure_trace(trace_dir, stdout, stderr, prefix="plan")
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="advisor")
                     if _is_hard_provider_error(provider_error):
-                        raise ProviderQuotaError(f"pi plan quota/auth error: {provider_error}")
+                        raise ProviderQuotaError(f"pi advisor quota/auth error: {provider_error}")
                     if attempt <= self.max_retries and _is_retryable_pi_error(provider_error):
                         continue
-                    raise RuntimeError(f"pi plan provider error: {provider_error}")
+                    raise RuntimeError(f"pi advisor provider error: {provider_error}")
                 text = _extract_pi_text(stdout).strip()
                 if not text:
-                    _write_failure_trace(trace_dir, stdout, stderr, prefix="plan")
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="advisor")
                     if attempt <= self.max_retries:
                         continue
-                    raise RuntimeError("pi plan returned empty assistant response")
+                    raise RuntimeError("pi advisor returned empty assistant response")
                 break
         elapsed_s = round(time.monotonic() - started, 2)
         input_tokens, output_tokens, cost_usd = _parse_pi_usage(stdout)
         if trace_dir is not None:
             trace_dir.mkdir(parents=True, exist_ok=True)
-            (trace_dir / "plan_prompt.md").write_text(prompt, encoding="utf-8")
-            (trace_dir / "plan_response.txt").write_text(text, encoding="utf-8")
-            (trace_dir / "plan_trace.jsonl").write_text(stdout, encoding="utf-8")
+            (trace_dir / "advisor_prompt.md").write_text(prompt, encoding="utf-8")
+            (trace_dir / "advisor_response.txt").write_text(text, encoding="utf-8")
+            (trace_dir / "advisor_trace.jsonl").write_text(stdout, encoding="utf-8")
             if stderr:
-                (trace_dir / "plan_stderr.log").write_text(stderr, encoding="utf-8")
+                (trace_dir / "advisor_stderr.log").write_text(stderr, encoding="utf-8")
             meta = {
                 "model_id": config["model_id"],
                 "reasoning_effort": config["reasoning_effort"],
@@ -234,7 +274,7 @@ class PiAgentAdapter:
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
             }
-            (trace_dir / "plan_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            (trace_dir / "advisor_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return PlanCallResult(text, input_tokens, output_tokens, cost_usd, False)
 
 
@@ -252,17 +292,15 @@ def _write_models_cfg(agent_dir: Path, config: dict) -> None:
     (agent_dir / "models.json").write_text(json.dumps(models_cfg, indent=2))
 
 
-def _base_pi_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
-                "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-        env[var] = "1"
-    return env
-
-
-def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int,
-                  trace_dir: Path | None = None, trace_prefix: str = "agent") -> tuple[str, str]:
+def _run_isolated(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+    trace_dir: Path | None = None,
+    trace_prefix: str = "agent",
+) -> tuple[str, str]:
     with subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -291,8 +329,13 @@ def _run_isolated(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: in
         return stdout, stderr
 
 
-def _write_failure_trace(trace_dir: Path | None, stdout: str | bytes | None,
-                         stderr: str | bytes | None, *, prefix: str = "agent") -> None:
+def _write_failure_trace(
+    trace_dir: Path | None,
+    stdout: str | bytes | None,
+    stderr: str | bytes | None,
+    *,
+    prefix: str = "agent",
+) -> None:
     if trace_dir is None:
         return
     trace_dir.mkdir(parents=True, exist_ok=True)
@@ -380,7 +423,6 @@ def _extract_pi_text(stdout: str) -> str:
             ]
             if parts:
                 return "\n".join(parts)
-    # Fallback for simplified mock JSON lines containing top-level "text".
     for event in reversed(events):
         if isinstance(event.get("text"), str) and event["text"].strip():
             return event["text"]
@@ -430,24 +472,37 @@ def _parse_pi_usage(stdout: str) -> tuple[int, int, float]:
 
 
 class MockAgentAdapter:
-    def __init__(self, mock_proposal: Callable[[str, str, int], tuple[str, dict]],
-                 crash_rounds: tuple[int, ...] = (),
-                 mock_plan: Callable[[str, str], str] | None = None):
+    def __init__(
+        self,
+        mock_proposal: Callable[[str, str, int], tuple[str, dict]],
+        crash_rounds: tuple[int, ...] = (),
+        mock_plan: Callable[[str, str], str] | None = None,
+    ):
         self.mock_proposal = mock_proposal
         self.crash_rounds = crash_rounds
         self.mock_plan = mock_plan
         self.plan_calls: list[dict] = []
 
-    def propose(self, sandbox: Path, model: ModelSpec, *, round_id: int,
-                trace_dir: Path | None = None) -> ProposalResult:
-        brief = (sandbox / "round_brief.md").read_text()
+    def propose(
+        self,
+        sandbox: Path,
+        model: ModelSpec,
+        *,
+        round_id: int,
+        trace_dir: Path | None = None,
+        sandbox_threads: int = 2,
+        extra_env: dict[str, str] | None = None,
+    ) -> ProposalResult:
+        brief = (sandbox / "round_brief.md").read_text(encoding="utf-8")
         solution = sandbox / "workspace" / "solution.py"
-        code = solution.read_text()
+        code = solution.read_text(encoding="utf-8")
         modified, hypothesis = self.mock_proposal(code, brief, round_id)
+        if "changes" not in hypothesis:
+            hypothesis = {**hypothesis, "changes": [hypothesis["hypothesis"]]}
         if round_id in self.crash_rounds:
             modified += '\nraise RuntimeError("Scripted mock candidate crash")\n'
-        solution.write_text(modified)
-        (sandbox / "workspace" / "hypothesis.json").write_text(json.dumps(hypothesis, indent=2))
+        solution.write_text(modified, encoding="utf-8")
+        (sandbox / "workspace" / "hypothesis.json").write_text(json.dumps(hypothesis, indent=2), encoding="utf-8")
         input_tokens = max(1, (len(brief.encode()) + len(code.encode())) // 4)
         output_tokens = 90 + round_id % 17
         input_price, output_price = (0.50, 3.0) if model.reasoning_effort == "high" else (0.12, 0.60)
@@ -458,6 +513,8 @@ class MockAgentAdapter:
                 "round_id": round_id,
                 "model_id": model.model_id,
                 "reasoning_effort": model.reasoning_effort,
+                "sandbox_threads": sandbox_threads,
+                "no_feedback_env": bool(extra_env and extra_env.get("AUTORESEARCH_NO_FEEDBACK") == "1"),
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
@@ -466,88 +523,115 @@ class MockAgentAdapter:
             (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return ProposalResult(input_tokens, output_tokens, cost_usd, True)
 
-    def plan(self, prompt: str, model: ModelSpec, *, system_prompt: str,
-             trace_dir: Path | None = None) -> PlanCallResult:
-        self.plan_calls.append({"model_id": model.model_id, "prompt": prompt})
+    def plan(
+        self,
+        prompt: str,
+        model: ModelSpec,
+        *,
+        system_prompt: str,
+        trace_dir: Path | None = None,
+    ) -> PlanCallResult:
+        trigger_match = re.search(r"# Milestone Research Advisor \(([^)]+)\)", prompt)
+        trigger = trigger_match.group(1) if trigger_match else "milestone"
+        self.plan_calls.append({"model_id": model.model_id, "trigger": trigger, "prompt": prompt})
         if self.mock_plan is not None:
             text = self.mock_plan(prompt, system_prompt)
         else:
-            batch_match = re.search(r"requested batch_size:\s*(\d+)", prompt)
-            batch_size = int(batch_match.group(1)) if batch_match else 1
-            prog_match = re.search(r"progress:\s*(\d+)/(\d+)", prompt)
-            completed = int(prog_match.group(1)) if prog_match else 0
-            base_match = re.search(r"Baseline:\s*P(\d+)", prompt)
-            base_id = int(base_match.group(1)) if base_match else 1
-            win_match = re.search(r"Global Winner:\s*P(\d+)\s*\[([^\]]+)\]", prompt)
-            winner_id = int(win_match.group(1)) if win_match else base_id
-            winner_branch = win_match.group(2) if win_match else "main"
-            if winner_branch == "baseline":
-                winner_branch = "lgbm-core"
+            branch_matches = re.findall(
+                r"### Branch `([^`]+)` \(active, family=`([^`]+)`[^)]*best=P(\d+|None)",
+                prompt,
+            )
+            win_match = re.search(r"Global Winner: `P(\d+)`", prompt)
+            winner_id = int(win_match.group(1)) if win_match else None
 
-            branch_matches = re.findall(r"### Branch `([^`]+)` \(best=P(\d+)", prompt)
-            default_branches = ["lgbm-core", "xgb-core", "ordinal-gbdt", "extra-trees"]
-            orders = []
-            if completed == 0:
-                for idx in range(batch_size):
-                    branch = default_branches[idx % len(default_branches)]
-                    if idx >= len(default_branches):
-                        branch = f"{branch}-{idx + 1}"
-                    orders.append({
-                        "action": "branch",
-                        "branch": branch,
-                        "parent_id": base_id,
-                        "partner_id": None,
-                        "goal": f"Build a strong orthogonal standalone {branch} model from baseline P{base_id}.",
-                        "runtime_budget_s": 180,
+            if trigger == "opening":
+                branches = [
+                    {
+                        "name": "lgbm-core",
+                        "family": "lightgbm",
+                        "priority": 3,
+                        "strategy": "LightGBM tabular boosting with domain feature engineering.",
+                        "next_action": None,
+                        "next_parent_id": None,
+                        "next_partner_id": None,
+                        "next_directive": None,
+                    },
+                    {
+                        "name": "xgb-core",
+                        "family": "xgboost",
+                        "priority": 2,
+                        "strategy": "XGBoost regularized trees with complementary depth/loss settings.",
+                        "next_action": None,
+                        "next_parent_id": None,
+                        "next_partner_id": None,
+                        "next_directive": None,
+                    },
+                    {
+                        "name": "catboost-core",
+                        "family": "catboost",
+                        "priority": 2,
+                        "strategy": "CatBoost symmetric trees with native categorical statistics.",
+                        "next_action": None,
+                        "next_parent_id": None,
+                        "next_partner_id": None,
+                        "next_directive": None,
+                    },
+                ]
+            elif trigger == "confluence":
+                branches = []
+                for bname, fam, best_s in branch_matches:
+                    bpid = int(best_s) if best_s.isdigit() else None
+                    partner_id = winner_id if (winner_id is not None and winner_id != bpid) else None
+                    branches.append({
+                        "name": bname,
+                        "family": fam,
+                        "priority": 3,
+                        "strategy": f"Final feature confluence on {fam} keeping model family distinct.",
+                        "next_action": "confluence",
+                        "next_parent_id": bpid,
+                        "next_partner_id": partner_id,
+                        "next_directive": "Integrate validated top-performing features from peer branches and retrain.",
                     })
             else:
-                leaders = [(b, int(pid)) for b, pid in branch_matches if b != "baseline"]
-                if not leaders:
-                    leaders = [(winner_branch, winner_id)]
-                for idx in range(batch_size):
-                    branch, pid = leaders[idx % len(leaders)]
-                    if idx >= len(leaders):
-                        new_branch = f"branch-{completed + idx + 1}"
-                        orders.append({
-                            "action": "branch",
-                            "branch": new_branch,
-                            "parent_id": winner_id,
-                            "partner_id": None,
-                            "goal": f"Fork orthogonal branch {new_branch} from leader P{winner_id}.",
-                            "runtime_budget_s": 180,
-                        })
-                    else:
-                        orders.append({
-                            "action": "iterate",
-                            "branch": branch,
-                            "parent_id": pid,
-                            "partner_id": None,
-                            "goal": f"Execute a cohesive module-level upgrade on branch {branch} from P{pid}.",
-                            "runtime_budget_s": 180,
-                        })
+                branches = [
+                    {
+                        "name": bname,
+                        "family": fam,
+                        "priority": 2,
+                        "strategy": f"Continue iterative feature and regularization upgrades on {fam}.",
+                        "next_action": None,
+                        "next_parent_id": None,
+                        "next_partner_id": None,
+                        "next_directive": None,
+                    }
+                    for bname, fam, _ in branch_matches
+                ]
             payload = {
-                "portfolio_assessment": f"Mock Tree Director dispatching {len(orders)} order(s) at {completed} done.",
+                "assessment": f"Mock Advisor ({trigger}) reviewing {len(branches)} active branches.",
                 "global_lessons": [
-                    "Prioritize high-ceiling orthogonal model families and monitor fold_std and overfit_gap.",
+                    "Combine complementary model families with validated leak-free domain features.",
                 ],
-                "work_orders": orders,
+                "retire_branches": [],
+                "branches": branches,
             }
             text = json.dumps(payload, indent=2)
+
         input_tokens = max(1, (len(prompt.encode()) + len(system_prompt.encode())) // 4)
         output_tokens = max(1, len(text.encode()) // 4)
         input_price, output_price = (0.50, 3.0) if model.reasoning_effort in {"high", "medium"} else (0.12, 0.60)
         cost_usd = round((input_tokens * input_price + output_tokens * output_price) / 1e6, 8)
         if trace_dir is not None:
             trace_dir.mkdir(parents=True, exist_ok=True)
-            (trace_dir / "plan_prompt.md").write_text(prompt, encoding="utf-8")
-            (trace_dir / "plan_response.txt").write_text(text, encoding="utf-8")
+            (trace_dir / "advisor_prompt.md").write_text(prompt, encoding="utf-8")
+            (trace_dir / "advisor_response.txt").write_text(text, encoding="utf-8")
             meta = {
                 "model_id": model.model_id,
                 "reasoning_effort": model.reasoning_effort,
+                "trigger": trigger,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
                 "simulated": True,
             }
-            (trace_dir / "plan_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            (trace_dir / "advisor_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return PlanCallResult(text, input_tokens, output_tokens, cost_usd, True)

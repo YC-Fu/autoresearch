@@ -6,14 +6,16 @@ from pathlib import Path
 from autoresearch.task import file_hash
 
 
-MANIFEST_VERSION = 2
-RUNTIME_SEARCH_FIELDS = frozenset({"max_evaluations", "num_agents", "num_evaluators"})
+MANIFEST_VERSION = 3
+RUNTIME_SEARCH_FIELDS = frozenset({"max_evaluations", "num_agents", "num_evaluators", "milestone_every"})
 
 
 def read_manifest(run: Path) -> dict:
     manifest = json.loads((run / "manifest.json").read_text())
     if manifest["version"] != MANIFEST_VERSION:
-        raise ValueError(f"Unsupported campaign manifest version {manifest['version']}; use the engine version that created the run")
+        raise ValueError(
+            f"Unsupported campaign manifest version {manifest['version']}; expected {MANIFEST_VERSION}"
+        )
     if not isinstance(manifest.get("task_hashes"), dict) or not manifest["task_hashes"]:
         raise ValueError("Campaign manifest requires frozen task hashes")
     return manifest
@@ -22,8 +24,11 @@ def read_manifest(run: Path) -> dict:
 def input_hashes(directory: Path) -> dict[str, str]:
     if not directory.is_dir():
         raise FileNotFoundError(f"Input directory does not exist: {directory}")
-    return {path.relative_to(directory).as_posix(): file_hash(path)
-            for path in sorted(directory.rglob("*")) if path.is_file()}
+    return {
+        path.relative_to(directory).as_posix(): file_hash(path)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
 
 
 def validate_extension(old: dict, new: dict) -> None:
@@ -31,13 +36,11 @@ def validate_extension(old: dict, new: dict) -> None:
         raise ValueError("Campaign config structure changed")
     for key in old:
         if key == "search":
-            old_search = {name: value for name, value in old[key].items()
-                          if name not in RUNTIME_SEARCH_FIELDS}
-            new_search = {name: value for name, value in new[key].items()
-                          if name not in RUNTIME_SEARCH_FIELDS}
+            old_search = {name: value for name, value in old[key].items() if name not in RUNTIME_SEARCH_FIELDS}
+            new_search = {name: value for name, value in new[key].items() if name not in RUNTIME_SEARCH_FIELDS}
             if old_search != new_search:
                 raise ValueError(
-                    "Only max_evaluations, num_agents and num_evaluators "
+                    "Only max_evaluations, num_agents, num_evaluators and milestone_every "
                     "may change when extending a campaign"
                 )
             if new[key]["max_evaluations"] < old[key]["max_evaluations"]:

@@ -14,6 +14,60 @@ from autoresearch.task import validate_task_name
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "configs" / "models"
 TASKS_DIR = ROOT / "configs" / "tasks"
+WSL_CUDA_LIB = "/usr/lib/wsl/lib"
+
+THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "LIGHTGBM_NUM_THREADS",
+    "AUTORESEARCH_NUM_THREADS",
+)
+
+
+def default_evaluator_threads(num_evaluators: int, cpu_count: int | None = None) -> int:
+    """Allocate CPU threads per evaluator while leaving 4 cores of system headroom."""
+    cores = cpu_count if cpu_count is not None else (os.cpu_count() or 8)
+    return min(6, max(2, (cores - 4) // max(1, int(num_evaluators))))
+
+
+def build_worker_env(
+    num_threads: int,
+    *,
+    gpu_mem_fraction: float | None = None,
+    extra: dict[str, str] | None = None,
+    isolated: bool = True,
+) -> dict[str, str]:
+    """Build subprocess environment with bounded CPU threads and WSL/CUDA GPU passthrough."""
+    threads = str(max(1, int(num_threads)))
+    if isolated:
+        env: dict[str, str] = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+    else:
+        env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for var in THREAD_ENV_VARS:
+        env[var] = threads
+
+    # Preserve WSL CUDA driver passthrough and CUDA device visibility.
+    ld_parts: list[str] = []
+    if Path(WSL_CUDA_LIB).is_dir():
+        ld_parts.append(WSL_CUDA_LIB)
+    host_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    for item in host_ld.split(":"):
+        if item and item not in ld_parts:
+            ld_parts.append(item)
+    if ld_parts:
+        env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:256")
+    if gpu_mem_fraction is not None:
+        env["AUTORESEARCH_GPU_MEM_FRACTION"] = f"{max(0.1, min(0.95, float(gpu_mem_fraction))):.2f}"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def load_env(path: Path) -> None:
@@ -64,9 +118,14 @@ class ModelSpec:
         url = urlparse(base_url)
         if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
             raise ValueError(f"Invalid endpoint URL in {self.base_url_env}")
-        return dict(base_url=base_url, api_key=os.environ[self.api_key_env],
-                    model_id=self.model_id, reasoning_effort=self.reasoning_effort,
-                    timeout_s=self.timeout_s, max_tokens=self.max_tokens)
+        return dict(
+            base_url=base_url,
+            api_key=os.environ[self.api_key_env],
+            model_id=self.model_id,
+            reasoning_effort=self.reasoning_effort,
+            timeout_s=self.timeout_s,
+            max_tokens=self.max_tokens,
+        )
 
 
 @dataclass(frozen=True)
@@ -101,7 +160,7 @@ class TaskSpec:
 @dataclass(frozen=True)
 class ModelsConfig:
     main: ModelSpec
-    director: ModelSpec | None = None
+    advisor: ModelSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -110,16 +169,21 @@ class SearchConfig:
     num_agents: int = 2
     num_evaluators: int = 2
     stage1_margin: float = 0.20
-    soft_runtime_s: int = 240
+    soft_runtime_s: int = 300
     fold_std_weight: float = 0.10
     overfit_weight: float = 0.05
     overfit_margin: float = 0.025
     ensemble_min_gain: float = 0.0003
+    milestone_every: int | None = None
+    max_active_branches: int = 4
 
     def __post_init__(self) -> None:
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.type == "int":
+            if field.name == "milestone_every":
+                if value is not None and (type(value) is not int or value < 1):
+                    raise ValueError("Invalid milestone_every: expected positive integer or None")
+            elif field.name in {"max_evaluations", "num_agents", "num_evaluators", "soft_runtime_s", "max_active_branches"}:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"Invalid {field.name}: expected integer >= 1")
             elif type(value) not in {int, float} or not isfinite(value) or value < 0:
@@ -128,6 +192,10 @@ class SearchConfig:
     @property
     def max_pending_jobs(self) -> int:
         return max(self.num_agents, self.num_evaluators)
+
+    @property
+    def resolved_milestone_every(self) -> int:
+        return self.milestone_every if self.milestone_every is not None else max(5, self.max_evaluations // 5)
 
 
 @dataclass(frozen=True)
@@ -147,10 +215,16 @@ class ExecutionConfig:
     timeout_s: int = 600
     prepared_dir: str = "data/prepared"
     sample_dir: str = "data/sample"
+    evaluator_threads: int | None = None
+    sandbox_threads: int = 2
 
     def __post_init__(self) -> None:
         if type(self.timeout_s) is not int or self.timeout_s <= 0:
             raise ValueError("timeout_s must be a positive integer")
+        if self.evaluator_threads is not None and (type(self.evaluator_threads) is not int or self.evaluator_threads < 1):
+            raise ValueError("evaluator_threads must be a positive integer or None")
+        if type(self.sandbox_threads) is not int or self.sandbox_threads < 1:
+            raise ValueError("sandbox_threads must be a positive integer")
         for name in ("prepared_dir", "sample_dir"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
@@ -171,24 +245,34 @@ class Config:
 
     def __post_init__(self) -> None:
         validate_task_name(self.task)
-        if self.models.director is not None and not self.ablation.enable_planning:
-            raise ValueError("--director-model/--pro-model has no active role when --no-planning is set")
+        if self.models.advisor is not None and not self.ablation.enable_planning:
+            raise ValueError("--advisor-model has no active role when --no-planning is set")
 
     @property
-    def uses_director_model(self) -> bool:
-        return self.models.director is not None and self.ablation.enable_planning
+    def uses_advisor_model(self) -> bool:
+        return self.models.advisor is not None and self.ablation.enable_planning
 
     @property
-    def director_tier(self) -> str:
-        return "director" if self.models.director is not None else "main"
+    def advisor_tier(self) -> str:
+        return "advisor" if self.models.advisor is not None else "main"
 
     @property
-    def director_model(self) -> ModelSpec:
-        return self.models.director if self.models.director is not None else self.models.main
+    def advisor_model(self) -> ModelSpec:
+        return self.models.advisor if self.models.advisor is not None else self.models.main
 
     @property
-    def coder_model(self) -> ModelSpec:
+    def research_model(self) -> ModelSpec:
         return self.models.main
+
+    @property
+    def resolved_evaluator_threads(self) -> int:
+        if self.execution.evaluator_threads is not None:
+            return self.execution.evaluator_threads
+        return default_evaluator_threads(self.search.num_evaluators)
+
+    @property
+    def resolved_gpu_mem_fraction(self) -> float:
+        return min(0.85, round(0.85 / max(1, self.search.num_evaluators), 2))
 
 
 def read_yaml(path: Path) -> dict:
@@ -255,10 +339,13 @@ def build_config(
     num_agents: int,
     num_evaluators: int,
     max_evaluations: int = 30,
-    director_model: str | Path | ModelSpec | None = None,
+    advisor_model: str | Path | ModelSpec | None = None,
     timeout_s: int | None = None,
     effort: str | None = None,
-    director_effort: str | None = None,
+    advisor_effort: str | None = None,
+    milestone_every: int | None = None,
+    evaluator_threads: int | None = None,
+    sandbox_threads: int = 2,
     ablation: AblationConfig | None = None,
     prepared_dir: str | None = None,
     sample_dir: str | None = None,
@@ -271,14 +358,14 @@ def build_config(
     main_spec = load_model_spec(model, models_dir=models_dir)
     if effort is not None:
         main_spec = replace(main_spec, reasoning_effort=effort)
-    director_spec = load_model_spec(director_model, models_dir=models_dir) if director_model is not None else None
-    if director_effort is not None:
-        if director_spec is None:
-            raise ValueError("--director-effort/--pro-effort requires --director-model/--pro-model")
-        director_spec = replace(director_spec, reasoning_effort=director_effort)
+    advisor_spec = load_model_spec(advisor_model, models_dir=models_dir) if advisor_model is not None else None
+    if advisor_effort is not None:
+        if advisor_spec is None:
+            raise ValueError("--advisor-effort requires --advisor-model")
+        advisor_spec = replace(advisor_spec, reasoning_effort=advisor_effort)
     return Config(
         task=task_spec.task,
-        models=ModelsConfig(main=main_spec, director=director_spec),
+        models=ModelsConfig(main=main_spec, advisor=advisor_spec),
         search=SearchConfig(
             max_evaluations=max_evaluations,
             num_agents=num_agents,
@@ -289,11 +376,14 @@ def build_config(
             overfit_weight=task_spec.overfit_weight,
             overfit_margin=task_spec.overfit_margin,
             ensemble_min_gain=task_spec.ensemble_min_gain,
+            milestone_every=milestone_every,
         ),
         ablation=ablation if ablation is not None else AblationConfig(),
         execution=ExecutionConfig(
             timeout_s=task_spec.timeout_s if timeout_s is None else timeout_s,
             prepared_dir=task_spec.prepared_dir if prepared_dir is None else prepared_dir,
             sample_dir=task_spec.sample_dir if sample_dir is None else sample_dir,
+            evaluator_threads=evaluator_threads,
+            sandbox_threads=sandbox_threads,
         ),
     )

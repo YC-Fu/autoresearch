@@ -1,4 +1,4 @@
-"""Frozen metric, candidate runner and validation diagnostics."""
+"""Frozen metric, candidate runner, nested-CV stacking, and EDA for pkdd15_taxi."""
 
 from __future__ import annotations
 
@@ -18,7 +18,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from sklearn.linear_model import Ridge
 
+from autoresearch.config import build_worker_env
 from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import COLUMNS, TARGET, elapsed_time
@@ -26,6 +28,7 @@ from .worker import validate_predictions
 
 
 TASK_DIR = Path(__file__).resolve().parent
+_RIDGE_ALPHAS = (0.1, 1.0, 10.0, 100.0, 500.0)
 
 
 def log_residuals(targets: np.ndarray, predictions: np.ndarray) -> np.ndarray:
@@ -40,9 +43,18 @@ def rmsle(targets: np.ndarray, predictions: np.ndarray) -> float:
     return float(np.sqrt(np.mean(log_residuals(targets, predictions) ** 2)))
 
 
-def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame, test: pd.DataFrame | None,
-                  *, timeout_s: float, scratch_dir: Path,
-                  train_path: Path | None = None) -> tuple[np.ndarray, np.ndarray | None, int]:
+def run_candidate(
+    solution: Path,
+    train: pd.DataFrame | None,
+    val: pd.DataFrame,
+    test: pd.DataFrame | None,
+    *,
+    timeout_s: float,
+    scratch_dir: Path,
+    train_path: Path | None = None,
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, int]:
     scratch_dir.mkdir(parents=True, exist_ok=True)
     if timeout_s <= 0:
         raise CandidateError("Candidate wall-clock budget exhausted")
@@ -59,10 +71,13 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
         val.to_pickle(stage / "val.pkl")
         if test is not None:
             test.to_pickle(stage / "test.pkl")
-        env = {"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1",
-               "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-        if resolved_train is not None:
-            env["AUTORESEARCH_TRAIN_PKL"] = str(resolved_train)
+        extra_env = {"AUTORESEARCH_TRAIN_PKL": str(resolved_train)} if resolved_train is not None else None
+        env = build_worker_env(
+            num_threads,
+            gpu_mem_fraction=gpu_mem_fraction,
+            isolated=True,
+            extra=extra_env,
+        )
         command = [sys.executable, "-I", "worker.py"]
         started = time.monotonic()
         if started >= deadline:
@@ -76,7 +91,7 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
-                        pass  # The process group exited as the timeout expired.
+                        pass
                     process.wait()
                     raise CandidateError(f"Candidate exceeded {timeout_s:g}s wall-clock timeout") from exc
                 if process.returncode:
@@ -99,7 +114,6 @@ def run_candidate(solution: Path, train: pd.DataFrame | None, val: pd.DataFrame,
 
 
 def training_probe(train: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, np.ndarray]:
-    # Sample completed trips proportional to duration so probe matches snapshot length-biased physics.
     n = min(256, len(train))
     weights = train[TARGET].clip(lower=15).to_numpy(dtype=np.float64)
     probe = train.sample(n=n, weights=weights, random_state=seed)
@@ -178,7 +192,6 @@ class ValidationData:
                 self._fold_train_paths[fold] = target_path
                 self._probe_cache[fold] = training_probe(train, fold)
                 if len(self._fold_train_paths) == len(self.folds):
-                    # Release full training corpus once every fold pickle is materialized on disk.
                     self._corpus = None
                     gc.collect()
             probe, probe_targets = self._probe_cache[fold]
@@ -200,6 +213,32 @@ class ValidationData:
 
 def compute_residuals(data: ValidationData, predictions: np.ndarray) -> np.ndarray:
     return log_residuals(data.targets(), predictions)
+
+
+def generate_eda(data: ValidationData, _baseline_diag: dict | None = None) -> str:
+    """PKDD15 Taxi domain-specific EDA supplement for Step 0."""
+    df = pd.concat([val for val, _ in data.folds], ignore_index=True)
+    y = data.targets().astype(np.float64)
+    lengths = df["POLYLINE"].map(len).to_numpy()
+    lines = ["## Domain EDA (PKDD15 Taxi Trip Time)"]
+    if "CALL_TYPE" in df.columns:
+        parts = []
+        for ctype in ("A", "B", "C"):
+            mask = df["CALL_TYPE"].to_numpy() == ctype
+            if mask.any():
+                parts.append(f"`{ctype}`: n={int(mask.sum())}, median_y={float(np.median(y[mask])):.0f}s")
+        if parts:
+            lines.append("- `CALL_TYPE` distribution: " + "; ".join(parts))
+    lines.append(
+        f"- Visible `POLYLINE` prefix length quantiles: p10={int(np.percentile(lengths, 10))}, "
+        f"median={int(np.median(lengths))}, p90={int(np.percentile(lengths, 90))}, max={int(lengths.max())}."
+    )
+    lines.append(
+        f"- Target `TRAVEL_TIME` quantiles: p10={float(np.percentile(y, 10)):.0f}s, "
+        f"median={float(np.median(y)):.0f}s, p90={float(np.percentile(y, 90)):.0f}s, "
+        f"p99={float(np.percentile(y, 99)):.0f}s."
+    )
+    return "\n".join(lines)
 
 
 def _fit_log_convex_weights(log_preds: np.ndarray, log_targets: np.ndarray) -> np.ndarray:
@@ -226,6 +265,60 @@ def _fit_log_convex_weights(log_preds: np.ndarray, log_targets: np.ndarray) -> n
     weights = np.clip(opt.x if opt.success else init, 0.0, 1.0)
     total = float(weights.sum())
     return weights / total if total > 0 else init
+
+
+def _evaluate_log_ridge_stacking(
+    log_matrix: np.ndarray,
+    log_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+    selected_indices: list[int],
+    program_ids: list[int],
+) -> tuple[float, np.ndarray, float, dict[int, float]]:
+    """Strict nested-CV log-space Level-2 Ridge stacking."""
+    x_meta = log_matrix[:, selected_indices]
+    best_score = float("inf")
+    best_oof_log = np.zeros(len(log_targets), dtype=np.float64)
+    best_alpha = _RIDGE_ALPHAS[0]
+    best_coef_abs: np.ndarray | None = None
+
+    for alpha in _RIDGE_ALPHAS:
+        oof_log = np.empty(len(log_targets), dtype=np.float64)
+        fold_coefs: list[np.ndarray] = []
+        valid = True
+        for fold_idx in range(n_folds):
+            val_mask = fold_ids == fold_idx
+            train_mask = ~val_mask
+            if not np.any(train_mask) or not np.any(val_mask):
+                valid = False
+                break
+            x_tr = x_meta[train_mask]
+            x_va = x_meta[val_mask]
+            mean = np.mean(x_tr, axis=0)
+            std = np.std(x_tr, axis=0)
+            std = np.where(std > 1e-8, std, 1.0)
+            model = Ridge(alpha=float(alpha))
+            model.fit((x_tr - mean) / std, log_targets[train_mask])
+            oof_log[val_mask] = model.predict((x_va - mean) / std)
+            fold_coefs.append(np.abs(np.asarray(model.coef_, dtype=np.float64)))
+        if not valid:
+            continue
+        score = float(np.sqrt(np.mean((oof_log - log_targets) ** 2)))
+        if score < best_score:
+            best_score = score
+            best_oof_log = oof_log
+            best_alpha = float(alpha)
+            best_coef_abs = np.mean(fold_coefs, axis=0)
+
+    weights: dict[int, float] = {}
+    if best_coef_abs is not None:
+        total = float(np.sum(best_coef_abs))
+        if total > 1e-12:
+            weights = {program_ids[idx]: float(c / total) for idx, c in zip(selected_indices, best_coef_abs, strict=True)}
+        else:
+            equal = 1.0 / len(selected_indices)
+            weights = {program_ids[idx]: equal for idx in selected_indices}
+    return best_score, best_oof_log, best_alpha, weights
 
 
 def _evaluate_log_convex_ensemble(
@@ -265,14 +358,17 @@ def _evaluate_log_convex_ensemble(
     ensemble_metric = float(np.sqrt(np.mean((blended_log - log_targets) ** 2)))
 
     extra: dict[str, object] = {}
-    # Nested-CV weight overfitting guard: verify outer fold weights do not degrade vs best single.
-    if fold_sizes and len(fold_sizes) >= 2 and sum(fold_sizes) == len(oof_targets) and len(keep_idx) > 1:
-        fold_ids = np.concatenate([
-            np.full(size, fold_idx, dtype=np.int64)
-            for fold_idx, size in enumerate(fold_sizes)
-        ])
+    nested_linear_metric = ensemble_metric
+    has_folds = bool(fold_sizes and len(fold_sizes) >= 2 and sum(fold_sizes) == len(oof_targets))
+    fold_ids = (
+        np.concatenate([np.full(size, fold_idx, dtype=np.int64) for fold_idx, size in enumerate(fold_sizes)])
+        if has_folds and fold_sizes is not None
+        else None
+    )
+
+    if has_folds and fold_ids is not None and len(keep_idx) > 1:
         nested_log = np.empty_like(log_targets)
-        for fold_idx in range(len(fold_sizes)):
+        for fold_idx in range(len(fold_sizes or [])):
             val_mask = fold_ids == fold_idx
             train_mask = ~val_mask
             if np.any(train_mask) and np.any(val_mask):
@@ -280,14 +376,15 @@ def _evaluate_log_convex_ensemble(
                 nested_log[val_mask] = kept_matrix[val_mask] @ fold_w
             else:
                 nested_log[val_mask] = blended_log[val_mask]
-        nested_cv_metric = float(np.sqrt(np.mean((nested_log - log_targets) ** 2)))
-        extra["nested_cv_metric"] = nested_cv_metric
-        if nested_cv_metric > best_single_metric + 1e-6:
+        nested_linear_metric = float(np.sqrt(np.mean((nested_log - log_targets) ** 2)))
+        extra["nested_cv_metric"] = nested_linear_metric
+        if nested_linear_metric > best_single_metric + 1e-6:
             keep_idx = [best_single_idx]
             kept_matrix = log_matrix[:, keep_idx]
             weights = np.array([1.0], dtype=np.float64)
             blended_log = kept_matrix[:, 0]
             ensemble_metric = best_single_metric
+            nested_linear_metric = best_single_metric
             extra["fell_back_to_single"] = True
 
     if ensemble_metric > best_single_metric + 1e-12:
@@ -296,8 +393,48 @@ def _evaluate_log_convex_ensemble(
         weights = np.array([1.0], dtype=np.float64)
         blended_log = kept_matrix[:, 0]
         ensemble_metric = best_single_metric
+        nested_linear_metric = best_single_metric
 
-    loo_drops: dict[int, float] = {}
+    # Compare against regularized nested-CV Level-2 Ridge Stacking in log space.
+    if has_folds and fold_ids is not None and len(candidates) >= 2:
+        stack_indices = list(keep_idx)
+        if len(stack_indices) < min(len(candidates), max_members):
+            for idx in np.argsort(single_scores):
+                i = int(idx)
+                if i not in stack_indices:
+                    stack_indices.append(i)
+                if len(stack_indices) >= min(len(candidates), max_members):
+                    break
+        stack_score, stack_oof_log, stack_alpha, stack_weights = _evaluate_log_ridge_stacking(
+            log_matrix, log_targets, fold_ids, len(fold_sizes or []), stack_indices, program_ids,
+        )
+        if stack_score < min(nested_linear_metric, best_single_metric) - 1e-4:
+            loo_drops = {
+                pid: max(0.0, single_metrics.get(pid, best_single_metric) - stack_score)
+                for pid in stack_weights
+            }
+            extra.update({
+                "method": "ridge_stacking",
+                "ridge_alpha": stack_alpha,
+                "stack_member_ids": [program_ids[idx] for idx in stack_indices],
+                "linear_blend_metric": float(nested_linear_metric),
+            })
+            return EnsembleResult(
+                weights=stack_weights,
+                ensemble_metric=float(stack_score),
+                best_single_metric=best_single_metric,
+                best_single_id=best_single_id,
+                single_metrics=single_metrics,
+                gain=max(0.0, best_single_metric - float(stack_score)),
+                loo_drops=loo_drops,
+                blended_oof=np.maximum(0.0, np.expm1(stack_oof_log)),
+                pairwise_corr=pairwise_corr,
+                extra=extra,
+            )
+        extra["stacking_oof_metric"] = round(float(stack_score), 6)
+
+    extra["method"] = "linear_blend" if len(keep_idx) > 1 else "single"
+    loo_drops = {}
     for pos, idx in enumerate(keep_idx):
         pid = program_ids[idx]
         if len(keep_idx) == 1:
@@ -351,8 +488,17 @@ def ensemble_diagnostics(data: ValidationData, blended_oof: np.ndarray) -> dict:
     return diagnostics(pd.concat(vals, ignore_index=True), all_targets, preds, fold_scores, overall)
 
 
-def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_s: float,
-             prune_stage1: Callable[[float], bool] | None = None, parent: dict | None = None) -> dict:
+def evaluate(
+    solution: Path,
+    data: ValidationData,
+    output_dir: Path,
+    *,
+    timeout_s: float,
+    prune_stage1: Callable[[float], bool] | None = None,
+    parent: dict | None = None,
+    num_threads: int = 4,
+    gpu_mem_fraction: float | None = None,
+) -> dict:
     started = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
     vals, targets, predictions, train_targets, train_predictions, scores = [], [], [], [], [], []
@@ -360,8 +506,10 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
     for index, (val, truth) in enumerate(data.folds):
         train_path, probe, probe_targets = data.fold_inputs(index)
         val_preds, probe_preds, rss = run_candidate(
-            solution, None, val, probe, timeout_s=timeout_s - (time.monotonic() - started),
+            solution, None, val, probe,
+            timeout_s=timeout_s - (time.monotonic() - started),
             scratch_dir=output_dir, train_path=train_path,
+            num_threads=num_threads, gpu_mem_fraction=gpu_mem_fraction,
         )
         scores.append(rmsle(truth, val_preds))
         peak_rss = max(peak_rss, rss)
@@ -382,6 +530,9 @@ def evaluate(solution: Path, data: ValidationData, output_dir: Path, *, timeout_
             "duration_s": time.monotonic() - started, **report}
 
 
-def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, scratch_dir: Path) -> None:
-    run_candidate(solution, pd.read_pickle(sample_dir / "train.pkl"), pd.read_pickle(sample_dir / "val.pkl"),
-                  None, timeout_s=timeout_s, scratch_dir=scratch_dir)
+def smoke_test(solution: Path, sample_dir: Path, *, timeout_s: float, scratch_dir: Path,
+               num_threads: int = 2) -> None:
+    run_candidate(
+        solution, pd.read_pickle(sample_dir / "train.pkl"), pd.read_pickle(sample_dir / "val.pkl"),
+        None, timeout_s=timeout_s, scratch_dir=scratch_dir, num_threads=num_threads,
+    )

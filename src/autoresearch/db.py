@@ -18,6 +18,19 @@ CREATE TABLE IF NOT EXISTS campaign (
     metric_name TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('minimize', 'maximize'))
 );
+CREATE TABLE IF NOT EXISTS branches (
+    name TEXT PRIMARY KEY,
+    family TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'paused', 'retired')),
+    priority INTEGER NOT NULL DEFAULT 1,
+    next_parent_id INTEGER REFERENCES programs(id),
+    next_partner_id INTEGER REFERENCES programs(id),
+    next_action TEXT,
+    next_directive TEXT,
+    stagnation INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS programs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER UNIQUE,
@@ -26,9 +39,11 @@ CREATE TABLE IF NOT EXISTS programs (
     solution_path TEXT NOT NULL,
     diagnostics_path TEXT,
     oof_path TEXT,
+    oof_proba_path TEXT,
     primary_metric REAL,
     mean_metric REAL,
     fold_std REAL,
+    overfit_gap REAL,
     objective REAL,
     accepted INTEGER NOT NULL DEFAULT 0
 );
@@ -38,8 +53,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     parent_id INTEGER REFERENCES programs(id),
     partner_id INTEGER REFERENCES programs(id),
     branch TEXT NOT NULL DEFAULT '',
-    tier TEXT,
-    action TEXT,
+    action TEXT NOT NULL DEFAULT 'iterate',
+    directive TEXT,
     solution_path TEXT,
     hypothesis TEXT,
     smoke_error TEXT,
@@ -52,26 +67,35 @@ CREATE TABLE IF NOT EXISTS jobs (
     accepted INTEGER NOT NULL DEFAULT 0,
     finished_order INTEGER
 );
-CREATE UNIQUE INDEX IF NOT EXISTS one_pending_order ON jobs(finished_order) WHERE finished_order IS NOT NULL;
-CREATE TABLE IF NOT EXISTS beliefs (
+CREATE UNIQUE INDEX IF NOT EXISTS one_finished_order ON jobs(finished_order) WHERE finished_order IS NOT NULL;
+CREATE TABLE IF NOT EXISTS branch_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id),
-    branch TEXT NOT NULL DEFAULT '',
+    program_id INTEGER REFERENCES programs(id),
+    parent_id INTEGER REFERENCES programs(id),
+    branch TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('win', 'dead_end')),
+    reason TEXT NOT NULL,
     axis TEXT NOT NULL,
+    changes_json TEXT NOT NULL,
     hypothesis TEXT NOT NULL,
     rationale TEXT NOT NULL,
-    status TEXT NOT NULL,
-    accepted INTEGER NOT NULL,
-    delta REAL
+    primary_metric REAL,
+    delta_vs_parent REAL,
+    ensemble_gain REAL,
+    overfit_gap REAL,
+    duration_s REAL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE IF NOT EXISTS plans (
+CREATE INDEX IF NOT EXISTS ledger_by_branch ON branch_ledger(branch, id);
+CREATE TABLE IF NOT EXISTS advisories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger TEXT NOT NULL,
     at_completed INTEGER NOT NULL,
     tier TEXT NOT NULL,
     model_id TEXT NOT NULL,
     status TEXT NOT NULL,
-    plan_json TEXT,
+    payload_json TEXT,
     error TEXT,
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -79,20 +103,12 @@ CREATE TABLE IF NOT EXISTS plans (
     simulated INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE TABLE IF NOT EXISTS work_orders (
+CREATE TABLE IF NOT EXISTS global_lessons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    plan_id INTEGER REFERENCES plans(id),
-    state TEXT NOT NULL DEFAULT 'queued',
-    action TEXT NOT NULL,
-    branch TEXT NOT NULL,
-    parent_id INTEGER REFERENCES programs(id),
-    partner_id INTEGER REFERENCES programs(id),
-    goal TEXT NOT NULL,
-    runtime_budget_s INTEGER,
-    job_id INTEGER REFERENCES jobs(id),
+    advisory_id INTEGER REFERENCES advisories(id),
+    lesson TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-CREATE INDEX IF NOT EXISTS work_order_queue ON work_orders(state, id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
     job_id INTEGER REFERENCES jobs(id),
@@ -162,13 +178,6 @@ class Store:
 
     def recover(self) -> None:
         with self.connection(write=True) as conn:
-            # Release any work orders claimed by abandoned preparing jobs before deleting those jobs.
-            conn.execute(
-                """UPDATE work_orders SET state='queued', job_id=NULL
-                   WHERE state='claimed' AND (
-                       job_id IS NULL OR job_id IN (SELECT id FROM jobs WHERE state='preparing')
-                   )"""
-            )
             abandoned = conn.execute("DELETE FROM jobs WHERE state='preparing' RETURNING id").fetchall()
             conn.execute("UPDATE jobs SET state='pending' WHERE state='running'")
         for row in abandoned:
@@ -176,14 +185,24 @@ class Store:
             if proposal.exists():
                 rmtree(proposal)
 
-    def register_baseline(self, scores: dict, objective: float) -> int:
+    def register_baseline(self, scores: dict, objective_val: float) -> int:
+        oof_proba_rel = "baseline/oof_proba.npy" if (self.root / "baseline/oof_proba.npy").is_file() else None
         with self.connection(write=True) as conn:
             baseline = conn.execute(
                 """INSERT INTO programs(parent_id, branch, solution_path, diagnostics_path, oof_path,
-                   primary_metric, mean_metric, fold_std, objective, accepted)
-                   VALUES (NULL, 'baseline', ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id""",
-                ("baseline/solution.py", "baseline/diagnostics.json", "baseline/oof_preds.npy",
-                 scores["primary_metric"], scores["mean_metric"], scores["fold_std"], objective),
+                   oof_proba_path, primary_metric, mean_metric, fold_std, overfit_gap, objective, accepted)
+                   VALUES (NULL, 'baseline', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id""",
+                (
+                    "baseline/solution.py",
+                    "baseline/diagnostics.json",
+                    "baseline/oof_preds.npy",
+                    oof_proba_rel,
+                    scores["primary_metric"],
+                    scores["mean_metric"],
+                    scores["fold_std"],
+                    scores.get("overfit_gap"),
+                    objective_val,
+                ),
             ).fetchone()[0]
             event(conn, "baseline", {"program_id": int(baseline), "primary_metric": scores["primary_metric"]})
             return int(baseline)
@@ -213,15 +232,99 @@ class Store:
                 f"SELECT * FROM programs WHERE accepted=1 ORDER BY primary_metric {order}, id"
             ).fetchall()
 
+    def branches(self, *, active_only: bool = False) -> list[sqlite3.Row]:
+        with self.connection() as conn:
+            where = "WHERE state='active'" if active_only else ""
+            return conn.execute(
+                f"SELECT * FROM branches {where} ORDER BY priority DESC, created_at ASC, name ASC"
+            ).fetchall()
+
+    def upsert_branch(
+        self,
+        *,
+        name: str,
+        family: str,
+        strategy: str,
+        priority: int = 1,
+        state: str = "active",
+        next_parent_id: int | None = None,
+        next_partner_id: int | None = None,
+        next_action: str | None = None,
+        next_directive: str | None = None,
+    ) -> None:
+        with self.connection(write=True) as conn:
+            conn.execute(
+                """INSERT INTO branches(
+                       name, family, strategy, state, priority,
+                       next_parent_id, next_partner_id, next_action, next_directive
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET
+                       family=excluded.family,
+                       strategy=excluded.strategy,
+                       state=excluded.state,
+                       priority=excluded.priority,
+                       next_parent_id=excluded.next_parent_id,
+                       next_partner_id=excluded.next_partner_id,
+                       next_action=excluded.next_action,
+                       next_directive=excluded.next_directive""",
+                (name, family, strategy, state, int(priority),
+                 next_parent_id, next_partner_id, next_action, next_directive),
+            )
+
+    def retire_branch(self, name: str) -> None:
+        with self.connection(write=True) as conn:
+            conn.execute(
+                """UPDATE branches SET state='retired', next_parent_id=NULL, next_partner_id=NULL,
+                   next_action=NULL, next_directive=NULL WHERE name=?""",
+                (name,),
+            )
+
+    def replace_global_lessons(self, advisory_id: int | None, lessons: list[str]) -> None:
+        cleaned = [str(item).strip() for item in lessons if str(item).strip()][:6]
+        with self.connection(write=True) as conn:
+            conn.execute("DELETE FROM global_lessons")
+            for lesson in cleaned:
+                conn.execute(
+                    "INSERT INTO global_lessons(advisory_id, lesson) VALUES (?, ?)",
+                    (advisory_id, lesson),
+                )
+
+    def global_lessons(self) -> list[str]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT lesson FROM global_lessons ORDER BY id LIMIT 6").fetchall()
+            return [str(r["lesson"]) for r in rows]
+
+    def branch_ledger(self, branch: str, *, limit_wins: int = 10, limit_dead_ends: int = 10) -> dict[str, list[dict]]:
+        with self.connection() as conn:
+            wins = conn.execute(
+                """SELECT * FROM branch_ledger
+                   WHERE branch=? AND outcome='win'
+                   ORDER BY id DESC LIMIT ?""",
+                (branch, limit_wins),
+            ).fetchall()
+            dead_ends = conn.execute(
+                """SELECT * FROM branch_ledger
+                   WHERE branch=? AND outcome='dead_end'
+                   ORDER BY id DESC LIMIT ?""",
+                (branch, limit_dead_ends),
+            ).fetchall()
+        return {
+            "validated_wins": [dict(r) for r in reversed(wins)],
+            "dead_ends": [dict(r) for r in reversed(dead_ends)],
+        }
+
+    def all_ledger_entries(self) -> list[dict]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT * FROM branch_ledger ORDER BY id").fetchall()
+            return [dict(r) for r in rows]
+
     def inflight_jobs(self) -> list[sqlite3.Row]:
         with self.connection() as conn:
             return conn.execute(
-                """SELECT j.id, j.state, j.branch, j.parent_id, j.partner_id, j.action,
-                          w.goal AS order_goal
-                   FROM jobs j
-                   LEFT JOIN work_orders w ON w.job_id = j.id
-                   WHERE j.state IN ('preparing', 'pending', 'running')
-                   ORDER BY j.id"""
+                """SELECT id, state, branch, parent_id, partner_id, action, directive
+                   FROM jobs
+                   WHERE state IN ('preparing', 'pending', 'running')
+                   ORDER BY id"""
             ).fetchall()
 
     def job_counts(self) -> dict[str, int]:
@@ -236,8 +339,17 @@ class Store:
             ).fetchone()
             return {k: int(row[k]) for k in ("total", "done", "inflight", "queued_jobs")}
 
+    def branch_best_program(self, branch: str) -> sqlite3.Row | None:
+        with self.connection() as conn:
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
+            return conn.execute(
+                f"""SELECT * FROM programs
+                    WHERE accepted=1 AND branch=?
+                    ORDER BY primary_metric {order}, id LIMIT 1""",
+                (branch,),
+            ).fetchone()
+
     def branch_champions(self, *, include_baseline: bool = False) -> list[sqlite3.Row]:
-        """Best accepted program per branch ordered by primary_metric."""
         with self.connection() as conn:
             order = Direction(campaign_metadata(conn)["direction"]).sql_order
             where = "WHERE accepted=1"
@@ -257,13 +369,7 @@ class Store:
         return champions
 
     def archive_ensemble_pool(self, *, max_pool: int = 10, corr_threshold: float = 0.990) -> list[sqlite3.Row]:
-        """Collect a diversity-pruned archive pool from the experiment tree for OOF ensembling.
-
-        Pass 1 selects the best accepted program from each distinct branch (best-first).
-        Pass 2 admits diverse runner-ups across the tree whose OOF Pearson correlation with
-        already-selected members stays below corr_threshold, capped at max_pool.
-        Always ensures the global winner is included.
-        """
+        """Collect a diversity-pruned archive pool for OOF ensembling / Level-2 Stacking."""
         with self.connection() as conn:
             order = Direction(campaign_metadata(conn)["direction"]).sql_order
             rows = conn.execute(
@@ -295,7 +401,7 @@ class Store:
         selected_oofs: list[np.ndarray] = []
         branch_counts: dict[str, int] = {}
 
-        # Pass 1: best accepted program per branch (best-first).
+        # Pass 1: best accepted program per distinct branch.
         for row in rows:
             branch = str(row["branch"] or f"p{row['id']}")
             if branch in branch_counts:
@@ -310,7 +416,7 @@ class Store:
             if len(selected) >= max_pool:
                 break
 
-        # Pass 2: admit diverse runner-ups across the tree (OOF corr < corr_threshold).
+        # Pass 2: admit diverse runner-ups across branches (OOF corr < corr_threshold).
         for row in rows:
             if len(selected) >= max_pool:
                 break
@@ -338,81 +444,154 @@ class Store:
             selected = selected[:max_pool]
         return selected
 
-    def enqueue_work_orders(self, plan_id: int | None, orders: list[dict], *,
-                            replace_queued: bool = True) -> list[int]:
-        ids: list[int] = []
-        with self.connection(write=True) as conn:
-            if replace_queued:
-                conn.execute("UPDATE work_orders SET state='superseded' WHERE state='queued'")
-            for order in orders:
-                oid = conn.execute(
-                    """INSERT INTO work_orders(
-                           plan_id, state, action, branch, parent_id, partner_id,
-                           goal, runtime_budget_s
-                       ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?) RETURNING id""",
-                    (
-                        plan_id,
-                        str(order["action"]),
-                        str(order["branch"]),
-                        order.get("parent_id"),
-                        order.get("partner_id"),
-                        str(order["goal"]),
-                        order.get("runtime_budget_s"),
-                    ),
-                ).fetchone()[0]
-                ids.append(int(oid))
-        return ids
+    def claim_next_round(
+        self, total_budget: int, pending_limit: int,
+    ) -> tuple[str, int | None, dict | None]:
+        """Atomically select an active branch and reserve a job slot without per-round LLM dispatch.
 
-    def queued_work_orders(self) -> list[sqlite3.Row]:
-        with self.connection() as conn:
-            return conn.execute("SELECT * FROM work_orders WHERE state='queued' ORDER BY id").fetchall()
-
-    def claim_work_order_and_reserve(
-        self, total: int, pending_limit: int,
-    ) -> tuple[str, int | None, sqlite3.Row | None]:
-        """Atomically claim the next queued work order and reserve a job slot."""
+        Selection priority among active branches not currently in-flight:
+        1. Branches with a pending milestone one-shot directive (confluence / synthesize / backtrack).
+        2. Branches with fewer total jobs (weighted by priority) so heterogeneous tracks advance evenly.
+        If all active branches are currently in-flight and slots remain, allows a second job only when
+        active_branches < pending_limit and no idle branch exists.
+        """
         with self.connection(write=True) as conn:
             count, queued_jobs = conn.execute(
                 "SELECT COUNT(*), COUNT(*) FILTER (WHERE state IN ('preparing', 'pending')) FROM jobs"
             ).fetchone()
-            if count >= total:
+            if count >= total_budget:
                 return "exhausted", None, None
             if queued_jobs >= pending_limit:
                 return "full", None, None
 
-            order = conn.execute(
-                "SELECT * FROM work_orders WHERE state='queued' ORDER BY id LIMIT 1"
+            active = conn.execute("SELECT * FROM branches WHERE state='active'").fetchall()
+            if not active:
+                return "need_opening", None, None
+
+            baseline = conn.execute("SELECT id FROM programs WHERE job_id IS NULL").fetchone()
+            if baseline is None:
+                raise ValueError("Baseline program must be registered before claiming rounds")
+            baseline_id = int(baseline["id"])
+
+            order = Direction(campaign_metadata(conn)["direction"]).sql_order
+            inflight_counts = {
+                str(r["branch"]): int(r["cnt"])
+                for r in conn.execute(
+                    """SELECT branch, COUNT(*) AS cnt FROM jobs
+                       WHERE state IN ('preparing', 'pending', 'running')
+                       GROUP BY branch"""
+                ).fetchall()
+            }
+            total_counts = {
+                str(r["branch"]): int(r["cnt"])
+                for r in conn.execute("SELECT branch, COUNT(*) AS cnt FROM jobs GROUP BY branch").fetchall()
+            }
+
+            def sort_key(row: sqlite3.Row) -> tuple:
+                name = str(row["name"])
+                in_flight = inflight_counts.get(name, 0)
+                has_directive = 0 if (row["next_directive"] or row["next_action"] or row["next_parent_id"] is not None) else 1
+                evals = total_counts.get(name, 0)
+                priority = max(1, int(row["priority"] or 1))
+                # Weighted workload: higher priority branches get proportionally more turns.
+                weighted_evals = evals / float(priority)
+                return (in_flight, has_directive, weighted_evals, evals, -priority, name)
+
+            chosen = min(active, key=sort_key)
+            branch_name = str(chosen["name"])
+            if inflight_counts.get(branch_name, 0) > 0 and len(active) > 1:
+                # Prefer not stacking duplicate concurrent edits on the same branch while others are running.
+                return "wait", None, None
+
+            # Resolve parent_id, partner_id, action, directive.
+            best_row = conn.execute(
+                f"""SELECT id FROM programs WHERE accepted=1 AND branch=?
+                    ORDER BY primary_metric {order}, id LIMIT 1""",
+                (branch_name,),
             ).fetchone()
-            if order is None:
-                return "need_plan", None, None
+            default_parent = int(best_row["id"]) if best_row is not None else baseline_id
+            default_action = "iterate" if best_row is not None else "branch"
+
+            parent_id = default_parent
+            if chosen["next_parent_id"] is not None:
+                valid_parent = conn.execute(
+                    "SELECT id FROM programs WHERE id=? AND accepted=1",
+                    (int(chosen["next_parent_id"]),),
+                ).fetchone()
+                if valid_parent is not None:
+                    parent_id = int(valid_parent["id"])
+
+            partner_id = None
+            if chosen["next_partner_id"] is not None:
+                valid_partner = conn.execute(
+                    "SELECT id FROM programs WHERE id=? AND accepted=1 AND oof_path IS NOT NULL",
+                    (int(chosen["next_partner_id"]),),
+                ).fetchone()
+                if valid_partner is not None and int(valid_partner["id"]) != parent_id:
+                    partner_id = int(valid_partner["id"])
+
+            action = str(chosen["next_action"] or default_action)
+            if action in {"synthesize", "confluence"} and partner_id is None and action == "synthesize":
+                action = default_action
+            directive = chosen["next_directive"]
+
+            # Consume one-shot milestone overrides immediately upon reservation.
+            if (chosen["next_parent_id"] is not None or chosen["next_partner_id"] is not None
+                    or chosen["next_action"] is not None or chosen["next_directive"] is not None):
+                conn.execute(
+                    """UPDATE branches SET next_parent_id=NULL, next_partner_id=NULL,
+                       next_action=NULL, next_directive=NULL WHERE name=?""",
+                    (branch_name,),
+                )
 
             job_id = conn.execute(
-                """INSERT INTO jobs(state, parent_id, partner_id, branch, action)
-                   VALUES ('preparing', ?, ?, ?, ?) RETURNING id""",
-                (order["parent_id"], order["partner_id"], order["branch"], order["action"]),
+                """INSERT INTO jobs(state, parent_id, partner_id, branch, action, directive)
+                   VALUES ('preparing', ?, ?, ?, ?, ?) RETURNING id""",
+                (parent_id, partner_id, branch_name, action, directive),
             ).fetchone()[0]
-            conn.execute(
-                "UPDATE work_orders SET state='claimed', job_id=? WHERE id=?",
-                (job_id, order["id"]),
-            )
-            claimed = conn.execute("SELECT * FROM work_orders WHERE id=?", (order["id"],)).fetchone()
-            return "reserved", int(job_id), claimed
+            assignment = {
+                "branch": branch_name,
+                "family": str(chosen["family"]),
+                "strategy": str(chosen["strategy"]),
+                "parent_id": parent_id,
+                "partner_id": partner_id,
+                "action": action,
+                "directive": directive,
+            }
+            return "reserved", int(job_id), assignment
 
-    def enqueue(self, job_id: int, route: dict, solution: str, hypothesis: dict, metadata: dict,
-                smoke_error: str | None) -> None:
+    def enqueue(
+        self,
+        job_id: int,
+        assignment: dict,
+        solution: str,
+        hypothesis: dict,
+        metadata: dict,
+        smoke_error: str | None,
+    ) -> None:
         with self.connection(write=True) as conn:
             updated = conn.execute(
                 """UPDATE jobs SET state='pending', parent_id=?, partner_id=?, branch=?,
-                tier=?, action=?, solution_path=?, hypothesis=?, input_tokens=?, output_tokens=?,
-                cost_usd=?, simulated=?, smoke_error=? WHERE id=? AND state='preparing'""",
-                (route["parent_id"], route["partner_id"], route["branch"], route["tier"],
-                 route["action"], solution, json.dumps(hypothesis), metadata["input_tokens"],
-                 metadata["output_tokens"], metadata["cost_usd"], metadata["simulated"],
-                 smoke_error, job_id),
+                   action=?, solution_path=?, hypothesis=?, input_tokens=?, output_tokens=?,
+                   cost_usd=?, simulated=?, smoke_error=? WHERE id=? AND state='preparing'""",
+                (
+                    assignment["parent_id"],
+                    assignment["partner_id"],
+                    assignment["branch"],
+                    assignment["action"],
+                    solution,
+                    json.dumps(hypothesis),
+                    metadata["input_tokens"],
+                    metadata["output_tokens"],
+                    metadata["cost_usd"],
+                    metadata["simulated"],
+                    smoke_error,
+                    job_id,
+                ),
             )
             if updated.rowcount != 1:
                 raise RuntimeError(f"Job {job_id} is not reserved")
-            event(conn, "enqueued", route, job_id)
+            event(conn, "enqueued", assignment, job_id)
 
     def claim(self) -> sqlite3.Row | None:
         with self.connection(write=True) as conn:
@@ -427,55 +606,56 @@ class Store:
 
     def completed(self) -> int:
         with self.connection() as conn:
-            return conn.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0]
+            return int(conn.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0])
 
-    def record_plan(self, *, trigger: str, at_completed: int, tier: str, model_id: str, status: str,
-                    plan: dict | None, error: str | None, input_tokens: int, output_tokens: int,
-                    cost_usd: float, simulated: bool) -> int:
-        plan_text = json.dumps(plan, ensure_ascii=False, allow_nan=False) if plan is not None else None
+    def record_advisory(
+        self,
+        *,
+        trigger: str,
+        at_completed: int,
+        tier: str,
+        model_id: str,
+        status: str,
+        payload: dict | None,
+        error: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        simulated: bool,
+    ) -> int:
+        payload_text = json.dumps(payload, ensure_ascii=False, allow_nan=False) if payload is not None else None
         with self.connection(write=True) as conn:
-            plan_id = conn.execute(
-                """INSERT INTO plans(trigger, at_completed, tier, model_id, status, plan_json, error,
+            adv_id = conn.execute(
+                """INSERT INTO advisories(trigger, at_completed, tier, model_id, status, payload_json, error,
                    input_tokens, output_tokens, cost_usd, simulated)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
-                (trigger, at_completed, tier, model_id, status, plan_text, error,
-                 input_tokens, output_tokens, cost_usd, int(simulated)),
+                (
+                    trigger, at_completed, tier, model_id, status, payload_text, error,
+                    input_tokens, output_tokens, cost_usd, int(simulated),
+                ),
             ).fetchone()[0]
-            event(conn, "plan", {"plan_id": int(plan_id), "trigger": trigger, "at_completed": at_completed,
-                                 "tier": tier, "status": status})
-            return int(plan_id)
+            event(
+                conn,
+                "advisory",
+                {"advisory_id": int(adv_id), "trigger": trigger, "at_completed": at_completed,
+                 "tier": tier, "status": status},
+            )
+            return int(adv_id)
 
-    def latest_plan(self, *, ok_only: bool = False) -> sqlite3.Row | None:
+    def latest_advisory(self, *, ok_only: bool = False) -> sqlite3.Row | None:
         with self.connection() as conn:
             if ok_only:
-                return conn.execute("SELECT * FROM plans WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
-            return conn.execute("SELECT * FROM plans ORDER BY id DESC LIMIT 1").fetchone()
+                return conn.execute("SELECT * FROM advisories WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
+            return conn.execute("SELECT * FROM advisories ORDER BY id DESC LIMIT 1").fetchone()
 
-    def plans(self) -> list[sqlite3.Row]:
+    def advisories(self) -> list[sqlite3.Row]:
         with self.connection() as conn:
-            return conn.execute("SELECT * FROM plans ORDER BY id").fetchall()
+            return conn.execute("SELECT * FROM advisories ORDER BY id").fetchall()
 
-    def global_stagnation(self, direction: Direction) -> int:
+    def has_advisory_trigger(self, trigger: str) -> bool:
         with self.connection() as conn:
-            baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()
-            if baseline is None:
-                return 0
-            best = float(baseline["primary_metric"])
-            rows = conn.execute(
-                """SELECT j.finished_order, j.accepted, p.primary_metric
-                   FROM jobs j LEFT JOIN programs p ON p.job_id = j.id
-                   WHERE j.state='done' ORDER BY j.finished_order"""
-            ).fetchall()
-            if not rows:
-                return 0
-            last_improved = 0
-            for row in rows:
-                if row["accepted"] and row["primary_metric"] is not None:
-                    metric = float(row["primary_metric"])
-                    if direction.sign * metric < direction.sign * best:
-                        best = metric
-                        last_improved = int(row["finished_order"])
-            return int(rows[-1]["finished_order"]) - last_improved
+            row = conn.execute("SELECT 1 FROM advisories WHERE trigger=? LIMIT 1", (trigger,)).fetchone()
+            return row is not None
 
 
 def campaign_metadata(conn: sqlite3.Connection) -> dict[str, str]:

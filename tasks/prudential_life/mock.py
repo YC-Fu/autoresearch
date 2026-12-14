@@ -13,7 +13,7 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
     edit = f"PREDICTION_SCALE = {scale}"
     modified = code[:match.start()] + edit + code[match.end():]
     previous = next(
-        (line for line in brief.splitlines() if line.startswith("Parent program ") or "Parent: `P" in line),
+        (line for line in brief.splitlines() if "Parent: `P" in line or line.startswith("Parent program ")),
         f"Round {round_id}",
     )
     hypothesis = {
@@ -25,5 +25,6 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
             if change < 0
             else "Higher risk classes (6-8) expand when scale increases."
         ),
+        "changes": [f"Adjusted PREDICTION_SCALE from {match[1]} to {scale}"],
     }
     return modified, hypothesis

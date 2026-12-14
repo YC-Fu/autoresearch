@@ -13,14 +13,18 @@ def mock_proposal(code: str, brief: str, round_id: int) -> tuple[str, dict]:
     edit = f"PREDICTION_SCALE = {scale}"
     modified = code[:match.start()] + edit + code[match.end():]
     previous = next(
-        (line for line in brief.splitlines() if line.startswith("Parent program ") or "Parent: `P" in line),
+        (line for line in brief.splitlines() if "Parent: `P" in line or line.startswith("Parent program ")),
         f"Round {round_id}",
     )
     hypothesis = {
         "hypothesis": f"Multiplying unconstrained trip times by {scale} changes RMSLE.",
         "rationale": f"{previous} used prediction scale {match[1]}.",
         "axis": "prediction_scale",
-        "expected_slice_impact": ("Short-prefix trips receive lower estimates." if change < 0
-                                  else "Long trips receive higher estimates before applying the physical bound."),
+        "expected_slice_impact": (
+            "Short-prefix trips receive lower estimates."
+            if change < 0
+            else "Long trips receive higher estimates before applying the physical bound."
+        ),
+        "changes": [f"Adjusted PREDICTION_SCALE from {match[1]} to {scale}"],
     }
     return modified, hypothesis
