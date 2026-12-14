@@ -56,7 +56,7 @@ def create_sandbox(
     eda_report_text: str | None = None,
     partner_solution_path: Path | None = None,
     ensemble_reference_path: Path | None = None,
-    parent_fold0_ref: dict | None = None,
+    parent_dev_ref: dict | None = None,
 ) -> dict[str, str]:
     path.mkdir()
     (path / "workspace").mkdir()
@@ -86,8 +86,8 @@ def create_sandbox(
     text_inputs: dict[str, str] = {"round_brief.md": brief}
     if eda_report_text is not None:
         text_inputs["eda_report.md"] = eda_report_text
-    if parent_fold0_ref is not None:
-        text_inputs["parent_fold0.json"] = json.dumps(parent_fold0_ref, indent=2)
+    if parent_dev_ref is not None:
+        text_inputs["parent_dev_ref.json"] = json.dumps(parent_dev_ref, indent=2)
 
     for name, content in text_inputs.items():
         (path / name).write_text(content, encoding="utf-8")

@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent
 SAMPLE = ROOT / "data_sample"
 SOLUTION = ROOT / "workspace" / "solution.py"
 HYPOTHESIS = ROOT / "workspace" / "hypothesis.json"
-PARENT_FOLD0 = ROOT / "parent_fold0.json"
+PARENT_DEV_REF = ROOT / "parent_dev_ref.json"
 REQUIRED_HYPOTHESIS_FIELDS = {"hypothesis", "rationale", "axis", "expected_slice_impact"}
 ALLOWED_HYPOTHESIS_FIELDS = REQUIRED_HYPOTHESIS_FIELDS | {"changes"}
 CONTRACT_TIMEOUT_S = int(os.environ.get("SMOKE_TIMEOUT_S", "45"))
@@ -198,8 +198,8 @@ def _check_hypothesis() -> None:
             raise AssertionError(f"workspace/hypothesis.json field '{field}' must be a non-empty string")
     if "changes" in data:
         changes = data["changes"]
-        if not isinstance(changes, list) or not all(isinstance(x, str) and x.strip() for x in changes):
-            raise AssertionError("workspace/hypothesis.json field 'changes' must be a list of non-empty strings")
+        if not isinstance(changes, list) or not changes or not all(isinstance(x, str) and x.strip() for x in changes):
+            raise AssertionError("workspace/hypothesis.json field 'changes' must be a non-empty list of non-empty strings")
 
 
 def _print_dev_slices(val: pd.DataFrame, targets: np.ndarray, preds: np.ndarray) -> None:
@@ -240,7 +240,8 @@ def _print_dev_slices(val: pd.DataFrame, targets: np.ndarray, preds: np.ndarray)
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--code-only", action="store_true", help="Skip hypothesis.json validation")
-    parser.add_argument("--no-feedback", action="store_true", help="Contract check only; suppress Fold-0 scores and slices")
+    parser.add_argument("--no-feedback", action="store_true", help="Contract check only; suppress dev scores and slices")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write dev screening summary JSON")
     args = parser.parse_args()
     no_feedback = args.no_feedback or os.environ.get("AUTORESEARCH_NO_FEEDBACK", "0") == "1"
 
@@ -296,16 +297,26 @@ def main() -> int:
         overfit_gap = train_probe_qwk - cal_score
         dev_rmse = float(np.sqrt(np.mean((np.clip(dev_preds, 1.0, 8.0) - dev_targets) ** 2)))
         delta_str = ""
-        if PARENT_FOLD0.is_file():
+        if PARENT_DEV_REF.is_file():
             try:
-                pinfo = json.loads(PARENT_FOLD0.read_text())
-                ref = pinfo.get("parent_fold0_metric")
+                pinfo = json.loads(PARENT_DEV_REF.read_text())
+                ref = pinfo.get("parent_dev_metric")
                 if ref is not None:
-                    delta_str = f", vs_parent_fold0={cal_score - float(ref):+.5f} (ref={float(ref):.5f})"
+                    delta_str = f", vs_parent_dev={cal_score - float(ref):+.5f} (parent_dev={float(ref):.5f})"
             except (OSError, ValueError):
                 pass
+        if args.json_out is not None:
+            args.json_out.write_text(json.dumps({
+                "dev_metric": float(cal_score),
+                "raw_metric": float(raw_score),
+                "train_probe_metric": float(train_probe_qwk),
+                "overfit_gap": float(overfit_gap),
+                "dev_train_rows": len(dev_train),
+                "dev_val_rows": len(dev_val),
+                "elapsed_s": round(float(dev_elapsed), 3),
+            }, indent=2))
         print(
-            f"OK fold0_dev: QWK={cal_score:.5f} (raw={raw_score:.5f}{delta_str}), "
+            f"OK dev_slice: QWK={cal_score:.5f} (raw={raw_score:.5f}{delta_str}), "
             f"train_probe={train_probe_qwk:.5f}, overfit_gap={overfit_gap:+.5f}, RMSE={dev_rmse:.4f} "
             f"on {len(dev_train)}/{len(dev_val)} rows in {dev_elapsed:.2f}s"
         )
@@ -314,9 +325,12 @@ def main() -> int:
             print("WARNING: dev predictions are constant; check feature encoding and target mapping")
         elif pred_dim == 1 and len(np.unique(np.round(dev_preds, 6))) <= 8:
             print("WARNING: dev predictions appear discretized (<= 8 unique values); return continuous scores or 2D probabilities")
-        if dev_elapsed > 45.0:
-            print("WARNING: fold0_dev exceeded 45s on a 4k-row subset; full 5-fold training may time out")
-        print("NOTE: fold0_dev is a local fast-screening slice; the engine runs authoritative 5-fold CV.")
+        if dev_elapsed > 60.0:
+            print("WARNING: dev_slice exceeded 60s on a subsampled split; full 5-fold training may time out")
+        print(
+            "NOTE: dev_slice is a smaller fast-screening subset than a full 5-fold train split; "
+            "compare strictly via vs_parent_dev and do NOT shrink full-fold model capacity just to zero out dev overfit_gap."
+        )
     elif no_feedback:
         print("OK feedback_disabled: contract check only (Fold-0 scores and slices suppressed)")
 

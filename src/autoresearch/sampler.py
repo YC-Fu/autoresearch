@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import asdict
@@ -10,7 +13,7 @@ from threading import Condition, Event, Lock
 
 from autoresearch.advisor import build_round_brief, maybe_run_advisor
 from autoresearch.agent_adapter import AgentAdapter, ProposalResult, ProviderQuotaError
-from autoresearch.config import Config
+from autoresearch.config import Config, build_worker_env
 from autoresearch.db import Store
 from autoresearch.eda import strip_baseline_slices_section
 from autoresearch.log import emit
@@ -43,27 +46,70 @@ def _load_eda_for_sandbox(store: Store, *, enable_feedback: bool) -> str | None:
     return text if enable_feedback else strip_baseline_slices_section(text)
 
 
-def _parent_fold0_reference(store: Store, parent_id: int, *, enable_feedback: bool) -> dict | None:
-    if not enable_feedback:
+def _parent_dev_reference(
+    store: Store,
+    parent_id: int,
+    sample_dir: Path,
+    check_script_path: Path | None,
+    *,
+    enable_feedback: bool,
+    sandbox_threads: int = 2,
+) -> dict | None:
+    """Compute and cache the parent's exact same-split dev_slice metric for apples-to-apples screening."""
+    if not enable_feedback or check_script_path is None or not check_script_path.is_file():
         return None
     parent = store.program(parent_id)
-    if parent is None or not parent["diagnostics_path"]:
+    if parent is None or not parent["solution_path"]:
         return None
-    diag_path = store.root / parent["diagnostics_path"]
-    if not diag_path.is_file():
+    parent_solution = store.root / parent["solution_path"]
+    if not parent_solution.is_file():
         return None
-    try:
-        diag = json.loads(diag_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    fold_metrics = diag.get("fold_metrics")
-    fold0 = float(fold_metrics[0]) if isinstance(fold_metrics, list) and fold_metrics else None
-    return {
+    cache_dir = store.root / "scratch" / "dev_ref_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"p{parent_id}.json"
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("parent_dev_metric") is not None:
+                return cached
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix=f"devref-p{parent_id}-", dir=store.root / "scratch") as tmp:
+        stage = Path(tmp)
+        (stage / "workspace").mkdir()
+        shutil.copyfile(parent_solution, stage / "workspace" / "solution.py")
+        shutil.copyfile(check_script_path, stage / "check_solution.py")
+        shutil.copytree(sample_dir, stage / "data_sample")
+        json_out = stage / "dev_out.json"
+        env = build_worker_env(sandbox_threads, gpu_mem_fraction=0.40, isolated=False)
+        proc = subprocess.run(
+            [sys.executable, str(stage / "check_solution.py"), "--code-only", "--json-out", str(json_out)],
+            cwd=stage,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0 or not json_out.is_file():
+            return None
+        try:
+            dev_info = json.loads(json_out.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+    ref = {
         "parent_id": parent_id,
         "parent_primary_metric": float(parent["primary_metric"]) if parent["primary_metric"] is not None else None,
-        "parent_fold0_metric": fold0,
-        "parent_overfit_gap": diag.get("overfit_gap"),
+        "parent_dev_metric": dev_info.get("dev_metric"),
+        "parent_dev_overfit_gap": dev_info.get("overfit_gap"),
+        "dev_train_rows": dev_info.get("dev_train_rows"),
+        "dev_val_rows": dev_info.get("dev_val_rows"),
     }
+    tmp_cache = cache_dir / f".p{parent_id}.{time.time_ns()}.tmp"
+    tmp_cache.write_text(json.dumps(ref, indent=2), encoding="utf-8")
+    tmp_cache.replace(cache_path)
+    return ref
 
 
 def _call_smoke_test(
@@ -141,8 +187,13 @@ def produce(
         )
         started = time.monotonic()
         eda_text = _load_eda_for_sandbox(store, enable_feedback=config.ablation.enable_feedback)
-        fold0_ref = _parent_fold0_reference(
-            store, int(assignment["parent_id"]), enable_feedback=config.ablation.enable_feedback,
+        dev_ref = _parent_dev_reference(
+            store,
+            int(assignment["parent_id"]),
+            sample,
+            check_script,
+            enable_feedback=config.ablation.enable_feedback,
+            sandbox_threads=execution.sandbox_threads,
         )
 
         with tempfile.TemporaryDirectory(prefix="round-", dir=store.root / "scratch") as directory:
@@ -157,7 +208,7 @@ def produce(
                 eda_report_text=eda_text,
                 partner_solution_path=partner_path,
                 ensemble_reference_path=ens_ref_path,
-                parent_fold0_ref=fold0_ref,
+                parent_dev_ref=dev_ref,
             )
             try:
                 metadata = adapter.propose(
