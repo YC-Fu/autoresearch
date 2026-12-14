@@ -232,3 +232,11 @@ def test_round_brief_ablation_isolation_and_ensemble_reference(tmp_path: Path):
     assert "fold_std" not in nf_brief
     assert "<0.38" not in nf_brief
     assert "Error Slices" not in nf_brief
+
+
+def test_final_test_resolves_null_evaluator_threads():
+    from scripts.final_test import _resolve_final_test_threads
+
+    assert _resolve_final_test_threads({"evaluator_threads": None}) == default_evaluator_threads(1)
+    assert _resolve_final_test_threads({}) == default_evaluator_threads(1)
+    assert _resolve_final_test_threads({"evaluator_threads": 3}) == 3

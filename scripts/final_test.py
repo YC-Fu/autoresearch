@@ -9,9 +9,15 @@ import inspect
 import json
 from pathlib import Path
 
+from autoresearch.config import default_evaluator_threads
 from autoresearch.db import Store
 from autoresearch.manifest import input_hashes, read_manifest
 from autoresearch.task import load_task
+
+
+def _resolve_final_test_threads(execution: dict) -> int:
+    raw = execution.get("evaluator_threads")
+    return int(raw) if raw is not None else default_evaluator_threads(1)
 
 
 def _campaign_lock(run: Path, *, allow_incomplete: bool):
@@ -54,7 +60,7 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
             raise ValueError("Prepared inputs differ from the campaign manifest")
         output = run / "final_eval"
         output.mkdir(exist_ok=True)
-        num_threads = int(execution.get("evaluator_threads", 4))
+        num_threads = _resolve_final_test_threads(execution)
         if ensemble:
             if task.final_test_ensemble is None:
                 raise ValueError(f"Task {task.name!r} does not implement final_test_ensemble")
