@@ -268,7 +268,7 @@ class Store:
             order = Direction(campaign_metadata(conn)["direction"]).sql_order
             rows = conn.execute(
                 f"""SELECT * FROM programs
-                    WHERE accepted=1 AND job_id IS NOT NULL AND oof_path IS NOT NULL
+                    WHERE accepted=1 AND oof_path IS NOT NULL
                     ORDER BY primary_metric {order}, id"""
             ).fetchall()
         if not rows:

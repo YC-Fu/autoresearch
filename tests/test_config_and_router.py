@@ -315,7 +315,7 @@ def test_config_models_tasks_and_cli_aliases(tmp_path):
     assert taxi.fold_std_weight == 0.10 and taxi.overfit_weight == 0.05 and taxi.overfit_margin == 0.025
     pru = load_task_spec("prudential_life")
     assert pru.task == "prudential_life" and pru.timeout_s == 300 and pru.soft_runtime_s == 120
-    assert pru.fold_std_weight == 0.15 and pru.overfit_weight == 0.08 and pru.overfit_margin == 0.03
+    assert pru.fold_std_weight == 0.15 and pru.overfit_weight == 0.04 and pru.overfit_margin == 0.05
     with pytest.raises(FileNotFoundError, match="Unknown model profile"):
         load_model_spec("nonexistent_model")
 

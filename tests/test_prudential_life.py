@@ -105,6 +105,18 @@ def test_qwk_ensemble_selector_ignores_low_mse_weak_model():
     assert s_weights.tolist() == [1.0]
     assert s_qwk >= s_best - 1e-12
 
+    # Clone-lock regression: 5 near-clones of m0 plus 1 slightly weaker orthogonal m1 (index 5).
+    # Diversity-aware forward selection must admit m1 instead of filling all cap=5 slots with m0 clones.
+    clones = [m0 + rng.normal(0.0, 0.03 * (k + 1), size=n) for k in range(4)]
+    m_orth = np.clip(mean_y + 2.2 * latent + rng.normal(0.0, 0.85, size=n), 1.0, 8.0)
+    clone_matrix = np.column_stack([m0, *clones, m_orth])
+    c_keep, c_weights, c_qwk, _, _, _, c_best = _select_qwk_ensemble(
+        clone_matrix, y_true, fold_ids, n_folds, min_weight=0.05, max_members=5,
+    )
+    assert 5 in c_keep
+    assert c_qwk > c_best + 0.005
+    assert pytest.approx(float(c_weights.sum()), abs=1e-9) == 1.0
+
 
 def test_prudential_nested_cv_qwk_handles_uncalibrated_continuous_scores():
     rng = np.random.default_rng(11)
@@ -133,8 +145,8 @@ def test_prudential_task_and_model_profiles():
     assert spec.timeout_s == 300
     assert spec.soft_runtime_s == 120
     assert spec.stage1_margin == 0.08
-    assert spec.overfit_weight == 0.08
-    assert spec.overfit_margin == 0.03
+    assert spec.overfit_weight == 0.04
+    assert spec.overfit_margin == 0.05
     ds = load_model_spec("deepseek_v4_flash")
     assert ds.model_id == "auto/deepseek-v4.1-flash"
     assert ds.reasoning_effort == "high"

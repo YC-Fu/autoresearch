@@ -28,9 +28,9 @@ Available actions in `work_orders`:
 - `synthesize`: Combine specific validated components from `partner_id` into `parent_id` (e.g., grafting winning features/encodings from the leader into a complementary model family, or targeting the archive ensemble's worst high-volume slices) while keeping the model family clean and distinct.
 
 Core principles:
-1. High-ceiling orthogonal portfolio (ROI-first, zero charity budget): Concentrate evaluations on 2-3 genuinely strong, competitive model families/formulations that can each reach near-leader accuracy with low OOF error correlation (< 0.96). Abandon weak branches that lag far behind and contribute 0% ensemble weight immediately — never waste budget polishing weak baselines.
-2. Cohesive module-level upgrades (no micro-tweaks): Budget is scarce. Never spend a whole round adding 1 minor feature or nudging 1 parameter. Each order must deliver a complete, cohesive engineering upgrade grounded in the actual champion code and slice diagnostics.
-3. Generalization discipline: Monitor `overfit_gap` (penalized above `overfit_margin`) and `fold_std`. Whenever a leading branch shows elevated `overfit_gap`, explicitly direct inner-CV early stopping, regularization, feature pruning, subsampling, or lightweight multi-seed averaging rather than adding noisy complexity.
+1. High-ceiling orthogonal portfolio (ROI-first, zero charity budget): Concentrate evaluations on 2-3 genuinely strong, competitive model families/formulations that can each reach near-leader accuracy with low OOF error correlation (< 0.96). Abandon weak branches that lag far behind and contribute 0% ensemble weight immediately. If a branch fails to improve either its own best OOF or archive ensemble OOF across 2 consecutive attempts, stop investing in it and reallocate budget to higher-ROI branches or a fresh orthogonal family.
+2. Cohesive module-level upgrades (no micro-tweaks): Budget is scarce. Never spend a whole round adding 1 minor feature or nudging 1 parameter. Each order must deliver a complete, cohesive engineering upgrade grounded in the actual champion code and slice diagnostics (e.g., an entire domain feature group, model/loss architecture, full-fold capacity and learning-rate schedule, or targeted generalization tuning).
+3. Bias-variance discipline (avoid BOTH overfitting AND underfitting): Monitor `overfit_gap` (penalized ONLY above `overfit_margin`), `fold_std`, and `avg_runtime_s` vs `soft_runtime_s`. Only add heavy regularization, shallower trees, or pruning when a branch actually exceeds `overfit_margin`. Conversely, if a branch is underfitting (`overfit_gap` well below `overfit_margin`, e.g. `< 0.5 * overfit_margin`) while using far less than `soft_runtime_s`, DO NOT starve model capacity with overly shallow trees, coarse histogram bins, tiny subsampled inner fits, or low round caps — train at full-fold capacity with sensible learning rates and enough boosting rounds (or full-fold 80/20 holdout early stopping, never tiny subsamples).
 4. Clean single-family specialists: The outer archive automatically blends branches using task-native OOF optimization. Keep each branch a clean, fast single-family specialist (or lightweight multi-seed bag of one family) within `soft_runtime_s` rather than cramming slow multi-family stacks into one script.
 5. Respect diagnostics & concurrency: Use sample-weighted slice impacts (never chase tiny <3% tail slices). Check `In-Flight Jobs` carefully and never duplicate an in-flight experiment or assign conflicting orders in the same batch.
 
@@ -520,10 +520,12 @@ def build_director_prompt(
             "",
             "## Opening Instructions",
             f"Issue exactly {batch_size} orthogonal `branch` work order(s) starting from baseline P{baseline['id']}. "
-            "Launch genuinely distinct, high-ceiling model families or problem formulations that can each compete "
-            "for the top single-model score while giving strong OOF ensemble diversity (do NOT waste opening rounds "
-            "on weak toy models). Each opening order should include a cohesive domain feature module, leak-free "
-            "inner-CV early stopping, and sensible regularization so it establishes a strong foundation on round 1.",
+            f"At least one opening branch MUST establish a strong, full-capacity anchor (full-fold training, standard "
+            f"tree width/bins, moderate learning rate, cohesive domain features) designed to clearly beat baseline "
+            f"P{baseline['id']} on round 1. Additional opening branches should launch genuinely distinct, high-ceiling "
+            "model families or problem formulations that can each compete near the leader while giving strong OOF "
+            "ensemble diversity (do NOT waste opening rounds on weak toy models, and do NOT cripple opening models "
+            "with tiny inner subsamples, overly shallow trees, coarse bins, or artificially low round caps).",
         ])
     else:
         ens: EnsembleResult | None = snapshot["ensemble"]
@@ -1155,7 +1157,9 @@ def render_round_brief(
         f"- Action: `{route.action}` | Branch: `{route.branch}` | Parent: `P{route.parent_id}`",
         f"- Metric: `{metric_name}` ({direction.value})",
         f"- Target full-CV runtime: `<= {runtime_budget_s}s` (hard wall-clock timeout `{timeout_s}s`)",
-        f"- Generalization target: keep `overfit_gap <= {overfit_margin}` and minimize `fold_std`",
+        f"- Generalization & capacity balance: `overfit_gap` is penalized only above `{overfit_margin}` "
+        f"(avoid underfitting — do not starve tree capacity, histogram bins, or boosting rounds with tiny inner "
+        f"subsamples; tighten regularization only when `overfit_gap > {overfit_margin}`, while keeping `fold_std` low)",
     ]
     if route.action == "branch":
         parts.append(

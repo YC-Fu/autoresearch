@@ -246,42 +246,76 @@ def _select_qwk_ensemble(
             blend_matrix = oof_matrix
 
         cap = max(1, min(n_models, max_members))
-        for k in range(2, cap + 1):
-            if 1.0 / k < min_weight - 1e-12:
+        # Stage 1: diversity-aware greedy forward selection from best_single_idx.
+        # Avoids locking all `cap` slots to near-clone top-k singles when n_models > cap.
+        while True:
+            n_active = int(np.count_nonzero(weights > 0.0))
+            if n_active >= cap:
                 break
-            cand_w = np.zeros(n_models, dtype=np.float64)
-            cand_w[order[:k]] = 1.0 / k
-            score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
-            if score > best_score + min_gain:
-                best_score, best_thresholds, weights = score, thresholds, cand_w
+            probe_alphas = (0.50, 0.25) if n_active == 1 else (round(1.0 / (n_active + 1), 4), 0.15)
+            probe_alphas = tuple(dict.fromkeys(a for a in probe_alphas if a >= min_weight - 1e-12))
+            if not probe_alphas:
+                break
+            best_add: tuple[float, np.ndarray | None, np.ndarray] | None = None
+            for i in range(n_models):
+                if weights[i] > 0.0:
+                    continue
+                for alpha in probe_alphas:
+                    cand_w = weights * (1.0 - alpha)
+                    cand_w[i] += alpha
+                    if np.any((cand_w > 0.0) & (cand_w < min_weight - 1e-12)):
+                        continue
+                    score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+                    if score > best_score + min_gain and (best_add is None or score > best_add[0]):
+                        best_add = (score, thresholds, cand_w)
+            if best_add is None:
+                break
+            best_score, best_thresholds, weights = best_add
 
-        for step in (0.50, 0.25, 0.125, 0.0625):
+        # Stage 2: refine weights on active members + prune + single swap check if full.
+        for step in (0.25, 0.125, 0.0625):
             if step < min_weight - 1e-12:
                 continue
-            for _ in range(4):
+            for _ in range(3):
+                active = [i for i in range(n_models) if weights[i] > 0.0]
+                if len(active) <= 1:
+                    break
                 best_move: tuple[float, np.ndarray | None, np.ndarray] | None = None
-                for i in range(n_models):
+                for i in active:
                     cand_w = weights * (1.0 - step)
                     cand_w[i] += step
-                    if int(np.count_nonzero(cand_w > 0.0)) > cap:
-                        continue
                     if np.any((cand_w > 0.0) & (cand_w < min_weight - 1e-12)):
                         continue
                     score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
                     if score > best_score + min_gain and (best_move is None or score > best_move[0]):
                         best_move = (score, thresholds, cand_w)
-                active = [i for i in range(n_models) if weights[i] > 0.0]
-                if len(active) > 1:
-                    for i in active:
-                        cand_w = weights.copy()
-                        cand_w[i] = 0.0
-                        cand_w /= float(cand_w.sum())
-                        score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
-                        if score >= best_score and (best_move is None or score > best_move[0]):
-                            best_move = (score, thresholds, cand_w)
+                for i in active:
+                    cand_w = weights.copy()
+                    cand_w[i] = 0.0
+                    cand_w /= float(cand_w.sum())
+                    score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+                    if score >= best_score and (best_move is None or score > best_move[0]):
+                        best_move = (score, thresholds, cand_w)
                 if best_move is None:
                     break
                 best_score, best_thresholds, weights = best_move
+
+        active = [i for i in range(n_models) if weights[i] > 0.0]
+        if len(active) == cap and n_models > cap:
+            inactive = [j for j in range(n_models) if weights[j] == 0.0]
+            best_swap: tuple[float, np.ndarray | None, np.ndarray] | None = None
+            for i in active:
+                if i == best_single_idx:
+                    continue
+                for j in inactive:
+                    cand_w = weights.copy()
+                    cand_w[j] = cand_w[i]
+                    cand_w[i] = 0.0
+                    score, thresholds = _evaluate_blend_oof(blend_matrix @ cand_w, oof_targets, fold_ids, n_folds)
+                    if score > best_score + min_gain and (best_swap is None or score > best_swap[0]):
+                        best_swap = (score, thresholds, cand_w)
+            if best_swap is not None:
+                best_score, best_thresholds, weights = best_swap
 
     keep_idx = [int(i) for i in range(n_models) if weights[i] > 0.0]
     final_weights = weights[keep_idx]
