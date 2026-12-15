@@ -185,14 +185,14 @@ def record_result(
         )
         beats_global = beats_global_best or beats_global_metric
 
-        accepted = False
+        archived = False
         disposition = status
         if complete:
             if not within_floor:
-                accepted = False
+                archived = False
                 disposition = "below_floor"
             else:
-                accepted = True
+                archived = True
                 if beats_global:
                     disposition = "new_best"
                 elif ensemble_gain is not None and ensemble_gain >= search.ensemble_min_gain:
@@ -211,11 +211,14 @@ def record_result(
             error_text=result.get("error"),
             search=search,
         )
+        won = ledger_outcome == "win"
 
         result["disposition"] = disposition
         result["ledger_outcome"] = ledger_outcome
         result["ledger_reason"] = ledger_reason
 
+        # programs.accepted tracks archive eligibility (completed & within floor, usable as branch parent/ensemble member).
+        # jobs.accepted tracks round-level win adjudication (ledger_outcome == 'win').
         prog_id = conn.execute(
             """INSERT INTO programs(job_id, parent_id, branch, solution_path, diagnostics_path,
                oof_path, oof_proba_path, primary_metric, mean_metric, fold_std, overfit_gap, objective, accepted)
@@ -233,7 +236,7 @@ def record_result(
                 result.get("fold_std"),
                 overfit_gap,
                 cand_obj,
-                int(accepted),
+                int(archived),
             ),
         ).fetchone()[0]
 
@@ -241,7 +244,7 @@ def record_result(
         updated = conn.execute(
             """UPDATE jobs SET state='done', status=?, accepted=?, result=?, finished_order=?
                WHERE id=? AND state='running'""",
-            (status, int(accepted), json.dumps(result, allow_nan=False), completed, job_id),
+            (status, int(won), json.dumps(result, allow_nan=False), completed, job_id),
         )
         if updated.rowcount != 1:
             raise RuntimeError(f"Job {job_id} is not running")
@@ -300,7 +303,9 @@ def record_result(
         return {
             "program_id": int(prog_id),
             "completed": completed,
-            "accepted": accepted,
+            "accepted": won,
+            "won": won,
+            "archived": archived,
             "disposition": disposition,
             "ledger_outcome": ledger_outcome,
             "ledger_reason": ledger_reason,
@@ -322,7 +327,7 @@ def build_stage1_pruner(
     parent_fold0 = float(parent_folds[0]) if parent_folds else baseline_fold0
     sign = direction.sign
     action = job["action"] or "iterate"
-    if action == "branch":
+    if action in {"branch", "pivot"}:
         anchor = baseline_fold0
     else:
         anchor = parent_fold0 if sign * parent_fold0 <= sign * baseline_fold0 else baseline_fold0

@@ -95,10 +95,13 @@ def test_taxi_check_solution_normal_and_no_feedback(taxi_env: dict[str, Path], t
         "changes": ["Baseline"],
     }))
 
+    (sb / "parent_dev_ref.json").write_text(json.dumps({"parent_id": 1, "parent_dev_metric": 0.70}))
+
     proc = subprocess.run([sys.executable, "check_solution.py"], cwd=sb, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
-    assert "OK fold0_dev:" in proc.stdout
-    assert "overfit_gap=" in proc.stdout
+    assert "OK dev_slice:" in proc.stdout
+    assert "overfit_gap=" not in proc.stdout
+    assert "vs_parent_dev=" in proc.stdout
 
     proc_nf = subprocess.run(
         [sys.executable, "check_solution.py", "--no-feedback"],
@@ -106,4 +109,4 @@ def test_taxi_check_solution_normal_and_no_feedback(taxi_env: dict[str, Path], t
     )
     assert proc_nf.returncode == 0, proc_nf.stderr
     assert "OK feedback_disabled:" in proc_nf.stdout
-    assert "OK fold0_dev:" not in proc_nf.stdout
+    assert "OK dev_slice:" not in proc_nf.stdout

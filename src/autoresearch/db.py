@@ -251,6 +251,7 @@ class Store:
         next_partner_id: int | None = None,
         next_action: str | None = None,
         next_directive: str | None = None,
+        reset_stagnation: bool = False,
     ) -> None:
         with self.connection(write=True) as conn:
             conn.execute(
@@ -270,6 +271,8 @@ class Store:
                 (name, family, strategy, state, int(priority),
                  next_parent_id, next_partner_id, next_action, next_directive),
             )
+            if reset_stagnation:
+                conn.execute("UPDATE branches SET stagnation=0 WHERE name=?", (name,))
 
     def retire_branch(self, name: str) -> None:
         with self.connection(write=True) as conn:
@@ -531,7 +534,9 @@ class Store:
                     partner_id = int(valid_partner["id"])
 
             action = str(chosen["next_action"] or default_action)
-            if action in {"synthesize", "confluence"} and partner_id is None and action == "synthesize":
+            if action == "pivot" and chosen["next_parent_id"] is None:
+                parent_id = baseline_id
+            if action == "synthesize" and partner_id is None:
                 action = default_action
             directive = chosen["next_directive"]
 
@@ -642,11 +647,17 @@ class Store:
             )
             return int(adv_id)
 
-    def latest_advisory(self, *, ok_only: bool = False) -> sqlite3.Row | None:
+    def latest_advisory(self, *, ok_only: bool = False, trigger: str | None = None) -> sqlite3.Row | None:
+        clauses: list[str] = []
+        params: list[object] = []
+        if ok_only:
+            clauses.append("status='ok'")
+        if trigger is not None:
+            clauses.append("trigger=?")
+            params.append(trigger)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
-            if ok_only:
-                return conn.execute("SELECT * FROM advisories WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
-            return conn.execute("SELECT * FROM advisories ORDER BY id DESC LIMIT 1").fetchone()
+            return conn.execute(f"SELECT * FROM advisories {where} ORDER BY id DESC LIMIT 1", params).fetchone()
 
     def advisories(self) -> list[sqlite3.Row]:
         with self.connection() as conn:

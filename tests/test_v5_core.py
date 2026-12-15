@@ -309,3 +309,211 @@ def test_taxi_ridge_stacking_does_not_force_weak_candidates():
     if polluted_res.extra.get("method") == "ridge_stacking":
         assert 1 not in polluted_res.extra["stack_member_ids"]
         assert 2 not in polluted_res.extra["stack_member_ids"]
+
+
+def test_shared_stacking_probability_block_and_exact_loo():
+    from sklearn.linear_model import Ridge
+
+    from autoresearch.stacking import fit_ridge_loo, probability_meta_block
+
+    rng = np.random.default_rng(19)
+    n = 35
+    pred = rng.normal(4.5, 1.0, size=n)
+    proba = np.clip(rng.uniform(-0.1, 1.1, size=(n, 7)), 0.0, 1.0)
+    block, used = probability_meta_block(pred, proba, valid_cols=(7, 8))
+    assert used is True
+    assert block.shape == (n, 15)
+    assert np.isfinite(block).all()
+
+    block_1d, used_none = probability_meta_block(pred, None)
+    assert used_none is False
+    assert block_1d.shape == (n, 1)
+
+    x = rng.normal(size=(n, 4))
+    y = rng.normal(size=n)
+    alpha = 3.5
+    _, y_loo = fit_ridge_loo(x, y, alpha)
+    expected = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        mask = np.arange(n) != i
+        m = Ridge(alpha=alpha).fit(x[mask], y[mask])
+        expected[i] = m.predict(x[i:i + 1])[0]
+    assert np.allclose(y_loo, expected, atol=1e-8)
+
+
+def test_advisor_max_active_branches_pivot_and_grid_cadence(tmp_path: Path):
+    from autoresearch.evaluator import build_stage1_pruner
+    from autoresearch.metrics import Direction
+
+    task = load_task("prudential_life")
+    cfg = build_config(
+        task="prudential_life",
+        model=_mock_model(),
+        num_agents=2,
+        num_evaluators=2,
+        max_evaluations=30,
+        milestone_every=6,
+        max_active_branches=5,
+    )
+    store = Store(tmp_path / "state.db")
+    store.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    p1 = store.register_baseline(
+        {"primary_metric": 0.55, "mean_metric": 0.55, "fold_std": 0.01, "overfit_gap": 0.02},
+        0.55,
+    )
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline" / "solution.py").write_text("# p1\n")
+    (tmp_path / "baseline" / "diagnostics.json").write_text(json.dumps({"primary_metric": 0.55}))
+
+    opening_raw = json.dumps({
+        "assessment": "Five diverse families",
+        "global_lessons": [],
+        "retire_branches": [],
+        "branches": [
+            {"name": "lgbm-ord", "family": "lightgbm", "strategy": "LGBM", "priority": 3},
+            {"name": "xgb-ord", "family": "xgboost", "strategy": "XGB", "priority": 3},
+            {"name": "cat-ord", "family": "catboost", "strategy": "Cat", "priority": 2},
+            {"name": "torch-tab", "family": "pytorch", "strategy": "MLP", "priority": 2},
+            {"name": "linear-gam", "family": "linear", "strategy": "Linear", "priority": 1},
+        ],
+    })
+    apply_advisor_decision(store, cfg, task, parse_advisor_json(opening_raw), trigger="opening", advisory_id=None)
+    assert len(store.branches(active_only=True)) == 5
+
+    # Give xgb-ord a higher-scoring program and stagnation=4, then schedule a pivot with next_parent_id=None.
+    with store.connection(write=True) as conn:
+        conn.execute("INSERT INTO jobs(id, parent_id, branch, action, state, finished_order) VALUES (1, ?, 'xgb-ord', 'branch', 'done', 1)", (p1,))
+        conn.execute(
+            """INSERT INTO programs(job_id, parent_id, branch, solution_path, primary_metric, mean_metric, fold_std, objective, accepted)
+               VALUES (1, ?, 'xgb-ord', 'p2.py', 0.60, 0.60, 0.01, 0.60, 1)""",
+            (p1,),
+        )
+        conn.execute("UPDATE branches SET stagnation=4 WHERE name='xgb-ord'")
+
+    pivot_raw = json.dumps({
+        "assessment": "Pivot xgb-ord to ordinal probabilities",
+        "global_lessons": [],
+        "retire_branches": [],
+        "branches": [
+            {
+                "name": "xgb-ord",
+                "family": "xgboost",
+                "strategy": "XGBoost 7-threshold cumulative ordinal probabilities",
+                "priority": 4,
+                "next_action": "pivot",
+                "next_parent_id": None,
+                "next_directive": "Rebuild from baseline using 7-threshold ordinal probabilities.",
+            }
+        ],
+    })
+    apply_advisor_decision(store, cfg, task, parse_advisor_json(pivot_raw), trigger="milestone", advisory_id=None)
+    xgb_row = [b for b in store.branches(active_only=True) if b["name"] == "xgb-ord"][0]
+    assert xgb_row["stagnation"] == 0
+    assert xgb_row["next_action"] == "pivot"
+
+    state, job_id, assignment = store.claim_next_round(30, 4)
+    assert state == "reserved" and job_id is not None and assignment is not None
+    assert assignment["branch"] == "xgb-ord"
+    assert assignment["action"] == "pivot"
+    assert assignment["parent_id"] == p1  # reset to baseline P1
+
+    # Stage-1 pruner anchors pivot to baseline_fold0, not high parent fold0.
+    pruner = build_stage1_pruner(
+        {"action": "pivot"}, {"fold_metrics": [0.75]}, 0.55, cfg.search, Direction.MAXIMIZE,
+    )
+    assert pruner is not None
+    assert pruner(0.52) is False  # within stage1_margin of baseline 0.55
+    assert pruner(0.40) is True   # far below baseline 0.55
+
+    _, brief, _, _ = build_round_brief(store, job_id, assignment, cfg, task, None, has_check_script=True)
+    assert "Paradigm Pivot" in brief
+
+    # Grid-aligned milestone cadence: if milestone #1 fired late at completed=7 (every=6), next is 12 (not 13).
+    store.record_advisory(
+        trigger="milestone", at_completed=7, tier="main", model_id="mock", status="ok",
+        payload={}, error=None, input_tokens=0, output_tokens=0, cost_usd=0.0, simulated=True,
+    )
+    with store.connection(write=True) as conn:
+        conn.execute("DELETE FROM jobs")
+        for jid in range(1, 12):
+            conn.execute(
+                "INSERT INTO jobs(id, parent_id, branch, action, state, finished_order) VALUES (?, 1, 'lgbm-ord', 'iterate', 'done', ?)",
+                (jid, jid),
+            )
+    assert detect_advisor_trigger(store, cfg.search) is None
+    with store.connection(write=True) as conn:
+        conn.execute(
+            "INSERT INTO jobs(id, parent_id, branch, action, state, finished_order) VALUES (12, 1, 'lgbm-ord', 'iterate', 'done', 12)"
+        )
+    assert detect_advisor_trigger(store, cfg.search) == "milestone"
+
+
+def test_record_result_separates_archived_vs_won_and_analyze_reports_ledger_wins(tmp_path: Path):
+    from autoresearch.evaluator import record_result
+    from autoresearch.manifest import MANIFEST_VERSION
+    from autoresearch.metrics import Direction
+    from scripts.analyze import analyze
+
+    cfg = build_config(task="prudential_life", model=_mock_model(), num_agents=2, num_evaluators=2)
+    run_dir = tmp_path / "run_ledger"
+    run_dir.mkdir()
+    store = Store(run_dir / "state.db")
+    store.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    p1 = store.register_baseline(
+        {"primary_metric": 0.60, "mean_metric": 0.60, "fold_std": 0.01, "overfit_gap": 0.02},
+        0.60,
+    )
+    store.upsert_branch(name="lgbm-ord", family="lightgbm", strategy="LGBM", priority=2)
+
+    # Job 1: wins vs P1 (0.63 > 0.60)
+    with store.connection(write=True) as conn:
+        conn.execute(
+            """INSERT INTO jobs(id, state, parent_id, branch, action, solution_path, hypothesis,
+               input_tokens, output_tokens, cost_usd, simulated)
+               VALUES (1, 'running', ?, 'lgbm-ord', 'branch', 'proposals/1/solution.py', ?, 1200, 300, 0.0, 0)""",
+            (p1, json.dumps({"hypothesis": "Win", "axis": "features", "changes": ["Add F1"]})),
+        )
+        job1 = conn.execute("SELECT * FROM jobs WHERE id=1").fetchone()
+    out1 = record_result(
+        store, job1,
+        {"status": "evaluated", "primary_metric": 0.63, "mean_metric": 0.63, "fold_std": 0.01, "overfit_gap": 0.02, "duration_s": 5.0},
+        cfg.search, Direction.MAXIMIZE,
+    )
+    assert out1["archived"] is True and out1["won"] is True
+
+    # Job 2: within floor (0.61 >= 0.60 - margin) but regressed vs parent P2 (0.63) -> archived=True, won=False!
+    with store.connection(write=True) as conn:
+        conn.execute(
+            """INSERT INTO jobs(id, state, parent_id, branch, action, solution_path, hypothesis,
+               input_tokens, output_tokens, cost_usd, simulated)
+               VALUES (2, 'running', ?, 'lgbm-ord', 'iterate', 'proposals/2/solution.py', ?, 1500, 400, 0.0, 0)""",
+            (out1["program_id"], json.dumps({"hypothesis": "Regress", "axis": "model", "changes": ["Bad tweak"]})),
+        )
+        job2 = conn.execute("SELECT * FROM jobs WHERE id=2").fetchone()
+    out2 = record_result(
+        store, job2,
+        {"status": "evaluated", "primary_metric": 0.61, "mean_metric": 0.61, "fold_std": 0.01, "overfit_gap": 0.02, "duration_s": 5.0},
+        cfg.search, Direction.MAXIMIZE,
+    )
+    assert out2["archived"] is True and out2["won"] is False
+    assert out2["ledger_outcome"] == "dead_end"
+
+    with store.connection() as conn:
+        p_rows = {int(r["job_id"]): int(r["accepted"]) for r in conn.execute("SELECT job_id, accepted FROM programs WHERE job_id IS NOT NULL")}
+        j_rows = {int(r["id"]): int(r["accepted"]) for r in conn.execute("SELECT id, accepted FROM jobs")}
+    assert p_rows == {1: 1, 2: 1}
+    assert j_rows == {1: 1, 2: 0}
+
+    # Manifest stub for analyze()
+    (run_dir / "manifest.json").write_text(json.dumps({
+        "version": MANIFEST_VERSION,
+        "task": "prudential_life",
+        "metric_name": "QWK",
+        "direction": "maximize",
+        "task_hashes": {"__init__.py": "stub"},
+    }))
+    out_dir = analyze([run_dir])
+    md = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "| 1 | run_ledger | 2 | 1 | 0 | 0.600000 | 0.630000 | 2,700 / 700 | 未返回 |" in md
+    assert (out_dir / "model_cost.png").is_file()
+    assert (out_dir / "branch_evolution.png").is_file()

@@ -100,12 +100,12 @@ def test_sandbox_mounts_eda_partner_ensemble_ref_and_captures(tmp_path: Path):
         eda_report_text="# Step 0 EDA\n",
         partner_solution_path=partner_sol,
         ensemble_reference_path=ens_ref_sol,
-        parent_fold0_ref={"parent_id": 1, "parent_fold0_metric": 0.55},
+        parent_dev_ref={"parent_id": 1, "parent_dev_metric": 0.55},
     )
     assert (sandbox / "eda_report.md").is_file()
     assert (sandbox / "partner_solution.py").is_file()
     assert (sandbox / "ensemble_reference_solution.py").is_file()
-    assert (sandbox / "parent_fold0.json").is_file()
+    assert (sandbox / "parent_dev_ref.json").is_file()
 
     (sandbox / "workspace" / "solution.py").write_text("x = 2\n")
     (sandbox / "workspace" / "hypothesis.json").write_text(json.dumps({

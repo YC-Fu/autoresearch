@@ -344,6 +344,7 @@ def build_config(
     effort: str | None = None,
     advisor_effort: str | None = None,
     milestone_every: int | None = None,
+    max_active_branches: int | None = None,
     evaluator_threads: int | None = None,
     sandbox_threads: int = 2,
     ablation: AblationConfig | None = None,
@@ -377,6 +378,7 @@ def build_config(
             overfit_margin=task_spec.overfit_margin,
             ensemble_min_gain=task_spec.ensemble_min_gain,
             milestone_every=milestone_every,
+            max_active_branches=4 if max_active_branches is None else max_active_branches,
         ),
         ablation=ablation if ablation is not None else AblationConfig(),
         execution=ExecutionConfig(

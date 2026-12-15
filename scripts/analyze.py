@@ -34,6 +34,26 @@ LABELS = {
 }
 
 
+def _job_outcome(job: dict, ledger_by_job: dict[int, dict]) -> str:
+    status = str(job.get("status") or "")
+    if status == "stage1_pruned":
+        return "stage1_pruned"
+    if status in {"evaluation_failed", "smoke_failed"}:
+        return "failed"
+    ledger = ledger_by_job.get(int(job["id"]))
+    if ledger is not None:
+        return "win" if ledger.get("outcome") == "win" else "dead_end"
+    result_raw = job.get("result")
+    if isinstance(result_raw, str) and result_raw:
+        try:
+            outcome = json.loads(result_raw).get("ledger_outcome")
+            if outcome in {"win", "dead_end"}:
+                return str(outcome)
+        except json.JSONDecodeError:
+            pass
+    return "win" if job.get("accepted") else "dead_end"
+
+
 def campaign(run: Path) -> dict:
     if not (run / "state.db").is_file():
         raise FileNotFoundError(run / "state.db")
@@ -46,18 +66,33 @@ def campaign(run: Path) -> dict:
         baseline = conn.execute("SELECT primary_metric FROM programs WHERE job_id IS NULL").fetchone()[0]
         jobs = [dict(row) for row in conn.execute("SELECT * FROM jobs WHERE state='done' ORDER BY finished_order")]
         advisories = [dict(row) for row in conn.execute("SELECT * FROM advisories ORDER BY id")]
+        has_ledger = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_ledger'"
+        ).fetchone() is not None
+        ledger_by_job = (
+            {int(r["job_id"]): dict(r) for r in conn.execute("SELECT job_id, outcome, reason FROM branch_ledger")}
+            if has_ledger
+            else {}
+        )
+        prog_archived_by_job = {
+            int(r["job_id"]): bool(r["accepted"])
+            for r in conn.execute("SELECT job_id, accepted FROM programs WHERE job_id IS NOT NULL")
+        }
     direction = Direction(metadata["direction"])
-    accepted = [
-        json.loads(job["result"])["primary_metric"] if job["accepted"] else direction.sign * np.inf
-        for job in jobs
-    ]
+    archived_metrics = []
+    for job in jobs:
+        job["plot_group"] = _job_outcome(job, ledger_by_job)
+        result_obj = json.loads(job["result"]) if job.get("result") else {}
+        is_archived = prog_archived_by_job.get(int(job["id"]), bool(job.get("accepted")))
+        metric = result_obj.get("primary_metric") if is_archived else None
+        archived_metrics.append(float(metric) if metric is not None else direction.sign * np.inf)
     accumulate = np.minimum.accumulate if direction is Direction.MINIMIZE else np.maximum.accumulate
     return {
         "run": run,
         "jobs": jobs,
         "advisories": advisories,
         "metadata": metadata,
-        "best": accumulate([baseline, *accepted]),
+        "best": accumulate([baseline, *archived_metrics]),
     }
 
 
@@ -109,13 +144,7 @@ def export(runs: list[Path]) -> Path:
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     groups = {name: [] for name in ("win", "dead_end", "stage1_pruned", "failed")}
     for job in jobs:
-        status = job["status"]
-        group = "win" if job["accepted"] else "dead_end"
-        if status == "stage1_pruned":
-            group = "stage1_pruned"
-        elif status in {"evaluation_failed", "smoke_failed"}:
-            group = "failed"
-        groups[group].append((job["finished_order"], branch_idx[str(job["branch"] or "track-1")]))
+        groups[job["plot_group"]].append((job["finished_order"], branch_idx[str(job["branch"] or "track-1")]))
     for key, points in groups.items():
         if points:
             x, y = zip(*points, strict=True)
@@ -125,13 +154,31 @@ def export(runs: list[Path]) -> Path:
         ax.legend()
     save(fig, output, "branch_evolution")
 
-    fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
-    agent_cost = sum(job["cost_usd"] for job in jobs)
-    advisor_cost = sum(adv["cost_usd"] for adv in advisories)
-    ax.bar(["Research Agent", "Milestone Advisor"], [agent_cost, advisor_cost], width=0.45, color=["#26648d", "#158169"])
+    agent_cost = sum(float(job["cost_usd"] or 0.0) for job in jobs)
+    advisor_cost = sum(float(adv["cost_usd"] or 0.0) for adv in advisories)
+    agent_in = sum(int(job["input_tokens"] or 0) for job in jobs)
+    agent_out = sum(int(job["output_tokens"] or 0) for job in jobs)
+    advisor_in = sum(int(adv["input_tokens"] or 0) for adv in advisories)
+    advisor_out = sum(int(adv["output_tokens"] or 0) for adv in advisories)
+    total_tokens = agent_in + agent_out + advisor_in + advisor_out
     billable = [*jobs, *advisories]
-    if billable and all(item["simulated"] for item in billable):
-        ax.set_title("模型档位模拟成本")
+    all_simulated = bool(billable and all(item["simulated"] for item in billable))
+
+    if agent_cost + advisor_cost <= 1e-12 and total_tokens > 0:
+        fig, ax = figure("模型档位 Token 数", "模型档位", "Token 数（k）")
+        roles = ["Research Agent", "Milestone Advisor"]
+        in_k = [agent_in / 1000.0, advisor_in / 1000.0]
+        out_k = [agent_out / 1000.0, advisor_out / 1000.0]
+        ax.bar(roles, in_k, width=0.45, label="Input Token", color="#26648d")
+        ax.bar(roles, out_k, width=0.45, bottom=in_k, label="Output Token", color="#158169")
+        for idx, (ik, ok) in enumerate(zip(in_k, out_k, strict=True)):
+            ax.text(idx, ik + ok, f"{ik + ok:.1f}k", ha="center", va="bottom", fontsize=9)
+        ax.legend()
+    else:
+        fig, ax = figure("模型档位成本", "模型档位", "成本（美元）")
+        ax.bar(["Research Agent", "Milestone Advisor"], [agent_cost, advisor_cost], width=0.45, color=["#26648d", "#158169"])
+        if all_simulated:
+            ax.set_title("模型档位模拟成本")
     save(fig, output, "model_cost")
 
     if len(campaigns) > 1:
@@ -149,16 +196,26 @@ def export(runs: list[Path]) -> Path:
         "",
         f"任务 `{metadata['task']}` 的验证指标为 {metric_name}（{direction_label}）。",
         "",
-        f"| 编号 | 实验 | 评估数 | 胜出数 | 顾问调用 | 基线 {metric_column} | 最佳 {metric_column} | 成本（美元） |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| 编号 | 实验 | 评估数 | 胜出数 | 顾问调用 | 基线 {metric_column} | 最佳 {metric_column} | Token（入/出） | 成本（美元） |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for index, item in enumerate(campaigns, start=1):
-        costs = sum(job["cost_usd"] for job in item["jobs"]) + sum(adv["cost_usd"] for adv in item["advisories"])
-        kept = sum(job["accepted"] for job in item["jobs"])
+        costs = sum(float(job["cost_usd"] or 0.0) for job in item["jobs"]) + sum(
+            float(adv["cost_usd"] or 0.0) for adv in item["advisories"]
+        )
+        in_tok = sum(int(job["input_tokens"] or 0) for job in item["jobs"]) + sum(
+            int(adv["input_tokens"] or 0) for adv in item["advisories"]
+        )
+        out_tok = sum(int(job["output_tokens"] or 0) for job in item["jobs"]) + sum(
+            int(adv["output_tokens"] or 0) for adv in item["advisories"]
+        )
+        wins = sum(1 for job in item["jobs"] if job["plot_group"] == "win")
         run_name = item["run"].name.replace("|", "\\|")
+        sim = any(row["simulated"] for row in (*item["jobs"], *item["advisories"]))
+        cost_cell = "未返回" if (costs <= 1e-12 and (in_tok + out_tok) > 0 and not sim) else f"{costs:.6f}"
         lines.append(
-            f"| {index} | {run_name} | {len(item['jobs'])} | {kept} | {len(item['advisories'])} | "
-            f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {costs:.6f} |"
+            f"| {index} | {run_name} | {len(item['jobs'])} | {wins} | {len(item['advisories'])} | "
+            f"{item['best'][0]:.6f} | {item['best'][-1]:.6f} | {in_tok:,} / {out_tok:,} | {cost_cell} |"
         )
     if any(item["simulated"] for camp in campaigns for item in (*camp["jobs"], *camp["advisories"])):
         lines.extend(["", "Mock 提案与顾问的 token 与成本为模拟值。"])

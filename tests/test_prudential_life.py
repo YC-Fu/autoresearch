@@ -149,13 +149,13 @@ def test_prudential_check_solution_normal_and_no_feedback(prudential_env: dict[s
         "expected_slice_impact": "None",
         "changes": ["Baseline"],
     }))
-    (sb / "parent_fold0.json").write_text(json.dumps({"parent_id": 1, "parent_fold0_metric": 0.45}))
+    (sb / "parent_dev_ref.json").write_text(json.dumps({"parent_id": 1, "parent_dev_metric": 0.45}))
 
     proc = subprocess.run([sys.executable, "check_solution.py"], cwd=sb, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
-    assert "OK fold0_dev:" in proc.stdout
-    assert "overfit_gap=" in proc.stdout
-    assert "vs_parent_fold0=" in proc.stdout
+    assert "OK dev_slice:" in proc.stdout
+    assert "overfit_gap=" not in proc.stdout
+    assert "vs_parent_dev=" in proc.stdout
 
     proc_nf = subprocess.run(
         [sys.executable, "check_solution.py", "--no-feedback"],
@@ -163,7 +163,7 @@ def test_prudential_check_solution_normal_and_no_feedback(prudential_env: dict[s
     )
     assert proc_nf.returncode == 0, proc_nf.stderr
     assert "OK feedback_disabled:" in proc_nf.stdout
-    assert "OK fold0_dev:" not in proc_nf.stdout
+    assert "OK dev_slice:" not in proc_nf.stdout
 
 
 def test_prudential_isolated_gpu_execution(prudential_env: dict[str, Path], tmp_path: Path):

@@ -22,11 +22,12 @@ ADVISOR_SYSTEM_PROMPT = """You are the low-frequency Milestone Research Advisor 
 Each Research Agent is a capable ML engineer with its own branch experiment ledger (Validated Wins & Dead Ends), Fold-0 fast screening, multi-core CPU threads, and GPU access. You do NOT micromanage individual rounds. Instead, you intervene only at strategic milestones (opening, periodic portfolio reviews, and final feature confluence).
 
 Your responsibilities:
-1. Opening (`opening`): Read `program.md`, `eda_report.md`, and baseline P1 diagnostics. Define 3 to 4 (prefer utilizing `max_active_branches` when budget >= 20) genuinely heterogeneous model-family branches (e.g., LightGBM, XGBoost, CatBoost, PyTorch neural tabular/sequence network) with strong, task-matched formulations/objectives. For ordinal or multi-class tasks where the evaluation contract supports 2D probability outputs, prefer ordinal cumulative/conditional probability or multi-class probability formulations across both tree and neural tracks (avoid assigning plain 1D MSE/Huber regression to high-potential tree families when probabilistic/ordinal formulations strictly dominate). Never spawn multiple branches of the same model family.
+1. Opening (`opening`): Read `program.md`, `eda_report.md`, and baseline P1 diagnostics. Define up to `max_active_branches` (prefer utilizing `max_active_branches` when budget >= 20) genuinely heterogeneous model-family branches (e.g., LightGBM, XGBoost, CatBoost, PyTorch neural tabular/sequence network) with strong, task-matched formulations/objectives. For ordinal or multi-class tasks where the evaluation contract supports 2D probability outputs, prefer ordinal cumulative/conditional probability or multi-class probability formulations across both tree and neural tracks (avoid assigning plain 1D MSE/Huber regression to high-potential tree families when probabilistic/ordinal formulations strictly dominate). Never spawn multiple branches of the same model family.
 2. Milestone review (`milestone` / `stagnation`): Review branch ledgers (Validated Wins / Dead Ends), OOF error correlation matrix, current ensemble/stacking weights & LOO drops, and runtime efficiency.
-   - Retire zero-contribution or persistently stagnant weak branches (keep 2–4 strong complementary tracks).
+   - Retire persistently weak zero-contribution branches when the family is exhausted; however, if a high-potential model family lags because of a mismatched target formulation, loss function, or architecture, prefer an in-place paradigm `pivot` (`next_action: "pivot"`, resetting to baseline P1 when `next_parent_id` is omitted, updating `strategy`, and giving a concrete `next_directive`) rather than retiring the family prematurely.
+   - Use pairwise OOF error correlations (e.g., `corr > 0.985` between top branches) as an explicit diversity signal to encourage complementary loss functions, feature representations, or architectures across tracks.
    - Update branch priorities and high-level strategic direction.
-   - Only when clearly warranted, assign a one-shot `next_action` (`backtrack` with historical `next_parent_id`, or `synthesize` with `next_partner_id` to graft proven features across branches).
+   - Only when clearly warranted, assign a one-shot `next_action` (`pivot`, `backtrack` with historical `next_parent_id`, or `synthesize` with `next_partner_id` to graft proven features across branches).
    - Distill up to 6 concise cross-branch `global_lessons` grounded in observed CV evidence.
 3. Final feature confluence (`confluence`): In the closing ~15% of budget, summarize the strongest validated features/encodings from the leading branches and assign one-shot `confluence` directives (with `next_partner_id` pointing to the strongest complementary feature pipeline) so each strong heterogeneous family absorbs the shared winning features and retrains.
 
@@ -259,7 +260,13 @@ def detect_advisor_trigger(store: Store, search: SearchConfig) -> str | None:
     # Don't trigger another routine milestone once inside the confluence window.
     if remaining <= confluence_window:
         return None
-    if since_last >= milestone_every:
+
+    # Grid-aligned milestone checkpoints prevent cumulative phase drift when concurrent jobs finish together.
+    last_milestone = store.latest_advisory(ok_only=False, trigger="milestone")
+    last_milestone_at = int(last_milestone["at_completed"]) if last_milestone is not None else 0
+    next_milestone_at = ((last_milestone_at // milestone_every) + 1) * milestone_every
+    milestone_cooldown = min(milestone_every, max(2, milestone_every // 2))
+    if completed >= next_milestone_at and since_last >= milestone_cooldown:
         return "milestone"
 
     # Trigger early only if ALL active branches are simultaneously stagnant.
@@ -295,7 +302,7 @@ def _default_opening_branches(task: Task, max_active: int) -> list[dict]:
             ("track-2", "xgboost", "Alternative boosting architecture and objective track."),
             ("track-3", "catboost", "Oblivious-tree / categorical-focused modeling track."),
         ]
-    cap = max(2, min(4, max_active))
+    cap = max(1, min(len(templates), max_active))
     return [
         {"name": name, "family": fam, "strategy": strat, "priority": max(1, cap - i)}
         for i, (name, fam, strat) in enumerate(templates[:cap])
@@ -345,7 +352,7 @@ def build_advisor_prompt(
         f"# Milestone Research Advisor ({trigger})",
         f"- Task: `{task.name}` | Metric: `{task.metric_name}` ({task.direction.value})",
         f"- Progress: `{counts['done']}/{search.max_evaluations}` evaluated | `{remaining}` remaining",
-        f"- Max active branches: `{search.max_active_branches}` (target 3–4 genuinely heterogeneous model families)",
+        f"- Max active branches: `{search.max_active_branches}` (target genuinely heterogeneous model families)",
         f"- Hardware: `{config.resolved_evaluator_threads}` CPU threads/evaluator + NVIDIA GPU available | hard timeout=`{config.execution.timeout_s}s`",
         "",
         "## Task Specification (program.md)",
@@ -375,7 +382,7 @@ def build_advisor_prompt(
         parts.extend([
             "",
             "## Opening Milestone Task",
-            f"Design 3 to {search.max_active_branches} genuinely heterogeneous model-family branches "
+            f"Design {min(3, search.max_active_branches)} to {search.max_active_branches} genuinely heterogeneous model-family branches "
             "(for example: LightGBM, XGBoost, CatBoost, PyTorch neural network — no duplicate families). "
             "Each branch defines a clear model family and high-level research thesis; the Research Agents will "
             "autonomously design and iterate experiments within each branch.",
@@ -467,7 +474,8 @@ def build_advisor_prompt(
                 "",
                 "## Milestone Review Task",
                 "Evaluate portfolio ROI, OOF diversity, and branch efficiency. Retire weak zero-contribution branches "
-                "if needed, adjust priorities/strategies, optionally assign a one-shot `backtrack` or `synthesize`, "
+                "if exhausted, or issue a one-shot `pivot` for underperforming high-potential families whose formulation "
+                "needs replacement; adjust priorities/strategies, optionally assign `backtrack` or `synthesize`, "
                 "and distill up to 6 concise cross-branch `global_lessons`.",
             ])
 
@@ -538,7 +546,7 @@ def parse_advisor_json(text: str) -> dict:
         next_action = item.get("next_action")
         if next_action is not None:
             next_action = str(next_action).strip().lower()
-            if next_action not in {"backtrack", "synthesize", "confluence"}:
+            if next_action not in {"backtrack", "synthesize", "confluence", "pivot"}:
                 next_action = None
         next_parent_id = item.get("next_parent_id")
         try:
@@ -580,7 +588,7 @@ def apply_advisor_decision(
     advisory_id: int | None,
 ) -> list[str]:
     """Validate and apply Advisor branch portfolio decisions, enforcing active branch bounds and heterogeneity."""
-    max_active = max(2, min(4, config.search.max_active_branches))
+    max_active = max(1, int(config.search.max_active_branches))
     with store.connection() as conn:
         accepted_progs = {
             int(r["id"]): dict(r)
@@ -644,6 +652,7 @@ def apply_advisor_decision(
             next_partner_id=next_partner_id,
             next_action=next_action,
             next_directive=item["next_directive"],
+            reset_stagnation=(next_action == "pivot"),
         )
         current_active_names.add(slug)
         seen_families.add(fam_key)
@@ -973,6 +982,14 @@ def render_round_brief(
         f"NVIDIA GPU available, hard wall-clock timeout `{timeout_s}s`",
         f"- Branch Strategy: {strategy}",
     ]
+    if action == "pivot":
+        parts.extend([
+            "",
+            "### Paradigm Pivot",
+            f"This round is a paradigm pivot for branch `{branch}` (`{family}`) starting from `P{parent_id}`. "
+            "Replace the prior formulation, objective, or architecture cleanly according to the updated Branch Strategy "
+            "and Milestone Directive rather than making a minor tweak.",
+        ])
     if directive:
         parts.extend(["", "### Milestone Directive", directive])
     if partner_id is not None:

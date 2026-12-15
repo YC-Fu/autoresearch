@@ -17,10 +17,16 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
 from sklearn.metrics import cohen_kappa_score
 
 from autoresearch.config import build_worker_env
+from autoresearch.metrics import Direction
+from autoresearch.stacking import (
+    DEFAULT_RIDGE_ALPHAS,
+    greedy_select_ridge_stacking,
+    nested_cv_ridge_stacking,
+    probability_meta_block,
+)
 from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import FEATURE_COLUMNS, TARGET
@@ -31,7 +37,7 @@ TASK_DIR = Path(__file__).resolve().parent
 KEYWORD_COLUMNS = [f"Medical_Keyword_{i}" for i in range(1, 49)]
 DEFAULT_THRESHOLDS = np.array([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], dtype=np.float64)
 _QWK_WEIGHTS = np.square(np.subtract.outer(np.arange(8), np.arange(8))).astype(np.float64)
-_RIDGE_ALPHAS = (0.1, 1.0, 10.0, 100.0, 500.0)
+_RIDGE_ALPHAS = DEFAULT_RIDGE_ALPHAS
 
 
 def discretize_predictions(predictions: np.ndarray) -> np.ndarray:
@@ -222,7 +228,7 @@ def _build_stacking_features(
     n_rows: int,
     selected_indices: list[int],
 ) -> tuple[np.ndarray, list[tuple[int, int, int]], list[int]]:
-    """Build meta-feature matrix from 1D OOF + optional 2D OOF probabilities."""
+    """Build meta-feature matrix from 1D OOF + optional 2D [p, logit(p)] probabilities."""
     blocks: list[np.ndarray] = []
     member_slices: list[tuple[int, int, int]] = []
     use_proba_ids: list[int] = []
@@ -230,103 +236,14 @@ def _build_stacking_features(
     for idx in selected_indices:
         cand = candidates[idx]
         pid = int(cand["program_id"])
-        oof_1d = validate_predictions(np.asarray(cand["oof"], dtype=np.float64), n_rows).reshape(-1, 1)
-        proba = cand.get("oof_proba")
-        if (
-            isinstance(proba, np.ndarray)
-            and proba.ndim == 2
-            and proba.shape[0] == n_rows
-            and proba.shape[1] in (7, 8)
-            and np.isfinite(proba).all()
-        ):
-            block = np.hstack([oof_1d, proba.astype(np.float64)])
+        oof_1d = validate_predictions(np.asarray(cand["oof"], dtype=np.float64), n_rows)
+        block, used_proba = probability_meta_block(oof_1d, cand.get("oof_proba"), valid_cols=(7, 8))
+        if used_proba:
             use_proba_ids.append(pid)
-        else:
-            block = oof_1d
         blocks.append(block)
         member_slices.append((pid, col_offset, col_offset + block.shape[1]))
         col_offset += block.shape[1]
     return np.hstack(blocks), member_slices, use_proba_ids
-
-
-def _ridge_loo_predictions(x_tr: np.ndarray, y_tr: np.ndarray, alpha: float) -> tuple[Ridge, np.ndarray]:
-    """Fit Ridge(alpha) and return exact closed-form LOO predictions on training rows."""
-    model = Ridge(alpha=float(alpha))
-    model.fit(x_tr, y_tr)
-    y_hat = model.predict(x_tr)
-    x_c = x_tr - np.mean(x_tr, axis=0, keepdims=True)
-    u, s, _ = np.linalg.svd(x_c, full_matrices=False)
-    shrink = (s ** 2) / (s ** 2 + float(alpha))
-    h_diag = np.sum((u ** 2) * shrink[None, :], axis=1) + 1.0 / max(len(y_tr), 1)
-    denom = np.maximum(1.0 - h_diag, 1e-6)
-    y_loo = y_tr - (y_tr - y_hat) / denom
-    return model, y_loo
-
-
-def _evaluate_qwk_ridge_stacking(
-    oof_targets: np.ndarray,
-    fold_ids: np.ndarray,
-    n_folds: int,
-    candidates: list[dict],
-    selected_indices: list[int],
-) -> tuple[float, np.ndarray, np.ndarray | None, float, dict[int, float], list[int]]:
-    """Strict nested-CV Level-2 Ridge stacking with exact Ridge LOO threshold fitting per outer fold."""
-    y_true = np.asarray(oof_targets, dtype=np.int64)
-    y_float = y_true.astype(np.float64)
-    x_meta, member_slices, use_proba_ids = _build_stacking_features(candidates, len(y_true), selected_indices)
-
-    best_score = -1.0
-    best_oof = np.zeros(len(y_true), dtype=np.float64)
-    best_thresholds: np.ndarray | None = None
-    best_alpha = _RIDGE_ALPHAS[0]
-    best_coef_abs: np.ndarray | None = None
-
-    for alpha in _RIDGE_ALPHAS:
-        oof_pred = np.empty(len(y_true), dtype=np.float64)
-        oof_disc = np.empty(len(y_true), dtype=np.int64)
-        fold_thresholds: list[np.ndarray] = []
-        fold_coefs: list[np.ndarray] = []
-        valid = True
-        for fold_idx in range(n_folds):
-            train_mask = fold_ids != fold_idx
-            val_mask = ~train_mask
-            if not np.any(train_mask) or not np.any(val_mask):
-                valid = False
-                break
-            x_tr = x_meta[train_mask]
-            x_va = x_meta[val_mask]
-            mean = np.mean(x_tr, axis=0)
-            std = np.std(x_tr, axis=0)
-            std = np.where(std > 1e-8, std, 1.0)
-            x_tr_s = (x_tr - mean) / std
-            x_va_s = (x_va - mean) / std
-            model, y_loo = _ridge_loo_predictions(x_tr_s, y_float[train_mask], alpha)
-            th, _ = _fit_thresholds(y_loo, y_true[train_mask])
-            fold_thresholds.append(th)
-            fold_coefs.append(np.abs(np.asarray(model.coef_, dtype=np.float64)))
-            va_pred = model.predict(x_va_s)
-            oof_pred[val_mask] = va_pred
-            oof_disc[val_mask] = _apply_thresholds(va_pred, th)
-        if not valid:
-            continue
-        score = float(qwk(y_true, oof_disc))
-        if score > best_score:
-            best_score = score
-            best_oof = oof_pred
-            best_thresholds = np.sort(np.mean(fold_thresholds, axis=0))
-            best_alpha = float(alpha)
-            best_coef_abs = np.mean(fold_coefs, axis=0)
-
-    member_weights: dict[int, float] = {}
-    if best_coef_abs is not None:
-        raw = {pid: float(np.sum(best_coef_abs[s:e])) for pid, s, e in member_slices}
-        total = sum(raw.values())
-        if total > 1e-12:
-            member_weights = {pid: val / total for pid, val in raw.items()}
-        else:
-            equal = 1.0 / len(member_slices)
-            member_weights = {pid: equal for pid, _, _ in member_slices}
-    return best_score, best_oof, best_thresholds, best_alpha, member_weights, use_proba_ids
 
 
 def _select_qwk_ridge_stacking(
@@ -342,50 +259,51 @@ def _select_qwk_ridge_stacking(
     min_gain: float = 1e-4,
 ) -> tuple[list[int], float, np.ndarray | None, np.ndarray | None, float, dict[int, float], list[int]]:
     """Greedy forward subset selection for nested-CV Level-2 Ridge stacking."""
-    n_models = len(candidates)
-    cap = max(2, min(n_models, max_members))
-    best_indices: list[int] = []
-    best_res: tuple[float, np.ndarray, np.ndarray | None, float, dict[int, float], list[int]] | None = None
+    y_true = np.asarray(oof_targets, dtype=np.int64)
+    y_float = y_true.astype(np.float64)
 
-    seed_subsets: list[list[int]] = []
-    if len(keep_idx) >= 2:
-        seed_subsets.append(list(keep_idx[:cap]))
-    for j in range(n_models):
-        if j != best_single_idx:
-            pair = [best_single_idx, j]
-            if pair not in seed_subsets:
-                seed_subsets.append(pair)
+    def eval_subset(subset: list[int]):
+        x_meta, member_slices, use_proba_ids = _build_stacking_features(candidates, len(y_true), subset)
 
-    for subset in seed_subsets:
-        res = _evaluate_qwk_ridge_stacking(oof_targets, fold_ids, n_folds, candidates, subset)
-        if res[4] and min(res[4].values()) < min_weight - 1e-12:
-            continue
-        if best_res is None or res[0] > best_res[0] + 1e-12:
-            best_indices = list(subset)
-            best_res = res
+        def on_fold(_fold_idx, train_mask, val_mask, va_pred, y_loo):
+            th, _ = _fit_thresholds(y_loo, y_true[train_mask])
+            return val_mask, _apply_thresholds(va_pred, th), th
 
-    if best_res is None:
+        def score_oof(_oof_pred, artifacts):
+            oof_disc = np.empty(len(y_true), dtype=np.int64)
+            for val_mask, va_disc, _ in artifacts:
+                oof_disc[val_mask] = va_disc
+            return float(qwk(y_true, oof_disc))
+
+        ev = nested_cv_ridge_stacking(
+            x_meta,
+            y_float,
+            fold_ids,
+            n_folds,
+            member_slices,
+            direction=Direction.MAXIMIZE,
+            score_oof=score_oof,
+            on_fold=on_fold,
+            alphas=_RIDGE_ALPHAS,
+            need_loo=True,
+        )
+        return ev, use_proba_ids
+
+    selected = greedy_select_ridge_stacking(
+        len(candidates),
+        keep_idx,
+        best_single_idx,
+        direction=Direction.MAXIMIZE,
+        evaluate_subset=eval_subset,
+        max_members=max_members,
+        min_weight=min_weight,
+        min_gain=min_gain,
+    )
+    if selected is None:
         return [], -1.0, None, None, 10.0, {}, []
-
-    while len(best_indices) < cap:
-        best_add_idx: int | None = None
-        best_add_res = best_res
-        for j in range(n_models):
-            if j in best_indices:
-                continue
-            cand_subset = [*best_indices, j]
-            res = _evaluate_qwk_ridge_stacking(oof_targets, fold_ids, n_folds, candidates, cand_subset)
-            if res[4] and min(res[4].values()) < min_weight - 1e-12:
-                continue
-            if res[0] > best_add_res[0] + min_gain:
-                best_add_idx = j
-                best_add_res = res
-        if best_add_idx is None:
-            break
-        best_indices.append(best_add_idx)
-        best_res = best_add_res
-
-    return (best_indices, *best_res)
+    indices, ev, use_proba_ids = selected
+    thresholds = np.sort(np.mean([art[2] for art in ev.fold_artifacts], axis=0)) if ev.fold_artifacts else None
+    return indices, ev.score, ev.oof_pred, thresholds, ev.alpha, ev.weights, use_proba_ids
 
 
 def _select_qwk_ensemble(

@@ -205,6 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--advisor-effort", default=None, help="Override Advisor model reasoning_effort")
     parser.add_argument("--milestone-every", type=int, default=None,
                         help="Milestone Advisor cadence in completed evaluations (default: max(5, max_evaluations // 5))")
+    parser.add_argument("--max-active-branches", type=int, default=None,
+                        help="Maximum concurrent active heterogeneous branches (default: 4)")
     parser.add_argument("--timeout-s", type=int, default=None, help="Override per-candidate hard evaluation timeout (s)")
     parser.add_argument("--eval-threads", type=int, default=None, help="Override CPU thread quota per evaluator")
     parser.add_argument("--sandbox-threads", type=int, default=2, help="CPU thread quota for sandbox checks (default: 2)")
@@ -233,6 +235,7 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         effort=args.effort,
         advisor_effort=args.advisor_effort,
         milestone_every=args.milestone_every,
+        max_active_branches=args.max_active_branches,
         evaluator_threads=args.eval_threads,
         sandbox_threads=args.sandbox_threads,
         ablation=AblationConfig(

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
+
+from autoresearch.stacking import fit_ridge_meta
 
 from .evaluate import _evaluate_log_convex_ensemble, rmsle, run_candidate
 from .prepare_data import elapsed_time, read_trips
@@ -117,12 +118,7 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         alpha = float(ens.extra.get("ridge_alpha", 10.0))
         x_oof = np.column_stack([oof_log_by_id[pid] for pid in kept_ids])
         x_test = np.column_stack(member_log_preds)
-        mean = np.mean(x_oof, axis=0)
-        std = np.std(x_oof, axis=0)
-        std = np.where(std > 1e-8, std, 1.0)
-        model = Ridge(alpha=alpha)
-        model.fit((x_oof - mean) / std, np.log1p(oof_targets))
-        blended_log = model.predict((x_test - mean) / std)
+        blended_log, _ = fit_ridge_meta(x_oof, np.log1p(oof_targets), x_test, alpha, need_loo=False)
     else:
         blended_log = np.column_stack(member_log_preds) @ weights
 

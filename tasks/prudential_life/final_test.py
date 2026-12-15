@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from autoresearch.stacking import fit_ridge_meta, probability_meta_block
+
 from .evaluate import (
     _BLEND_MEAN,
     _BLEND_STD,
@@ -18,7 +20,6 @@ from .evaluate import (
     _evaluate_blend_oof,
     _evaluate_qwk_ensemble,
     _fit_thresholds,
-    _ridge_loo_predictions,
     discretize_predictions,
     qwk,
     run_candidate_full,
@@ -203,19 +204,14 @@ def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *,
         x_oof, _, _ = _build_stacking_features(eval_candidates, len(oof_targets), sel_indices)
         test_blocks = []
         for pid, est in zip(kept_ids, member_preds, strict=True):
-            col = est.reshape(-1, 1)
-            proba = member_probas.get(pid)
-            if pid in use_proba_ids and proba is not None:
-                test_blocks.append(np.hstack([col, proba]))
-            else:
-                test_blocks.append(col)
+            proba = member_probas.get(pid) if pid in use_proba_ids else None
+            block, _ = probability_meta_block(est, proba, valid_cols=(7, 8))
+            test_blocks.append(block)
         x_test = np.hstack(test_blocks)
-        mean = np.mean(x_oof, axis=0)
-        std = np.std(x_oof, axis=0)
-        std = np.where(std > 1e-8, std, 1.0)
-        model, y_loo = _ridge_loo_predictions((x_oof - mean) / std, oof_targets.astype(np.float64), alpha)
-        blended_test = model.predict((x_test - mean) / std)
-        if chosen_thresholds is None:
+        blended_test, y_loo = fit_ridge_meta(
+            x_oof, oof_targets.astype(np.float64), x_test, alpha, need_loo=chosen_thresholds is None,
+        )
+        if chosen_thresholds is None and y_loo is not None:
             chosen_thresholds, _ = _fit_thresholds(y_loo, oof_targets)
     else:
         scaled_preds = []

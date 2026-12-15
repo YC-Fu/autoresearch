@@ -18,9 +18,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from sklearn.linear_model import Ridge
 
 from autoresearch.config import build_worker_env
+from autoresearch.metrics import Direction
+from autoresearch.stacking import (
+    DEFAULT_RIDGE_ALPHAS,
+    greedy_select_ridge_stacking,
+    nested_cv_ridge_stacking,
+)
 from autoresearch.task import CandidateError, EnsembleResult, pairwise_correlations
 
 from .prepare_data import COLUMNS, TARGET, elapsed_time
@@ -28,7 +33,7 @@ from .worker import validate_predictions
 
 
 TASK_DIR = Path(__file__).resolve().parent
-_RIDGE_ALPHAS = (0.1, 1.0, 10.0, 100.0, 500.0)
+_RIDGE_ALPHAS = DEFAULT_RIDGE_ALPHAS
 
 
 def log_residuals(targets: np.ndarray, predictions: np.ndarray) -> np.ndarray:
@@ -267,58 +272,45 @@ def _fit_log_convex_weights(log_preds: np.ndarray, log_targets: np.ndarray) -> n
     return weights / total if total > 0 else init
 
 
-def _evaluate_log_ridge_stacking(
+def _select_log_ridge_stacking(
     log_matrix: np.ndarray,
     log_targets: np.ndarray,
     fold_ids: np.ndarray,
     n_folds: int,
-    selected_indices: list[int],
     program_ids: list[int],
-) -> tuple[float, np.ndarray, float, dict[int, float]]:
-    """Strict nested-CV log-space Level-2 Ridge stacking."""
-    x_meta = log_matrix[:, selected_indices]
-    best_score = float("inf")
-    best_oof_log = np.zeros(len(log_targets), dtype=np.float64)
-    best_alpha = _RIDGE_ALPHAS[0]
-    best_coef_abs: np.ndarray | None = None
+    keep_idx: list[int],
+    best_single_idx: int,
+    *,
+    max_members: int = 5,
+    min_weight: float = 0.05,
+    min_gain: float = 1e-4,
+):
+    """Greedy forward subset selection for nested-CV log-space Level-2 Ridge stacking."""
+    def eval_subset(subset: list[int]):
+        member_slices = [(program_ids[idx], pos, pos + 1) for pos, idx in enumerate(subset)]
+        ev = nested_cv_ridge_stacking(
+            log_matrix[:, subset],
+            log_targets,
+            fold_ids,
+            n_folds,
+            member_slices,
+            direction=Direction.MINIMIZE,
+            score_oof=lambda oof_log, _arts: float(np.sqrt(np.mean((oof_log - log_targets) ** 2))),
+            alphas=_RIDGE_ALPHAS,
+            need_loo=False,
+        )
+        return ev, None
 
-    for alpha in _RIDGE_ALPHAS:
-        oof_log = np.empty(len(log_targets), dtype=np.float64)
-        fold_coefs: list[np.ndarray] = []
-        valid = True
-        for fold_idx in range(n_folds):
-            val_mask = fold_ids == fold_idx
-            train_mask = ~val_mask
-            if not np.any(train_mask) or not np.any(val_mask):
-                valid = False
-                break
-            x_tr = x_meta[train_mask]
-            x_va = x_meta[val_mask]
-            mean = np.mean(x_tr, axis=0)
-            std = np.std(x_tr, axis=0)
-            std = np.where(std > 1e-8, std, 1.0)
-            model = Ridge(alpha=float(alpha))
-            model.fit((x_tr - mean) / std, log_targets[train_mask])
-            oof_log[val_mask] = model.predict((x_va - mean) / std)
-            fold_coefs.append(np.abs(np.asarray(model.coef_, dtype=np.float64)))
-        if not valid:
-            continue
-        score = float(np.sqrt(np.mean((oof_log - log_targets) ** 2)))
-        if score < best_score:
-            best_score = score
-            best_oof_log = oof_log
-            best_alpha = float(alpha)
-            best_coef_abs = np.mean(fold_coefs, axis=0)
-
-    weights: dict[int, float] = {}
-    if best_coef_abs is not None:
-        total = float(np.sum(best_coef_abs))
-        if total > 1e-12:
-            weights = {program_ids[idx]: float(c / total) for idx, c in zip(selected_indices, best_coef_abs, strict=True)}
-        else:
-            equal = 1.0 / len(selected_indices)
-            weights = {program_ids[idx]: equal for idx in selected_indices}
-    return best_score, best_oof_log, best_alpha, weights
+    return greedy_select_ridge_stacking(
+        len(program_ids),
+        keep_idx,
+        best_single_idx,
+        direction=Direction.MINIMIZE,
+        evaluate_subset=eval_subset,
+        max_members=max_members,
+        min_weight=min_weight,
+        min_gain=min_gain,
+    )
 
 
 def _evaluate_log_convex_ensemble(
@@ -396,52 +388,31 @@ def _evaluate_log_convex_ensemble(
         nested_linear_metric = best_single_metric
 
     # Compare against regularized nested-CV Level-2 Ridge Stacking in log space
-    # using greedy forward subset selection so weak candidates never dilute the stack.
+    # using shared greedy forward subset selection so weak candidates never dilute the stack.
     if has_folds and fold_ids is not None and len(candidates) >= 2:
-        n_folds_val = len(fold_sizes or [])
-        cap = max(2, min(len(candidates), max_members))
-        seed_subsets: list[list[int]] = []
-        if len(keep_idx) >= 2:
-            seed_subsets.append(list(keep_idx[:cap]))
-        for j in range(len(candidates)):
-            if j != best_single_idx:
-                pair = [best_single_idx, j]
-                if pair not in seed_subsets:
-                    seed_subsets.append(pair)
-        stack_indices: list[int] = []
-        best_stack: tuple[float, np.ndarray, float, dict[int, float]] | None = None
-        for subset in seed_subsets:
-            res = _evaluate_log_ridge_stacking(
-                log_matrix, log_targets, fold_ids, n_folds_val, subset, program_ids,
-            )
-            if res[3] and min(res[3].values()) < min_weight - 1e-12:
-                continue
-            if best_stack is None or res[0] < best_stack[0] - 1e-12:
-                stack_indices = list(subset)
-                best_stack = res
-        while best_stack is not None and len(stack_indices) < cap:
-            best_add_idx: int | None = None
-            best_add_res = best_stack
-            for j in range(len(candidates)):
-                if j in stack_indices:
-                    continue
-                res = _evaluate_log_ridge_stacking(
-                    log_matrix, log_targets, fold_ids, n_folds_val, [*stack_indices, j], program_ids,
-                )
-                if res[3] and min(res[3].values()) < min_weight - 1e-12:
-                    continue
-                if res[0] < best_add_res[0] - 1e-4:
-                    best_add_idx = j
-                    best_add_res = res
-            if best_add_idx is None:
-                break
-            stack_indices.append(best_add_idx)
-            best_stack = best_add_res
-        if best_stack is not None:
-            stack_score, stack_oof_log, stack_alpha, stack_weights = best_stack
+        selected = _select_log_ridge_stacking(
+            log_matrix,
+            log_targets,
+            fold_ids,
+            len(fold_sizes or []),
+            program_ids,
+            keep_idx,
+            best_single_idx,
+            max_members=max_members,
+            min_weight=min_weight,
+            min_gain=1e-4,
+        )
+        if selected is not None:
+            stack_indices, stack_ev, _ = selected
+            stack_score = stack_ev.score
+            stack_oof_log = stack_ev.oof_pred
+            stack_alpha = stack_ev.alpha
+            stack_weights = stack_ev.weights
         else:
-            stack_score, stack_oof_log, stack_alpha, stack_weights = float("inf"), np.zeros_like(log_targets), 10.0, {}
-        if stack_score < min(nested_linear_metric, best_single_metric) - 1e-4:
+            stack_indices, stack_score, stack_oof_log, stack_alpha, stack_weights = (
+                [], float("inf"), np.zeros_like(log_targets), 10.0, {},
+            )
+        if stack_indices and stack_score < min(nested_linear_metric, best_single_metric) - 1e-4:
             loo_drops = {
                 pid: max(0.0, single_metrics.get(pid, best_single_metric) - stack_score)
                 for pid in stack_weights
@@ -464,7 +435,8 @@ def _evaluate_log_convex_ensemble(
                 pairwise_corr=pairwise_corr,
                 extra=extra,
             )
-        extra["stacking_oof_metric"] = round(float(stack_score), 6)
+        if np.isfinite(stack_score):
+            extra["stacking_oof_metric"] = round(float(stack_score), 6)
 
     extra["method"] = "linear_blend" if len(keep_idx) > 1 else "single"
     loo_drops = {}
