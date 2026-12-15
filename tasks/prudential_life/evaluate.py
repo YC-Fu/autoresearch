@@ -329,6 +329,65 @@ def _evaluate_qwk_ridge_stacking(
     return best_score, best_oof, best_thresholds, best_alpha, member_weights, use_proba_ids
 
 
+def _select_qwk_ridge_stacking(
+    oof_targets: np.ndarray,
+    fold_ids: np.ndarray,
+    n_folds: int,
+    candidates: list[dict],
+    keep_idx: list[int],
+    best_single_idx: int,
+    *,
+    max_members: int = 5,
+    min_weight: float = 0.05,
+    min_gain: float = 1e-4,
+) -> tuple[list[int], float, np.ndarray | None, np.ndarray | None, float, dict[int, float], list[int]]:
+    """Greedy forward subset selection for nested-CV Level-2 Ridge stacking."""
+    n_models = len(candidates)
+    cap = max(2, min(n_models, max_members))
+    best_indices: list[int] = []
+    best_res: tuple[float, np.ndarray, np.ndarray | None, float, dict[int, float], list[int]] | None = None
+
+    seed_subsets: list[list[int]] = []
+    if len(keep_idx) >= 2:
+        seed_subsets.append(list(keep_idx[:cap]))
+    for j in range(n_models):
+        if j != best_single_idx:
+            pair = [best_single_idx, j]
+            if pair not in seed_subsets:
+                seed_subsets.append(pair)
+
+    for subset in seed_subsets:
+        res = _evaluate_qwk_ridge_stacking(oof_targets, fold_ids, n_folds, candidates, subset)
+        if res[4] and min(res[4].values()) < min_weight - 1e-12:
+            continue
+        if best_res is None or res[0] > best_res[0] + 1e-12:
+            best_indices = list(subset)
+            best_res = res
+
+    if best_res is None:
+        return [], -1.0, None, None, 10.0, {}, []
+
+    while len(best_indices) < cap:
+        best_add_idx: int | None = None
+        best_add_res = best_res
+        for j in range(n_models):
+            if j in best_indices:
+                continue
+            cand_subset = [*best_indices, j]
+            res = _evaluate_qwk_ridge_stacking(oof_targets, fold_ids, n_folds, candidates, cand_subset)
+            if res[4] and min(res[4].values()) < min_weight - 1e-12:
+                continue
+            if res[0] > best_add_res[0] + min_gain:
+                best_add_idx = j
+                best_add_res = res
+        if best_add_idx is None:
+            break
+        best_indices.append(best_add_idx)
+        best_res = best_add_res
+
+    return (best_indices, *best_res)
+
+
 def _select_qwk_ensemble(
     oof_matrix: np.ndarray,
     oof_targets: np.ndarray,
@@ -482,33 +541,30 @@ def _evaluate_qwk_ensemble(
     single_metrics = {pid: float(score) for pid, score in zip(program_ids, single_scores, strict=True)}
     best_single_id = program_ids[best_single_idx]
 
-    # Compare linear simplex blend vs regularized nested-CV Level-2 Ridge Stacking.
-    stack_indices = list(keep_idx)
-    if len(stack_indices) < min(len(candidates), max_members):
-        order = [int(i) for i in np.argsort(single_scores)[::-1]]
-        for idx in order:
-            if idx not in stack_indices:
-                stack_indices.append(idx)
-            if len(stack_indices) >= min(len(candidates), max_members):
-                break
-
+    # Compare linear simplex blend vs regularized nested-CV Level-2 Ridge Stacking
+    # using greedy forward subset selection so weak candidates never dilute the stack.
     use_stacking = False
+    stack_indices: list[int] = []
     stack_score = -1.0
     stack_oof: np.ndarray | None = None
     stack_thresholds: np.ndarray | None = None
     stack_alpha = 10.0
     stack_weights: dict[int, float] = {}
     stack_proba_ids: list[int] = []
-    if len(stack_indices) >= 2 and n_folds >= 2:
+    if len(candidates) >= 2 and n_folds >= 2:
         (
+            stack_indices,
             stack_score,
             stack_oof,
             stack_thresholds,
             stack_alpha,
             stack_weights,
             stack_proba_ids,
-        ) = _evaluate_qwk_ridge_stacking(y_true, fold_ids, n_folds, candidates, stack_indices)
-        if stack_score > max(linear_metric, best_single_metric) + min_gain:
+        ) = _select_qwk_ridge_stacking(
+            y_true, fold_ids, n_folds, candidates, keep_idx, best_single_idx,
+            max_members=max_members, min_weight=min_weight, min_gain=min_gain,
+        )
+        if stack_indices and stack_score > max(linear_metric, best_single_metric) + min_gain:
             use_stacking = True
 
     if use_stacking and stack_oof is not None:

@@ -395,19 +395,52 @@ def _evaluate_log_convex_ensemble(
         ensemble_metric = best_single_metric
         nested_linear_metric = best_single_metric
 
-    # Compare against regularized nested-CV Level-2 Ridge Stacking in log space.
+    # Compare against regularized nested-CV Level-2 Ridge Stacking in log space
+    # using greedy forward subset selection so weak candidates never dilute the stack.
     if has_folds and fold_ids is not None and len(candidates) >= 2:
-        stack_indices = list(keep_idx)
-        if len(stack_indices) < min(len(candidates), max_members):
-            for idx in np.argsort(single_scores):
-                i = int(idx)
-                if i not in stack_indices:
-                    stack_indices.append(i)
-                if len(stack_indices) >= min(len(candidates), max_members):
-                    break
-        stack_score, stack_oof_log, stack_alpha, stack_weights = _evaluate_log_ridge_stacking(
-            log_matrix, log_targets, fold_ids, len(fold_sizes or []), stack_indices, program_ids,
-        )
+        n_folds_val = len(fold_sizes or [])
+        cap = max(2, min(len(candidates), max_members))
+        seed_subsets: list[list[int]] = []
+        if len(keep_idx) >= 2:
+            seed_subsets.append(list(keep_idx[:cap]))
+        for j in range(len(candidates)):
+            if j != best_single_idx:
+                pair = [best_single_idx, j]
+                if pair not in seed_subsets:
+                    seed_subsets.append(pair)
+        stack_indices: list[int] = []
+        best_stack: tuple[float, np.ndarray, float, dict[int, float]] | None = None
+        for subset in seed_subsets:
+            res = _evaluate_log_ridge_stacking(
+                log_matrix, log_targets, fold_ids, n_folds_val, subset, program_ids,
+            )
+            if res[3] and min(res[3].values()) < min_weight - 1e-12:
+                continue
+            if best_stack is None or res[0] < best_stack[0] - 1e-12:
+                stack_indices = list(subset)
+                best_stack = res
+        while best_stack is not None and len(stack_indices) < cap:
+            best_add_idx: int | None = None
+            best_add_res = best_stack
+            for j in range(len(candidates)):
+                if j in stack_indices:
+                    continue
+                res = _evaluate_log_ridge_stacking(
+                    log_matrix, log_targets, fold_ids, n_folds_val, [*stack_indices, j], program_ids,
+                )
+                if res[3] and min(res[3].values()) < min_weight - 1e-12:
+                    continue
+                if res[0] < best_add_res[0] - 1e-4:
+                    best_add_idx = j
+                    best_add_res = res
+            if best_add_idx is None:
+                break
+            stack_indices.append(best_add_idx)
+            best_stack = best_add_res
+        if best_stack is not None:
+            stack_score, stack_oof_log, stack_alpha, stack_weights = best_stack
+        else:
+            stack_score, stack_oof_log, stack_alpha, stack_weights = float("inf"), np.zeros_like(log_targets), 10.0, {}
         if stack_score < min(nested_linear_metric, best_single_metric) - 1e-4:
             loo_drops = {
                 pid: max(0.0, single_metrics.get(pid, best_single_metric) - stack_score)

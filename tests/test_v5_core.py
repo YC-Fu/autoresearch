@@ -240,3 +240,72 @@ def test_final_test_resolves_null_evaluator_threads():
     assert _resolve_final_test_threads({"evaluator_threads": None}) == default_evaluator_threads(1)
     assert _resolve_final_test_threads({}) == default_evaluator_threads(1)
     assert _resolve_final_test_threads({"evaluator_threads": 3}) == 3
+
+
+def test_prudential_ridge_stacking_does_not_force_weak_candidates():
+    import importlib
+
+    ev = importlib.import_module("tasks.prudential_life.evaluate")
+    rng = np.random.default_rng(7)
+    n = 600
+    fold_ids = np.arange(n, dtype=np.int64) % 5
+    latent = rng.normal(0.0, 1.0, size=n)
+    bins = np.quantile(latent, np.linspace(0.0, 1.0, 9)[1:-1])
+    y_true = (np.digitize(latent, bins) + 1).astype(np.int64)
+
+    # Two complementary strong models with 2D cumulative probabilities + two noisy weak models
+    s1 = latent + rng.normal(0.0, 0.35, size=n)
+    s2 = latent + rng.normal(0.0, 0.40, size=n)
+    p1 = 1.0 / (1.0 + np.exp(-(s1[:, None] - bins[None, :]) * 2.5))
+    p2 = 1.0 / (1.0 + np.exp(-(s2[:, None] - bins[None, :]) * 2.5))
+    weak1 = rng.normal(4.5, 1.8, size=n)
+    weak2 = rng.normal(4.5, 1.8, size=n)
+    weak_p = rng.uniform(0.0, 1.0, size=(n, 7))
+
+    clean_cands = [
+        {"program_id": 10, "oof": 1.0 + p1.sum(axis=1), "oof_proba": p1},
+        {"program_id": 20, "oof": 1.0 + p2.sum(axis=1), "oof_proba": p2},
+    ]
+    polluted_cands = [
+        *clean_cands,
+        {"program_id": 1, "oof": weak1, "oof_proba": weak_p},
+        {"program_id": 2, "oof": weak2, "oof_proba": weak_p},
+    ]
+
+    clean_res = ev._evaluate_qwk_ensemble(y_true, fold_ids, 5, clean_cands)
+    polluted_res = ev._evaluate_qwk_ensemble(y_true, fold_ids, 5, polluted_cands)
+    assert polluted_res.ensemble_metric >= clean_res.ensemble_metric - 1e-4
+    if polluted_res.extra.get("method") == "ridge_stacking":
+        assert 1 not in polluted_res.extra["stack_member_ids"]
+        assert 2 not in polluted_res.extra["stack_member_ids"]
+
+
+def test_taxi_ridge_stacking_does_not_force_weak_candidates():
+    import importlib
+
+    ev = importlib.import_module("tasks.pkdd15_taxi.evaluate")
+    rng = np.random.default_rng(11)
+    n = 500
+    fold_sizes = [100] * 5
+    log_y = rng.normal(6.2, 0.6, size=n)
+    y_true = np.expm1(log_y)
+
+    # Biased-scale complementary strong models so Ridge stacking helps over convex blend
+    m1 = np.expm1(0.85 * log_y + 0.9 + rng.normal(0.0, 0.15, size=n))
+    m2 = np.expm1(1.10 * log_y - 0.6 + rng.normal(0.0, 0.15, size=n))
+    weak1 = np.expm1(rng.normal(6.2, 1.2, size=n))
+    weak2 = np.expm1(rng.normal(6.2, 1.2, size=n))
+
+    clean_cands = [{"program_id": 10, "oof": m1}, {"program_id": 20, "oof": m2}]
+    polluted_cands = [
+        *clean_cands,
+        {"program_id": 1, "oof": weak1},
+        {"program_id": 2, "oof": weak2},
+    ]
+
+    clean_res = ev._evaluate_log_convex_ensemble(y_true, fold_sizes, clean_cands)
+    polluted_res = ev._evaluate_log_convex_ensemble(y_true, fold_sizes, polluted_cands)
+    assert polluted_res.ensemble_metric <= clean_res.ensemble_metric + 1e-4
+    if polluted_res.extra.get("method") == "ridge_stacking":
+        assert 1 not in polluted_res.extra["stack_member_ids"]
+        assert 2 not in polluted_res.extra["stack_member_ids"]
