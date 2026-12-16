@@ -38,8 +38,8 @@ def fit_and_predict(
 
 - 可用核心库：`numpy`、`pandas`、`scipy`（含 `scipy.spatial.cKDTree`）、`scikit-learn`、`lightgbm`、`xgboost`、`catboost`、`optuna`、`torch`（CUDA 可用）。
 - 多核与 GPU：评估器根据并行度动态分配 CPU 线程（可通过 `int(os.environ.get("AUTORESEARCH_NUM_THREADS", "4"))` 读取并传给 `n_jobs`/`thread_count`），并透传本机 NVIDIA GPU。使用 PyTorch 或 GPU 加速时注意控制显存占用与 batch size，训练结束后及时释放显存。
-- 正式评估执行 **5 折时间切分验证**：每折覆盖一个完整历史周，包含与官方 `test.csv` 同星期同时刻的 5 个快照（5 折共 25 个快照，约 1,300 行验证样本），默认硬超时 1,200 秒。多分支融合时评估器会自动对比 log 空间凸组合与正则化嵌套 CV Level-2 Ridge Stacking。
-- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`（每轮最多 2–3 次快筛），它会校验接口、`test_df=None`、`hypothesis.json` 格式，并在隔离的 Fold-0 开发切片上输出 RMSLE、`overfit_gap`、误差切片与耗时。
+- 正式评估执行 **5 折多季节时间隔离验证（Purged Seasonal 5-Fold CV）**：5 折均匀分布于夏、秋、冬、晚冬与春季（每折覆盖连续 3 周内与官方 `test.csv` 同星期同时刻的 15 个快照，共 75 个快照、约 3,700 行验证样本），每折验证窗口前后各施加 14 天隔离带（embargo），使训练语料覆盖全年四季且杜绝时间泄漏。由于训练表包含验证窗口前后的非连续历史行程，模型不应依赖原始单调 `TIMESTAMP` 漂移或仅按训练集末尾做近因加权。默认硬超时 1,200 秒。多分支融合时评估器会自动对比 log 空间凸组合与正则化嵌套 CV Level-2 Ridge Stacking。
+- 沙箱提供只读的 `check_solution.py`：写完 `workspace/solution.py` 与 `workspace/hypothesis.json` 后运行 `python check_solution.py`（每轮最多 2–3 次快筛），它会校验接口、`test_df=None`、`hypothesis.json` 格式，并在与正式 5 折完全隔离的 4 月双周开发切片上输出 RMSLE、误差切片与耗时。
 
 ## 本地准备与最终测试
 

@@ -14,10 +14,22 @@ COLUMNS = ["TRIP_ID", "CALL_TYPE", "ORIGIN_CALL", "ORIGIN_STAND", "TAXI_ID",
            "TIMESTAMP", "DAY_TYPE", "MISSING_DATA", "POLYLINE"]
 TARGET = "TRAVEL_TIME"
 DAY = 86_400
+EMBARGO_DAYS = 14
 SNAPSHOT_HOURS = (8, 10, 12, 16, 18)
 TIMEZONE = "Europe/Lisbon"
 DEV_TRAIN_ROWS = 12_000
 SYNTHETIC_DEV_TRAIN_ROWS = 200
+
+# Five 3-week seasonal validation blocks across the 2013-07..2014-06 corpus using only
+# official test.csv (weekday, time) schedules, plus a disjoint 2-week April dev slice.
+SEASONAL_FOLD_BLOCKS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fold0_summer_aug", ("2013-08-05", "2013-08-12", "2013-08-19")),
+    ("fold1_autumn_oct_nov", ("2013-10-14", "2013-10-21", "2013-10-28")),
+    ("fold2_winter_dec", ("2013-12-09", "2013-12-16", "2013-12-23")),
+    ("fold3_latewinter_feb_mar", ("2014-02-17", "2014-02-24", "2014-03-03")),
+    ("fold4_spring_jun", ("2014-06-09", "2014-06-16", "2014-06-23")),
+)
+DEV_BLOCK_MONDAYS: tuple[str, ...] = ("2014-04-07", "2014-04-14")
 
 
 def read_trips(path: Path) -> pd.DataFrame:
@@ -107,6 +119,50 @@ def multi_snapshot(trips: pd.DataFrame, train_cutoff: int,
     return train, pd.concat(vals, ignore_index=True), np.concatenate(targets)
 
 
+def purged_multi_snapshot(
+    trips: pd.DataFrame,
+    snapshot_cutoffs: list[int],
+    *,
+    embargo_days: int = EMBARGO_DAYS,
+) -> tuple[tuple[int, int], pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Extract deduplicated snapshot prefixes and the two-sided purged training complement."""
+    snaps = sorted({int(c) for c in snapshot_cutoffs})
+    if not snaps:
+        raise ValueError("Purged fold requires at least one snapshot cutoff")
+    purge_start = snaps[0] - embargo_days * DAY
+    purge_end = snaps[-1] + embargo_days * DAY
+    ts = trips["TIMESTAMP"].to_numpy()
+    ends = ts + trips[TARGET].to_numpy()
+
+    train_mask = (ends < purge_start) | (ts > purge_end)
+    train = trips.loc[train_mask].reset_index(drop=True)
+
+    vals = []
+    targets = []
+    seen_indices: set[int] = set()
+    for cutoff in snaps:
+        idx = np.flatnonzero((ts <= cutoff) & (ends > cutoff))
+        if seen_indices:
+            idx = np.array([i for i in idx if i not in seen_indices], dtype=np.int64)
+        if len(idx) == 0:
+            continue
+        seen_indices.update(idx.tolist())
+        active = trips.iloc[idx]
+        part = active[COLUMNS].copy().reset_index(drop=True)
+        prefix_lengths = ((cutoff - part["TIMESTAMP"]) // 15 + 1).to_numpy()
+        part["POLYLINE"] = [points[:length] for points, length in zip(part["POLYLINE"], prefix_lengths, strict=True)]
+        vals.append(part)
+        targets.append(active[TARGET].to_numpy())
+
+    if train.empty or not vals:
+        raise ValueError(f"Purged window [{purge_start}, {purge_end}] requires both training and active trips")
+    val = pd.concat(vals, ignore_index=True)
+    leaked = set(val["TRIP_ID"]).intersection(train["TRIP_ID"])
+    if leaked:
+        raise ValueError(f"Leakage detected: {len(leaked)} validation trips appeared in purged training set")
+    return (purge_start, purge_end), train, val, np.concatenate(targets)
+
+
 def _official_schedules(test_path: Path) -> list[tuple[int, int, int, int]]:
     schedules = [(index, hour, 0, 0) for index, hour in enumerate(SNAPSHOT_HOURS)]
     if test_path.exists():
@@ -131,72 +187,80 @@ def _week_snapshots(monday_local: pd.Timestamp,
     return train_cutoff, snaps
 
 
-def historical_fold_snapshots(trips: pd.DataFrame, test_path: Path,
-                              *, num_folds: int = 5) -> tuple[list[tuple[int, list[int]]], tuple[int, list[int]]]:
-    """Return 5 chronological weekly folds (each matching all 5 official snapshot regimes)
-    plus an earlier disjoint dev week 8 weeks before fold 0."""
+def purged_seasonal_fold_snapshots(
+    test_path: Path,
+) -> tuple[list[tuple[str, list[int]]], list[int]]:
+    """Return 5 multi-season 3-week validation snapshot blocks and a disjoint April dev block."""
     schedules = _official_schedules(test_path)
-    dates = pd.to_datetime(trips["TIMESTAMP"], unit="s", utc=True).dt.tz_convert(TIMEZONE)
-    last_complete_day = dates.max().normalize() - pd.DateOffset(days=7)
-    last_monday = last_complete_day - pd.DateOffset(days=last_complete_day.weekday())
-    folds = []
-    for index in range(num_folds):
-        monday = last_monday - pd.DateOffset(weeks=num_folds - 1 - index)
-        folds.append(_week_snapshots(monday, schedules))
-    dev_monday = last_monday - pd.DateOffset(weeks=num_folds - 1 + 8)
-    dev_fold = _week_snapshots(dev_monday, schedules)
-    return folds, dev_fold
+    folds: list[tuple[str, list[int]]] = []
+    for name, mondays in SEASONAL_FOLD_BLOCKS:
+        snaps: list[int] = []
+        for monday in mondays:
+            _, week_snaps = _week_snapshots(pd.Timestamp(monday), schedules)
+            snaps.extend(week_snaps)
+        folds.append((name, sorted(set(snaps))))
+    dev_snaps: list[int] = []
+    for monday in DEV_BLOCK_MONDAYS:
+        _, week_snaps = _week_snapshots(pd.Timestamp(monday), schedules)
+        dev_snaps.extend(week_snaps)
+    return folds, sorted(set(dev_snaps))
 
 
-def historical_cutoffs(trips: pd.DataFrame, test_path: Path) -> list[int]:
-    folds, _ = historical_fold_snapshots(trips, test_path)
-    return [cutoff for cutoff, _ in folds]
+def _load_or_build_trips(raw_dir: Path, prepared_dir: Path, *, reuse_train_pkl: bool) -> tuple[pd.DataFrame, bool]:
+    existing = prepared_dir / "train.pkl"
+    if reuse_train_pkl and existing.is_file():
+        trips = pd.read_pickle(existing)
+        required = set(COLUMNS) | {TARGET}
+        missing = required - set(trips.columns)
+        if missing or trips.empty or trips["MISSING_DATA"].any():
+            raise ValueError(f"Existing {existing} failed integrity check (missing={sorted(missing)})")
+        return trips, True
+    return complete_trips(read_trips(raw_dir / "train.csv")), False
 
 
-def prepare(raw_dir: Path, prepared_dir: Path, sample_dir: Path, private_dir: Path,
-            synthetic: bool = False) -> None:
-    if synthetic:
-        trips, cutoffs = synthetic_trips()
-        trips = complete_trips(trips)
-        fold_specs = [(cutoff, [cutoff]) for cutoff in cutoffs[:5]]
-        dev_cutoff = cutoffs[0] - 2 * DAY
-        dev_spec = (dev_cutoff, [dev_cutoff])
-        holdout_cutoff = cutoffs[-1]
-    else:
-        trips = complete_trips(read_trips(raw_dir / "train.csv"))
-        fold_specs, dev_spec = historical_fold_snapshots(trips, raw_dir / "test.csv")
-        holdout_cutoff = None
-
-    fold_cutoffs = [cutoff for cutoff, _ in fold_specs]
-    if len(fold_cutoffs) != 5 or any(left >= right for left, right in zip(fold_cutoffs, fold_cutoffs[1:])):
-        raise ValueError("Expected five distinct chronological validation folds")
+def prepare(
+    raw_dir: Path,
+    prepared_dir: Path,
+    sample_dir: Path,
+    private_dir: Path,
+    synthetic: bool = False,
+    *,
+    reuse_train_pkl: bool = False,
+) -> None:
     if private_dir.resolve().is_relative_to(prepared_dir.resolve()) or private_dir.resolve().is_relative_to(sample_dir.resolve()):
         raise ValueError("The private directory must be outside prepared and sample directories")
 
     prepared_dir.mkdir(parents=True, exist_ok=True)
     sample_dir.mkdir(parents=True, exist_ok=True)
-    if synthetic and holdout_cutoff is not None:
-        trips, holdout, private_targets = snapshot(trips, holdout_cutoff)
-
-    trips.to_pickle(prepared_dir / "train.pkl")
-    for fold, (train_cutoff, snap_cutoffs) in enumerate(fold_specs):
-        train, val, targets = multi_snapshot(trips, train_cutoff, snap_cutoffs)
-        if fold == 0:
-            train.sample(n=min(96, len(train)), random_state=0).to_pickle(sample_dir / "train.pkl")
-            val.head(16).to_pickle(sample_dir / "val.pkl")
-        val.to_pickle(prepared_dir / f"val_{fold}.pkl")
-        np.save(prepared_dir / f"targets_{fold}.npy", targets, allow_pickle=False)
-
-    # Build an internal sandbox dev slice strictly earlier than Fold 0 (zero validation overlap).
-    dev_train_cutoff, dev_snaps = dev_spec
-    dev_train_full, dev_val, dev_targets = multi_snapshot(trips, dev_train_cutoff, dev_snaps)
-    max_dev_rows = SYNTHETIC_DEV_TRAIN_ROWS if synthetic else DEV_TRAIN_ROWS
-    dev_train = dev_train_full.sample(n=min(max_dev_rows, len(dev_train_full)), random_state=7).reset_index(drop=True)
-    dev_train.to_pickle(sample_dir / "dev_train.pkl")
-    dev_val.to_pickle(sample_dir / "dev_val.pkl")
-    np.save(sample_dir / "dev_targets.npy", dev_targets, allow_pickle=False)
 
     if synthetic:
+        trips, cutoffs = synthetic_trips()
+        trips = complete_trips(trips)
+        fold_specs = [(cutoff, [cutoff]) for cutoff in cutoffs[:5]]
+        dev_cutoff = cutoffs[0] - 2 * DAY
+        holdout_cutoff = cutoffs[-1]
+        fold_cutoffs = [cutoff for cutoff, _ in fold_specs]
+        if len(fold_cutoffs) != 5 or any(left >= right for left, right in zip(fold_cutoffs, fold_cutoffs[1:])):
+            raise ValueError("Expected five distinct chronological validation folds")
+
+        trips, holdout, private_targets = snapshot(trips, holdout_cutoff)
+        trips.to_pickle(prepared_dir / "train.pkl")
+        for fold, (train_cutoff, snap_cutoffs) in enumerate(fold_specs):
+            train, val, targets = multi_snapshot(trips, train_cutoff, snap_cutoffs)
+            if fold == 0:
+                train.sample(n=min(96, len(train)), random_state=0).to_pickle(sample_dir / "train.pkl")
+                val.head(16).to_pickle(sample_dir / "val.pkl")
+            val.to_pickle(prepared_dir / f"val_{fold}.pkl")
+            np.save(prepared_dir / f"targets_{fold}.npy", targets, allow_pickle=False)
+
+        dev_train_full, dev_val, dev_targets = multi_snapshot(trips, dev_cutoff, [dev_cutoff])
+        dev_train = dev_train_full.sample(
+            n=min(SYNTHETIC_DEV_TRAIN_ROWS, len(dev_train_full)), random_state=7,
+        ).reset_index(drop=True)
+        dev_train.to_pickle(sample_dir / "dev_train.pkl")
+        dev_val.to_pickle(sample_dir / "dev_val.pkl")
+        np.save(sample_dir / "dev_targets.npy", dev_targets, allow_pickle=False)
+
         private_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         private_dir.chmod(0o700)
         holdout.to_pickle(private_dir / "test.pkl")
@@ -204,11 +268,74 @@ def prepare(raw_dir: Path, prepared_dir: Path, sample_dir: Path, private_dir: Pa
         for name in ("test.pkl", "targets.npy"):
             (private_dir / name).chmod(0o600)
 
+        metadata = {
+            "synthetic": True,
+            "scheme": "chronological_5fold",
+            "cutoffs": fold_cutoffs,
+            "fold_snapshots": [snaps for _, snaps in fold_specs],
+            "dev_cutoff": dev_cutoff,
+        }
+        (prepared_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
+        return
+
+    trips, reused = _load_or_build_trips(raw_dir, prepared_dir, reuse_train_pkl=reuse_train_pkl)
+    if not reused:
+        trips.to_pickle(prepared_dir / "train.pkl")
+
+    fold_blocks, dev_snaps = purged_seasonal_fold_snapshots(raw_dir / "test.csv")
+    purge_windows: list[list[int]] = []
+    fold_names: list[str] = []
+    fold_snapshots: list[list[int]] = []
+    all_val_ids: set[str] = set()
+
+    for fold, (name, snap_cutoffs) in enumerate(fold_blocks):
+        (p_start, p_end), train, val, targets = purged_multi_snapshot(
+            trips, snap_cutoffs, embargo_days=EMBARGO_DAYS,
+        )
+        overlap = all_val_ids.intersection(val["TRIP_ID"])
+        if overlap:
+            raise ValueError(f"Cross-fold validation overlap in {name}: {len(overlap)} trips")
+        all_val_ids.update(val["TRIP_ID"])
+
+        if fold == 0:
+            train.sample(n=min(96, len(train)), random_state=0).to_pickle(sample_dir / "train.pkl")
+            val.head(16).to_pickle(sample_dir / "val.pkl")
+        val.to_pickle(prepared_dir / f"val_{fold}.pkl")
+        np.save(prepared_dir / f"targets_{fold}.npy", targets, allow_pickle=False)
+
+        purge_windows.append([p_start, p_end])
+        fold_names.append(name)
+        fold_snapshots.append(snap_cutoffs)
+
+    fold_cutoffs = [window[0] for window in purge_windows]
+    if len(fold_cutoffs) != 5 or any(left >= right for left, right in zip(fold_cutoffs, fold_cutoffs[1:])):
+        raise ValueError("Expected five distinct chronological validation folds")
+
+    # Build an isolated April dev slice strictly disjoint from all 5 validation folds.
+    (dev_start, dev_end), dev_train_full, dev_val, dev_targets = purged_multi_snapshot(
+        trips, dev_snaps, embargo_days=EMBARGO_DAYS,
+    )
+    dev_overlap = all_val_ids.intersection(dev_val["TRIP_ID"])
+    if dev_overlap:
+        raise ValueError(f"Dev slice overlaps CV validation folds: {len(dev_overlap)} trips")
+    dev_train = dev_train_full.sample(
+        n=min(DEV_TRAIN_ROWS, len(dev_train_full)), random_state=7,
+    ).reset_index(drop=True)
+    dev_train.to_pickle(sample_dir / "dev_train.pkl")
+    dev_val.to_pickle(sample_dir / "dev_val.pkl")
+    np.save(sample_dir / "dev_targets.npy", dev_targets, allow_pickle=False)
+
     metadata = {
-        "synthetic": synthetic,
+        "synthetic": False,
+        "scheme": "purged_seasonal_5fold",
+        "embargo_days": EMBARGO_DAYS,
+        "fold_names": fold_names,
         "cutoffs": fold_cutoffs,
-        "fold_snapshots": [snaps for _, snaps in fold_specs],
-        "dev_cutoff": dev_train_cutoff,
+        "fold_purge_windows": purge_windows,
+        "fold_snapshots": fold_snapshots,
+        "dev_cutoff": dev_start,
+        "dev_purge_window": [dev_start, dev_end],
+        "dev_snapshots": dev_snaps,
     }
     (prepared_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
 
@@ -216,12 +343,17 @@ def prepare(raw_dir: Path, prepared_dir: Path, sample_dir: Path, private_dir: Pa
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--reuse-train-pkl", action="store_true",
+                        help="Reuse existing prepared_dir/train.pkl instead of re-parsing raw train.csv")
     parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     parser.add_argument("--prepared-dir", type=Path, default=Path("data/prepared"))
     parser.add_argument("--sample-dir", type=Path, default=Path("data/sample"))
     parser.add_argument("--private-dir", type=Path, default=Path("private_test"))
     args = parser.parse_args()
-    prepare(args.raw_dir, args.prepared_dir, args.sample_dir, args.private_dir, args.synthetic)
+    prepare(
+        args.raw_dir, args.prepared_dir, args.sample_dir, args.private_dir,
+        args.synthetic, reuse_train_pkl=args.reuse_train_pkl,
+    )
 
 
 if __name__ == "__main__":

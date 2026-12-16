@@ -18,7 +18,16 @@ from tasks.pkdd15_taxi.evaluate import (
     generate_eda,
 )
 from tasks.pkdd15_taxi.final_test import final_test, final_test_ensemble
-from tasks.pkdd15_taxi.prepare_data import prepare
+from tasks.pkdd15_taxi.prepare_data import (
+    DAY,
+    EMBARGO_DAYS,
+    TARGET,
+    complete_trips,
+    prepare,
+    purged_multi_snapshot,
+    purged_seasonal_fold_snapshots,
+    synthetic_trips,
+)
 
 
 @pytest.fixture(scope="module")
@@ -110,3 +119,52 @@ def test_taxi_check_solution_normal_and_no_feedback(taxi_env: dict[str, Path], t
     assert proc_nf.returncode == 0, proc_nf.stderr
     assert "OK feedback_disabled:" in proc_nf.stdout
     assert "OK dev_slice:" not in proc_nf.stdout
+
+
+def test_taxi_purged_seasonal_splits_and_validation_data(tmp_path: Path):
+    # Verify official seasonal schedule produces 5 seasonal folds x 15 snapshots + 10 disjoint dev snapshots.
+    folds, dev_snaps = purged_seasonal_fold_snapshots(tmp_path / "missing_test.csv")
+    assert len(folds) == 5
+    assert all(len(snaps) == 15 for _, snaps in folds)
+    assert len(dev_snaps) == 10
+    all_fold_snaps = [s for _, snaps in folds for s in snaps]
+    assert set(dev_snaps).isdisjoint(all_fold_snaps)
+    # Dev block must sit outside every fold's +/- 14-day embargo window.
+    for _, snaps in folds:
+        lo = min(snaps) - EMBARGO_DAYS * DAY
+        hi = max(snaps) + EMBARGO_DAYS * DAY
+        assert all(s < lo or s > hi for s in dev_snaps)
+
+    # Verify purged_multi_snapshot and ValidationData exclude [lo, hi] while keeping both sides.
+    raw_trips, cutoffs = synthetic_trips(days=14, seed=42)
+    trips = complete_trips(raw_trips)
+    mid_snap = cutoffs[0] - 2 * DAY
+    (p_start, p_end), train_df, val_df, targets = purged_multi_snapshot(trips, [mid_snap], embargo_days=2)
+    assert len(val_df) == len(targets) > 0
+    ts = train_df["TIMESTAMP"].to_numpy()
+    ends = ts + train_df[TARGET].to_numpy()
+    assert np.all((ends < p_start) | (ts > p_end))
+    assert np.any(ends < p_start) and np.any(ts > p_end)
+    assert set(val_df["TRIP_ID"]).isdisjoint(train_df["TRIP_ID"])
+
+    prep = tmp_path / "purged_prep"
+    prep.mkdir()
+    trips.to_pickle(prep / "train.pkl")
+    val_df.to_pickle(prep / "val_0.pkl")
+    np.save(prep / "targets_0.npy", targets, allow_pickle=False)
+    (prep / "metadata.json").write_text(json.dumps({
+        "synthetic": False,
+        "scheme": "purged_seasonal_5fold",
+        "embargo_days": 2,
+        "fold_names": ["fold0_test"],
+        "cutoffs": [p_start],
+        "fold_purge_windows": [[p_start, p_end]],
+    }))
+    vdata = ValidationData(prep)
+    try:
+        loaded_train = vdata.training(0)
+        assert len(loaded_train) == len(train_df)
+        assert set(loaded_train["TRIP_ID"]) == set(train_df["TRIP_ID"])
+        assert vdata.fold_names == ["fold0_test"]
+    finally:
+        vdata.close()

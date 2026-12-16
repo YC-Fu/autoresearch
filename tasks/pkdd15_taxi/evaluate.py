@@ -165,7 +165,19 @@ def diagnostics(val: pd.DataFrame, targets: np.ndarray, predictions: np.ndarray,
 
 class ValidationData:
     def __init__(self, directory: Path):
-        self.cutoffs = json.loads((directory / "metadata.json").read_text())["cutoffs"]
+        meta = json.loads((directory / "metadata.json").read_text())
+        self.cutoffs = meta["cutoffs"]
+        self.fold_names: list[str] = list(
+            meta.get("fold_names") or [f"fold_{index}" for index in range(len(self.cutoffs))]
+        )
+        raw_windows = meta.get("fold_purge_windows")
+        self.fold_purge_windows: list[tuple[int, int]] | None = (
+            [(int(lo), int(hi)) for lo, hi in raw_windows]
+            if raw_windows
+            else None
+        )
+        if self.fold_purge_windows is not None and len(self.fold_purge_windows) != len(self.cutoffs):
+            raise ValueError("metadata.json fold_purge_windows length must match cutoffs")
         self._train_path = directory / "train.pkl"
         self._corpus: pd.DataFrame | None = None
         self.folds = [(pd.read_pickle(directory / f"val_{index}.pkl"),
@@ -184,7 +196,12 @@ class ValidationData:
 
     def training(self, fold: int) -> pd.DataFrame:
         corpus = self.corpus
-        return corpus.loc[corpus["TIMESTAMP"] + corpus[TARGET] < self.cutoffs[fold]].reset_index(drop=True)
+        ts = corpus["TIMESTAMP"]
+        ends = ts + corpus[TARGET]
+        if self.fold_purge_windows is not None:
+            purge_start, purge_end = self.fold_purge_windows[fold]
+            return corpus.loc[(ends < purge_start) | (ts > purge_end)].reset_index(drop=True)
+        return corpus.loc[ends < self.cutoffs[fold]].reset_index(drop=True)
 
     def fold_inputs(self, fold: int) -> tuple[Path, pd.DataFrame, np.ndarray]:
         with self._cache_lock:
