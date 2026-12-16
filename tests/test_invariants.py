@@ -395,3 +395,40 @@ def test_taxi_final_test_uses_5fold_bagging(tmp_path: Path):
     assert res["bagging_folds"] == 5
     assert "primary_metric" in res
     assert (tmp_path / "ft_single" / "submission.csv").is_file()
+
+
+def test_parent_dev_reference_handles_timeout_gracefully_and_caches(tmp_path: Path):
+    from autoresearch.sampler import _parent_dev_reference
+
+    run_dir = tmp_path / "run"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    (run_dir / "scratch").mkdir(parents=True)
+    sample_dir = tmp_path / "sample"
+    sample_dir.mkdir()
+    slow_check = tmp_path / "slow_check.py"
+    slow_check.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    store = Store(run_dir / "state.db")
+    store.initialize(task="prudential_life", metric_name="QWK", direction="maximize")
+    pid = store.register_baseline(
+        {"primary_metric": 0.55, "mean_metric": 0.55, "fold_std": 0.01, "overfit_gap": 0.02},
+        0.55,
+    )
+
+    ref1 = _parent_dev_reference(
+        store, pid, sample_dir, slow_check,
+        enable_feedback=True, sandbox_threads=1, timeout_s=0.3,
+    )
+    assert ref1 is None
+    cache_file = run_dir / "scratch" / "dev_ref_cache" / f"p{pid}.json"
+    assert cache_file.is_file()
+    assert json.loads(cache_file.read_text())["skipped_reason"] == "timeout"
+
+    # Second call returns None immediately from cache without spawning slow_check again.
+    slow_check.write_text("raise AssertionError('should have hit timeout cache')\n", encoding="utf-8")
+    ref2 = _parent_dev_reference(
+        store, pid, sample_dir, slow_check,
+        enable_feedback=True, sandbox_threads=1, timeout_s=5.0,
+    )
+    assert ref2 is None

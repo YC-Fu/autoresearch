@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,7 @@ def _parent_dev_reference(
     *,
     enable_feedback: bool,
     sandbox_threads: int = 2,
+    timeout_s: float = 180.0,
 ) -> dict | None:
     """Compute and cache the parent's exact same-split dev_slice metric for apples-to-apples screening."""
     if not enable_feedback or check_script_path is None or not check_script_path.is_file():
@@ -70,10 +73,18 @@ def _parent_dev_reference(
     if cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and cached.get("parent_dev_metric") is not None:
-                return cached
+            if isinstance(cached, dict):
+                if cached.get("skipped_reason"):
+                    return None
+                if cached.get("parent_dev_metric") is not None:
+                    return cached
         except (OSError, json.JSONDecodeError):
             pass
+
+    def _write_cache(payload: dict) -> None:
+        tmp_cache = cache_dir / f".p{parent_id}.{time.time_ns()}.tmp"
+        tmp_cache.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_cache.replace(cache_path)
 
     with tempfile.TemporaryDirectory(prefix=f"devref-p{parent_id}-", dir=store.root / "scratch") as tmp:
         stage = Path(tmp)
@@ -83,16 +94,31 @@ def _parent_dev_reference(
         shutil.copytree(sample_dir, stage / "data_sample")
         json_out = stage / "dev_out.json"
         env = build_worker_env(sandbox_threads, gpu_mem_fraction=0.40, isolated=False)
-        proc = subprocess.run(
-            [sys.executable, str(stage / "check_solution.py"), "--code-only", "--json-out", str(json_out)],
-            cwd=stage,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if proc.returncode != 0 or not json_out.is_file():
+        cmd = [sys.executable, str(stage / "check_solution.py"), "--code-only", "--json-out", str(json_out)]
+        try:
+            with subprocess.Popen(
+                cmd,
+                cwd=stage,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ) as proc:
+                try:
+                    returncode = proc.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    emit(store.root, f"DEVREF P{parent_id} skipped: timed out after {timeout_s:g}s")
+                    _write_cache({"parent_id": parent_id, "parent_dev_metric": None, "skipped_reason": "timeout"})
+                    return None
+        except OSError as exc:
+            emit(store.root, f"DEVREF P{parent_id} skipped: {exc}")
+            return None
+        if returncode != 0 or not json_out.is_file():
             return None
         try:
             dev_info = json.loads(json_out.read_text(encoding="utf-8"))
@@ -106,9 +132,7 @@ def _parent_dev_reference(
         "dev_train_rows": dev_info.get("dev_train_rows"),
         "dev_val_rows": dev_info.get("dev_val_rows"),
     }
-    tmp_cache = cache_dir / f".p{parent_id}.{time.time_ns()}.tmp"
-    tmp_cache.write_text(json.dumps(ref, indent=2), encoding="utf-8")
-    tmp_cache.replace(cache_path)
+    _write_cache(ref)
     return ref
 
 
