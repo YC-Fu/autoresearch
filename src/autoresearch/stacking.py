@@ -9,6 +9,7 @@ from typing import TypeVar
 import numpy as np
 from sklearn.linear_model import Ridge
 
+from autoresearch.config import DEFAULT_ENSEMBLE_MAX_MEMBERS, DEFAULT_ENSEMBLE_MIN_WEIGHT
 from autoresearch.metrics import Direction, is_better, signed_improvement
 
 
@@ -181,8 +182,8 @@ def greedy_select_ridge_stacking(
     *,
     direction: Direction,
     evaluate_subset: Callable[[list[int]], tuple[StackingEval | None, T]],
-    max_members: int = 5,
-    min_weight: float = 0.05,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
     min_gain: float = 1e-4,
 ) -> tuple[list[int], StackingEval, T] | None:
     """Greedy forward subset selection for Level-2 Ridge stacking with min_weight enforcement."""

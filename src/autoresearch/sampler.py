@@ -153,7 +153,9 @@ def produce(
             if stop.is_set():
                 return
             state, job_id, assignment = store.claim_next_round(
-                search.max_evaluations, search.max_pending_jobs,
+                search.max_evaluations,
+                search.max_pending_jobs,
+                stagnation_limit=search.stagnation_limit,
             )
             if state == "exhausted":
                 return

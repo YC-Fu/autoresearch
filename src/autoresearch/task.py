@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
@@ -11,6 +10,11 @@ import numpy as np
 from scipy.optimize import minimize
 
 import tasks
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    validate_task_name,
+)
 from autoresearch.metrics import Direction, is_better
 
 
@@ -20,11 +24,6 @@ class IntegrityError(ValueError):
 
 class CandidateError(RuntimeError):
     """A candidate failed to execute or violated the task's output contract."""
-
-
-def validate_task_name(name: str) -> None:
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
-        raise ValueError(f"Invalid task name: {name!r}")
 
 
 def file_hash(path: Path) -> str:
@@ -160,8 +159,8 @@ def default_evaluate_ensemble(
     data: object,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
-    max_members: int = 5,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
 ) -> EnsembleResult:
     """Safe fallback ensemble evaluator for tasks without a custom evaluate_ensemble hook."""
     if not candidates:
@@ -255,8 +254,8 @@ def evaluate_task_ensemble(
     data: object,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
-    max_members: int = 5,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
 ) -> EnsembleResult:
     """Single authoritative ensemble/stacking evaluation entry point."""
     if task.evaluate_ensemble is not None:

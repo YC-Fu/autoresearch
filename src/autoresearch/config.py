@@ -4,17 +4,30 @@ from dataclasses import dataclass, fields, replace
 from math import isfinite
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 
 import yaml
-
-from autoresearch.task import validate_task_name
 
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "configs" / "models"
 TASKS_DIR = ROOT / "configs" / "tasks"
 WSL_CUDA_LIB = "/usr/lib/wsl/lib"
+
+# Single-source defaults shared across SearchConfig, Store, Stacking, Advisor, and task hooks.
+DEFAULT_ENSEMBLE_MAX_MEMBERS = 8
+DEFAULT_ENSEMBLE_MAX_POOL = 16
+DEFAULT_ENSEMBLE_MIN_WEIGHT = 0.05
+DEFAULT_ENSEMBLE_CORR_THRESHOLD = 0.990
+DEFAULT_ENSEMBLE_MAX_PER_BRANCH = 3
+DEFAULT_STAGNATION_LIMIT = 3
+DEFAULT_HIGH_CORR_THRESHOLD = 0.975
+
+
+def validate_task_name(name: str) -> None:
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+        raise ValueError(f"Invalid task name: {name!r}")
 
 THREAD_ENV_VARS = (
     "OMP_NUM_THREADS",
@@ -176,16 +189,36 @@ class SearchConfig:
     ensemble_min_gain: float = 0.0003
     milestone_every: int | None = None
     max_active_branches: int = 4
+    ensemble_max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS
+    ensemble_max_pool: int = DEFAULT_ENSEMBLE_MAX_POOL
+    ensemble_min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT
+    ensemble_corr_threshold: float = DEFAULT_ENSEMBLE_CORR_THRESHOLD
+    stagnation_limit: int = DEFAULT_STAGNATION_LIMIT
+    high_corr_threshold: float = DEFAULT_HIGH_CORR_THRESHOLD
 
     def __post_init__(self) -> None:
+        positive_ints = {
+            "max_evaluations",
+            "num_agents",
+            "num_evaluators",
+            "soft_runtime_s",
+            "max_active_branches",
+            "ensemble_max_members",
+            "ensemble_max_pool",
+            "stagnation_limit",
+        }
+        unit_interval = {"ensemble_min_weight", "ensemble_corr_threshold", "high_corr_threshold"}
         for field in fields(self):
             value = getattr(self, field.name)
             if field.name == "milestone_every":
                 if value is not None and (type(value) is not int or value < 1):
                     raise ValueError("Invalid milestone_every: expected positive integer or None")
-            elif field.name in {"max_evaluations", "num_agents", "num_evaluators", "soft_runtime_s", "max_active_branches"}:
+            elif field.name in positive_ints:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"Invalid {field.name}: expected integer >= 1")
+            elif field.name in unit_interval:
+                if type(value) not in {int, float} or not isfinite(value) or not (0.0 <= value <= 1.0):
+                    raise ValueError(f"Invalid {field.name}: expected finite number in [0, 1]")
             elif type(value) not in {int, float} or not isfinite(value) or value < 0:
                 raise ValueError(f"Invalid {field.name}: expected finite non-negative number")
 

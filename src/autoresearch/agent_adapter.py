@@ -109,8 +109,15 @@ class PiAgentAdapter:
         hypothesis_path = sandbox / "workspace" / "hypothesis.json"
         started = time.monotonic()
         attempts = 0
-        with tempfile.TemporaryDirectory(prefix="pi-agent-") as agent_dir:
-            _write_models_cfg(Path(agent_dir), config)
+        with tempfile.TemporaryDirectory(prefix="pi-agent-") as work_dir:
+            work_root = Path(work_dir)
+            agent_dir = work_root / "agent"
+            runtime_tmp = work_root / "tmp"
+            runtime_cache = work_root / "cache"
+            agent_dir.mkdir()
+            runtime_tmp.mkdir()
+            runtime_cache.mkdir()
+            _write_models_cfg(agent_dir, config)
             cmd = [
                 "pi",
                 "-p",
@@ -118,17 +125,28 @@ class PiAgentAdapter:
                 "json",
                 "--no-session",
                 "--agent-dir",
-                agent_dir,
+                str(agent_dir),
                 "--model",
                 f"custom/{config['model_id']}",
                 "--thinking",
                 str(config["reasoning_effort"]),
                 brief,
             ]
+            merged_extra = {
+                "TMPDIR": str(runtime_tmp),
+                "TEMP": str(runtime_tmp),
+                "TMP": str(runtime_tmp),
+                "XDG_CACHE_HOME": str(runtime_cache),
+                "MPLCONFIGDIR": str(runtime_cache / "matplotlib"),
+                "TORCH_HOME": str(runtime_cache / "torch"),
+                "JOBLIB_TEMP_FOLDER": str(runtime_tmp),
+            }
+            if extra_env:
+                merged_extra.update(extra_env)
             env = build_worker_env(
                 sandbox_threads,
                 gpu_mem_fraction=0.40,
-                extra=extra_env,
+                extra=merged_extra,
                 isolated=False,
             )
             stdout, stderr = "", ""

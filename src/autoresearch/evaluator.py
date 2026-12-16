@@ -58,7 +58,10 @@ def evaluate_ensemble_gain(
     if cand_proba_path.is_file():
         cand_entry["oof_proba"] = np.load(cand_proba_path, allow_pickle=False).astype(np.float64, copy=False)
 
-    pool = store.archive_ensemble_pool()
+    pool = store.archive_ensemble_pool(
+        max_pool=search.ensemble_max_pool,
+        corr_threshold=search.ensemble_corr_threshold,
+    )
     before_cands = []
     for row in pool:
         if not row["oof_path"]:
@@ -80,12 +83,24 @@ def evaluate_ensemble_gain(
         return None
     after_cands = [*before_cands, cand_entry]
     try:
-        before_ens = evaluate_task_ensemble(task, data, before_cands)
-        after_ens = evaluate_task_ensemble(task, data, after_cands)
+        before_ens = evaluate_task_ensemble(
+            task,
+            data,
+            before_cands,
+            min_weight=search.ensemble_min_weight,
+            max_members=search.ensemble_max_members,
+        )
+        after_ens = evaluate_task_ensemble(
+            task,
+            data,
+            after_cands,
+            min_weight=search.ensemble_min_weight,
+            max_members=search.ensemble_max_members,
+        )
     except Exception:
         return None
     gain = signed_improvement(after_ens.ensemble_metric, before_ens.ensemble_metric, direction)
-    if gain >= search.ensemble_min_gain and after_ens.weights.get(-1, 0.0) >= 0.05:
+    if gain >= search.ensemble_min_gain and after_ens.weights.get(-1, 0.0) >= search.ensemble_min_weight:
         return float(gain)
     return None
 

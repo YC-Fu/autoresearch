@@ -8,6 +8,12 @@ import sqlite3
 
 import numpy as np
 
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_CORR_THRESHOLD,
+    DEFAULT_ENSEMBLE_MAX_PER_BRANCH,
+    DEFAULT_ENSEMBLE_MAX_POOL,
+    DEFAULT_STAGNATION_LIMIT,
+)
 from autoresearch.metrics import Direction
 
 
@@ -371,7 +377,13 @@ class Store:
             champions.append(row)
         return champions
 
-    def archive_ensemble_pool(self, *, max_pool: int = 10, corr_threshold: float = 0.990) -> list[sqlite3.Row]:
+    def archive_ensemble_pool(
+        self,
+        *,
+        max_pool: int = DEFAULT_ENSEMBLE_MAX_POOL,
+        corr_threshold: float = DEFAULT_ENSEMBLE_CORR_THRESHOLD,
+        max_per_branch: int = DEFAULT_ENSEMBLE_MAX_PER_BRANCH,
+    ) -> list[sqlite3.Row]:
         """Collect a diversity-pruned archive pool for OOF ensembling / Level-2 Stacking."""
         with self.connection() as conn:
             order = Direction(campaign_metadata(conn)["direction"]).sql_order
@@ -427,7 +439,7 @@ class Store:
             if pid in selected_ids:
                 continue
             branch = str(row["branch"] or f"p{pid}")
-            if branch_counts.get(branch, 0) >= 3:
+            if branch_counts.get(branch, 0) >= max_per_branch:
                 continue
             oof = get_oof(row)
             if oof is None:
@@ -448,13 +460,18 @@ class Store:
         return selected
 
     def claim_next_round(
-        self, total_budget: int, pending_limit: int,
+        self,
+        total_budget: int,
+        pending_limit: int,
+        *,
+        stagnation_limit: int = DEFAULT_STAGNATION_LIMIT,
     ) -> tuple[str, int | None, dict | None]:
         """Atomically select an active branch and reserve a job slot without per-round LLM dispatch.
 
         Selection priority among active branches not currently in-flight:
-        1. Branches with a pending milestone one-shot directive (confluence / synthesize / backtrack).
-        2. Branches with fewer total jobs (weighted by priority) so heterogeneous tracks advance evenly.
+        1. Branches with a pending milestone one-shot directive (confluence / synthesize / backtrack / pivot).
+        2. Non-stagnant branches ahead of stagnant branches (stagnation >= stagnation_limit).
+        3. Branches with fewer effective jobs (evals plus stagnation penalty, weighted by priority).
         If all active branches are currently in-flight and slots remain, allows a second job only when
         active_branches < pending_limit and no idle branch exists.
         """
@@ -496,9 +513,13 @@ class Store:
                 has_directive = 0 if (row["next_directive"] or row["next_action"] or row["next_parent_id"] is not None) else 1
                 evals = total_counts.get(name, 0)
                 priority = max(1, int(row["priority"] or 1))
-                # Weighted workload: higher priority branches get proportionally more turns.
-                weighted_evals = evals / float(priority)
-                return (in_flight, has_directive, weighted_evals, evals, -priority, name)
+                stagnation = max(0, int(row["stagnation"] or 0))
+                stagnant_tier = 1 if (has_directive == 1 and stagnation >= max(1, int(stagnation_limit))) else 0
+                effective_evals = evals + max(0, stagnation - 1)
+                # Weighted workload: higher priority branches get proportionally more turns,
+                # while stagnant branches without directives yield to productive tracks.
+                weighted_evals = effective_evals / float(priority)
+                return (in_flight, has_directive, stagnant_tier, weighted_evals, evals, -priority, name)
 
             chosen = min(active, key=sort_key)
             branch_name = str(chosen["name"])

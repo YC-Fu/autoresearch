@@ -10,8 +10,16 @@ from threading import Lock
 import numpy as np
 
 from autoresearch.agent_adapter import AgentAdapter, ProviderQuotaError
-from autoresearch.config import AblationConfig, Config, SearchConfig
-from autoresearch.db import Store
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_CORR_THRESHOLD,
+    DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    DEFAULT_ENSEMBLE_MAX_POOL,
+    DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    AblationConfig,
+    Config,
+    SearchConfig,
+)
+from autoresearch.db import Store, event
 from autoresearch.log import emit
 from autoresearch.metrics import Direction, signed_improvement
 from autoresearch.task import EnsembleResult, Task, evaluate_task_ensemble
@@ -22,12 +30,12 @@ ADVISOR_SYSTEM_PROMPT = """You are the low-frequency Milestone Research Advisor 
 Each Research Agent is a capable ML engineer with its own branch experiment ledger (Validated Wins & Dead Ends), Fold-0 fast screening, multi-core CPU threads, and GPU access. You do NOT micromanage individual rounds. Instead, you intervene only at strategic milestones (opening, periodic portfolio reviews, and final feature confluence).
 
 Your responsibilities:
-1. Opening (`opening`): Read `program.md`, `eda_report.md`, and baseline P1 diagnostics. Define up to `max_active_branches` (prefer utilizing `max_active_branches` when budget >= 20) genuinely heterogeneous model-family branches (e.g., LightGBM, XGBoost, CatBoost, PyTorch neural tabular/sequence network) with strong, task-matched formulations/objectives. For ordinal or multi-class tasks where the evaluation contract supports 2D probability outputs, prefer ordinal cumulative/conditional probability or multi-class probability formulations across both tree and neural tracks (avoid assigning plain 1D MSE/Huber regression to high-potential tree families when probabilistic/ordinal formulations strictly dominate). Never spawn multiple branches of the same model family.
+1. Opening (`opening`): Read `program.md`, `eda_report.md`, and baseline P1 diagnostics carefully (sample size, feature types, spatial/temporal/sequential structure, missingness, target distribution, and evaluation contract). Define up to `max_active_branches` (prefer utilizing `max_active_branches` when budget >= 20) genuinely complementary modeling paradigms matched to the data structure, drawing freely across the full modeling spectrum (gradient-boosted trees with distinct builders/objectives, neural architectures suited to tabular/sequential/spatial inputs, bagged/random/extra trees, regularized linear/spline/GAM models, kernel/neighbor/local nonparametric estimators, or custom probabilistic/structural models). Never fill the opening portfolio with near-identical variants of a single paradigm, and never spawn multiple branches of the same model family. For ordinal or multi-class tasks where the evaluation contract supports 2D probability outputs, prefer probabilistic/ordinal formulations over plain 1D regression whenever they better align with the metric.
 2. Milestone review (`milestone` / `stagnation`): Review branch ledgers (Validated Wins / Dead Ends), OOF error correlation matrix, current ensemble/stacking weights & LOO drops, and runtime efficiency.
-   - Retire persistently weak zero-contribution branches when the family is exhausted; however, if a high-potential model family lags because of a mismatched target formulation, loss function, or architecture, prefer an in-place paradigm `pivot` (`next_action: "pivot"`, resetting to baseline P1 when `next_parent_id` is omitted, updating `strategy`, and giving a concrete `next_directive`) rather than retiring the family prematurely.
-   - Use pairwise OOF error correlations (e.g., `corr > 0.985` between top branches) as an explicit diversity signal to encourage complementary loss functions, feature representations, or architectures across tracks.
+   - Branches flagged as `STAGNANT` MUST either be retired (`retire_branches`) or receive an explicit paradigm `pivot` (`next_action: "pivot"`, resetting to baseline P1 when `next_parent_id` is omitted, updating `strategy`, and giving a concrete `next_directive`). The engine enforces automatic stop-loss retirement on persistently stagnant branches that are neither retired nor pivoted.
+   - Use pairwise OOF error correlations (`HIGH_CORR` pairs) as an explicit diversity signal: NEVER assign `synthesize` feature-copying between already high-correlation tracks; instead differentiate their loss functions, feature representations, or model paradigms.
    - Update branch priorities and high-level strategic direction.
-   - Only when clearly warranted, assign a one-shot `next_action` (`pivot`, `backtrack` with historical `next_parent_id`, or `synthesize` with `next_partner_id` to graft proven features across branches).
+   - Only when clearly warranted, assign a one-shot `next_action` (`pivot`, `backtrack` with historical `next_parent_id`, or `synthesize` with `next_partner_id` to graft proven features across genuinely complementary branches).
    - Distill up to 6 concise cross-branch `global_lessons` grounded in observed CV evidence.
 3. Final feature confluence (`confluence`): In the closing ~15% of budget, summarize the strongest validated features/encodings from the leading branches and assign one-shot `confluence` directives (with `next_partner_id` pointing to the strongest complementary feature pipeline) so each strong heterogeneous family absorbs the shared winning features and retrains.
 
@@ -48,19 +56,62 @@ def _sanitize_slug(raw: str | None, fallback: str) -> str:
     return slug[:32]
 
 
+_EXACT_FAMILY_MAP: dict[str, str] = {
+    "lgb": "lightgbm",
+    "lgbm": "lightgbm",
+    "lightgbm": "lightgbm",
+    "xgb": "xgboost",
+    "xgboost": "xgboost",
+    "cb": "catboost",
+    "catboost": "catboost",
+    "torch": "pytorch",
+    "pytorch": "pytorch",
+    "mlp": "pytorch",
+    "resnet": "pytorch",
+    "tabnet": "pytorch",
+    "neural": "pytorch",
+    "neuralnet": "pytorch",
+    "nn": "pytorch",
+    "linear": "linear",
+    "ridge": "linear",
+    "lasso": "linear",
+    "elasticnet": "linear",
+    "logreg": "linear",
+    "logistic": "linear",
+    "logisticregression": "linear",
+    "rf": "trees",
+    "randomforest": "trees",
+    "et": "trees",
+    "extratrees": "trees",
+    "histgb": "trees",
+    "histgradientboosting": "trees",
+}
+
+_FRAMEWORK_TOKEN_MAP: dict[str, str] = {
+    "lgb": "lightgbm",
+    "lgbm": "lightgbm",
+    "lightgbm": "lightgbm",
+    "xgb": "xgboost",
+    "xgboost": "xgboost",
+    "catboost": "catboost",
+    "torch": "pytorch",
+    "pytorch": "pytorch",
+    "tabnet": "pytorch",
+}
+
+
 def _normalize_family(raw: str | None) -> str:
-    text = re.sub(r"[^a-z0-9]+", "", str(raw or "").lower())
-    for canonical, aliases in (
-        ("lightgbm", ("lgbm", "lightgbm", "lgb")),
-        ("xgboost", ("xgb", "xgboost")),
-        ("catboost", ("catboost", "cb", "cat")),
-        ("pytorch", ("torch", "pytorch", "neural", "mlp", "resnet", "tabnet", "nn")),
-        ("linear", ("ridge", "lasso", "elasticnet", "linear", "logreg")),
-        ("trees", ("extratrees", "randomforest", "histgb", "rf")),
-    ):
-        if any(alias in text for alias in aliases):
-            return canonical
-    return text[:20] or "custom"
+    """Canonicalize model-family labels via exact/token matching without substring collisions."""
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(raw or "").lower()) if tok]
+    if not tokens:
+        return "custom"
+    joined = "".join(tokens)
+    if joined in _EXACT_FAMILY_MAP:
+        return _EXACT_FAMILY_MAP[joined]
+    for tok in tokens:
+        if tok in _FRAMEWORK_TOKEN_MAP:
+            return _FRAMEWORK_TOKEN_MAP[tok]
+    return "-".join(tokens)[:24] or "custom"
 
 
 def _load_diag(store: Store, diag_path: str | None) -> dict:
@@ -101,16 +152,24 @@ def _load_oof_candidates(store: Store, rows: list) -> list[dict]:
 
 
 def evaluate_archive_ensemble(
-    store: Store, task: Task, data: object | None,
+    store: Store,
+    task: Task,
+    data: object | None,
+    *,
+    search: SearchConfig | None = None,
 ) -> tuple[EnsembleResult | None, list[dict]]:
     if data is None:
         return None, []
-    rows = store.archive_ensemble_pool()
+    max_pool = search.ensemble_max_pool if search is not None else DEFAULT_ENSEMBLE_MAX_POOL
+    corr_threshold = search.ensemble_corr_threshold if search is not None else DEFAULT_ENSEMBLE_CORR_THRESHOLD
+    min_weight = search.ensemble_min_weight if search is not None else DEFAULT_ENSEMBLE_MIN_WEIGHT
+    max_members = search.ensemble_max_members if search is not None else DEFAULT_ENSEMBLE_MAX_MEMBERS
+    rows = store.archive_ensemble_pool(max_pool=max_pool, corr_threshold=corr_threshold)
     cands = _load_oof_candidates(store, rows)
     if not cands:
         return None, []
     try:
-        ens = evaluate_task_ensemble(task, data, cands)
+        ens = evaluate_task_ensemble(task, data, cands, min_weight=min_weight, max_members=max_members)
     except Exception:
         return None, cands
     return ens, cands
@@ -269,39 +328,42 @@ def detect_advisor_trigger(store: Store, search: SearchConfig) -> str | None:
     if completed >= next_milestone_at and since_last >= milestone_cooldown:
         return "milestone"
 
-    # Trigger early only if ALL active branches are simultaneously stagnant.
+    # Trigger early when any active branch reaches the stagnation threshold after cooldown.
     min_cooldown = max(3, milestone_every // 2)
+    stagnation_limit = max(1, int(search.stagnation_limit))
     if (
         completed >= min_cooldown
         and since_last >= min_cooldown
-        and all(int(b["stagnation"] or 0) >= 3 for b in active_branches)
+        and any(int(b["stagnation"] or 0) >= stagnation_limit for b in active_branches)
     ):
         return "stagnation"
 
     return None
 
 
-def _default_opening_branches(task: Task, max_active: int) -> list[dict]:
-    if task.name == "prudential_life":
-        templates = [
-            ("lgbm-core", "lightgbm", "LightGBM gradient boosted trees with domain feature engineering and ordinal/regression objectives."),
-            ("xgb-core", "xgboost", "XGBoost depthwise/lossguide trees with regularized leaf weights and rich medical/BMI interactions."),
-            ("catboost-core", "catboost", "CatBoost oblivious trees with native categorical handling for Product_Info_2 and medical history."),
-            ("torch-tabular", "pytorch", "PyTorch GPU tabular ResNet/MLP with embeddings, missingness indicators, and ordinal cumulative probability head."),
-        ]
-    elif task.name == "pkdd15_taxi":
-        templates = [
-            ("lgbm-spatial", "lightgbm", "LightGBM on rich GPS trajectory kinematics, spatial grids, velocity profiles, and temporal features."),
-            ("xgb-trajectory", "xgboost", "XGBoost with target-encoded stand/caller priors, bearing/curvature features, and log-duration modeling."),
-            ("catboost-seq", "catboost", "CatBoost oblivious trees with high-cardinality TAXI_ID/ORIGIN_STAND statistics and snapshot-aware features."),
-            ("torch-route", "pytorch", "PyTorch GPU 1D-CNN/GRU trajectory encoder over polyline sequences fused with tabular metadata."),
-        ]
-    else:
-        templates = [
-            ("track-1", "lightgbm", "Primary gradient-boosted tree modeling track."),
-            ("track-2", "xgboost", "Alternative boosting architecture and objective track."),
-            ("track-3", "catboost", "Oblivious-tree / categorical-focused modeling track."),
-        ]
+def _default_opening_branches(max_active: int) -> list[dict]:
+    templates = [
+        (
+            "track-1",
+            "paradigm-1",
+            "Primary modeling paradigm selected from program.md and eda_report.md with strong leak-free domain features.",
+        ),
+        (
+            "track-2",
+            "paradigm-2",
+            "Complementary second modeling paradigm with distinct inductive bias, loss formulation, or data representation.",
+        ),
+        (
+            "track-3",
+            "paradigm-3",
+            "Third distinct modeling paradigm targeting residual error patterns not captured by peer tracks.",
+        ),
+        (
+            "track-4",
+            "paradigm-4",
+            "Fourth complementary modeling paradigm exploring alternative structure, feature views, or nonparametric/neural representations.",
+        ),
+    ]
     cap = max(1, min(len(templates), max_active))
     return [
         {"name": name, "family": fam, "strategy": strat, "priority": max(1, cap - i)}
@@ -332,6 +394,8 @@ def build_advisor_prompt(
     task: Task,
     data: object | None,
     trigger: str,
+    *,
+    ens: EnsembleResult | None = None,
 ) -> str:
     search = config.search
     counts = store.job_counts()
@@ -382,13 +446,15 @@ def build_advisor_prompt(
         parts.extend([
             "",
             "## Opening Milestone Task",
-            f"Design {min(3, search.max_active_branches)} to {search.max_active_branches} genuinely heterogeneous model-family branches "
-            "(for example: LightGBM, XGBoost, CatBoost, PyTorch neural network — no duplicate families). "
-            "Each branch defines a clear model family and high-level research thesis; the Research Agents will "
-            "autonomously design and iterate experiments within each branch.",
+            f"Design {min(3, search.max_active_branches)} to {search.max_active_branches} genuinely complementary "
+            "model-family branches grounded in `program.md` and `eda_report.md` (no duplicate families and no "
+            "redundant copies of a single paradigm). Select each paradigm, target formulation, and high-level "
+            "research thesis from the task's actual data structure; the Research Agents will autonomously design "
+            "and iterate experiments within each branch.",
         ])
     else:
-        ens, _ = evaluate_archive_ensemble(store, task, data)
+        if ens is None:
+            ens, _ = evaluate_archive_ensemble(store, task, data, search=search)
         with store.connection() as conn:
             prog_branches = {
                 int(r["id"]): str(r["branch"])
@@ -424,6 +490,23 @@ def build_advisor_prompt(
             if ens.pairwise_corr:
                 shown = sorted(ens.pairwise_corr, key=lambda p: -abs(float(p["corr"])))[:12]
                 parts.append("- Pairwise OOF error correlations: " + json.dumps(shown))
+                high_corr = [
+                    {
+                        "a": int(p["a"]),
+                        "a_branch": prog_branches.get(int(p["a"]), "?"),
+                        "b": int(p["b"]),
+                        "b_branch": prog_branches.get(int(p["b"]), "?"),
+                        "corr": round(float(p["corr"]), 5),
+                    }
+                    for p in shown
+                    if float(p["corr"]) >= search.high_corr_threshold
+                ]
+                if high_corr:
+                    parts.append(
+                        f"- HIGH_CORR warning (corr >= {search.high_corr_threshold:.3f}; "
+                        "do NOT assign `synthesize` between these pairs — differentiate loss/features/paradigm instead): "
+                        + json.dumps(high_corr[:8])
+                    )
 
         parts.extend(["", "## Branch Status & Experiment Ledgers"])
         for br in store.branches(active_only=False):
@@ -434,10 +517,16 @@ def build_advisor_prompt(
             best_pid = int(best["id"]) if best is not None else None
             best_metric = f"{best['primary_metric']:.5f}" if best is not None and best["primary_metric"] is not None else "n/a"
             ens_w = round(float(ens.weights.get(best_pid, 0.0)), 4) if (ens is not None and best_pid is not None) else 0.0
+            stag = int(br["stagnation"] or 0)
+            stag_flag = ""
+            if br["state"] == "active" and stag >= search.stagnation_limit + 1:
+                stag_flag = " [STAGNANT: AUTO-RETIRE IF NOT RETIRED OR PIVOTED]"
+            elif br["state"] == "active" and stag >= search.stagnation_limit:
+                stag_flag = " [STAGNANT: retire or pivot required]"
             parts.append(
                 f"### Branch `{bname}` ({br['state']}, family=`{br['family']}`, priority={br['priority']}, "
-                f"evals={evals}, stagnation={br['stagnation']}, avg_rt={avg_rt:.1f}s, "
-                f"best=P{best_pid}:{best_metric}, ens_w={ens_w})"
+                f"evals={evals}, stagnation={stag}, avg_rt={avg_rt:.1f}s, "
+                f"best=P{best_pid}:{best_metric}, ens_w={ens_w}){stag_flag}"
             )
             parts.append(f"- Strategy: {br['strategy']}")
             if ledger["validated_wins"]:
@@ -485,10 +574,10 @@ def build_advisor_prompt(
         "retire_branches": [],
         "branches": [
             {
-                "name": "lgbm-core",
-                "family": "lightgbm",
+                "name": "track-alpha",
+                "family": "model-family",
                 "priority": 3,
-                "strategy": "High-level modeling and feature thesis for this model family.",
+                "strategy": "High-level modeling and feature thesis for this paradigm.",
                 "next_action": None,
                 "next_parent_id": None,
                 "next_partner_id": None,
@@ -586,17 +675,33 @@ def apply_advisor_decision(
     *,
     trigger: str,
     advisory_id: int | None,
+    ens: EnsembleResult | None = None,
 ) -> list[str]:
-    """Validate and apply Advisor branch portfolio decisions, enforcing active branch bounds and heterogeneity."""
+    """Validate and apply Advisor branch portfolio decisions, enforcing active bounds, heterogeneity, and guardrails."""
     max_active = max(1, int(config.search.max_active_branches))
+    high_corr_threshold = float(config.search.high_corr_threshold)
+    hard_stagnation_limit = max(2, int(config.search.stagnation_limit) + 1)
     with store.connection() as conn:
         accepted_progs = {
             int(r["id"]): dict(r)
             for r in conn.execute("SELECT id, branch, oof_path FROM programs WHERE accepted=1")
         }
 
+    pair_corr: dict[tuple[int, int], float] = {}
+    if ens is not None and ens.pairwise_corr:
+        for pair in ens.pairwise_corr:
+            try:
+                a, b = int(pair["a"]), int(pair["b"])
+                pair_corr[(min(a, b), max(a, b))] = float(pair["corr"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
     existing_active = {str(r["name"]): dict(r) for r in store.branches(active_only=True)}
-    existing_all = {str(r["name"]): dict(r) for r in store.branches(active_only=False)}
+    best_prog_by_branch: dict[str, int] = {}
+    for bname in existing_active:
+        best_row = store.branch_best_program(bname)
+        if best_row is not None:
+            best_prog_by_branch[bname] = int(best_row["id"])
 
     # 1. Process retirements while protecting at least 1 active branch.
     retired_set: set[str] = set()
@@ -607,12 +712,14 @@ def apply_advisor_decision(
                 store.retire_branch(slug)
                 retired_set.add(slug)
 
-    # 2. Apply branch creates/updates with active-count convergence & family deduplication on opening.
+    # 2. Apply branch creates/updates with active-count convergence, family dedup, and high-corr guardrails.
     current_active_names = {name for name in existing_active if name not in retired_set}
     seen_families: set[str] = {
         _normalize_family(existing_active[name]["family"]) for name in current_active_names
     } if trigger != "opening" else set()
     applied_names: list[str] = []
+    pivoted_or_changed: set[str] = set()
+    guardrail_notes: list[dict[str, object]] = []
 
     for idx, item in enumerate(parsed.get("branches", []), start=1):
         slug = _sanitize_slug(item["name"], f"track-{idx}")
@@ -637,10 +744,29 @@ def apply_advisor_decision(
             if partner is None or partner["oof_path"] is None or next_partner_id == next_parent_id:
                 next_partner_id = None
         next_action = item["next_action"]
+        if next_action == "synthesize" and next_partner_id is not None:
+            eff_parent = next_parent_id if next_parent_id is not None else best_prog_by_branch.get(slug)
+            if eff_parent is not None:
+                corr = pair_corr.get((min(eff_parent, next_partner_id), max(eff_parent, next_partner_id)))
+                if corr is not None and corr >= high_corr_threshold:
+                    guardrail_notes.append({
+                        "action": "blocked_high_corr_synthesize",
+                        "branch": slug,
+                        "parent_id": eff_parent,
+                        "partner_id": next_partner_id,
+                        "corr": round(corr, 5),
+                    })
+                    next_action = None
+                    next_partner_id = None
         if next_action == "synthesize" and next_partner_id is None:
             next_action = None
         if next_action == "backtrack" and next_parent_id is None:
             next_action = None
+
+        prev_fam = _normalize_family(existing_active[slug]["family"]) if slug in existing_active else None
+        family_changed = prev_fam is not None and fam_key != prev_fam
+        if next_action == "pivot" or family_changed:
+            pivoted_or_changed.add(slug)
 
         store.upsert_branch(
             name=slug,
@@ -652,15 +778,43 @@ def apply_advisor_decision(
             next_partner_id=next_partner_id,
             next_action=next_action,
             next_directive=item["next_directive"],
-            reset_stagnation=(next_action == "pivot"),
+            reset_stagnation=(next_action == "pivot" or family_changed),
         )
         current_active_names.add(slug)
         seen_families.add(fam_key)
         applied_names.append(slug)
 
+    # 2b. Engine-enforced stagnation stop-loss: auto-retire branches at stagnation >= stagnation_limit + 1
+    #     that were neither retired nor pivoted/family-changed during milestone/stagnation reviews.
+    if trigger in {"milestone", "stagnation"} and len(current_active_names) > 1:
+        stagnant_candidates = [
+            (name, int(existing_active[name]["stagnation"] or 0), int(existing_active[name]["priority"] or 1))
+            for name in current_active_names
+            if name in existing_active
+            and name not in pivoted_or_changed
+            and int(existing_active[name]["stagnation"] or 0) >= hard_stagnation_limit
+        ]
+        stagnant_candidates.sort(key=lambda item: (-item[1], item[2], item[0]))
+        for name, stag, _ in stagnant_candidates:
+            if len(current_active_names) <= 1:
+                break
+            store.retire_branch(name)
+            current_active_names.discard(name)
+            guardrail_notes.append({
+                "action": "auto_retire_stagnant",
+                "branch": name,
+                "stagnation": stag,
+                "limit": hard_stagnation_limit,
+            })
+
+    if guardrail_notes:
+        with store.connection(write=True) as conn:
+            for note in guardrail_notes:
+                event(conn, "advisor_guardrail", {"advisory_id": advisory_id, "trigger": trigger, **note})
+
     # 3. On opening, ensure we have at least 3 heterogeneous tracks (up to max_active).
     if trigger == "opening" and len(current_active_names) < min(3, max_active):
-        for tpl in _default_opening_branches(task, max_active):
+        for tpl in _default_opening_branches(max_active):
             if len(current_active_names) >= min(3, max_active):
                 break
             fam_key = _normalize_family(tpl["family"])
@@ -679,7 +833,7 @@ def apply_advisor_decision(
 
     # Guarantee at least one active branch exists.
     if not store.branches(active_only=True):
-        fallback_list = _default_opening_branches(task, max_active)
+        fallback_list = _default_opening_branches(max_active)
         for tpl in fallback_list:
             store.upsert_branch(
                 name=tpl["name"],
@@ -688,6 +842,7 @@ def apply_advisor_decision(
                 priority=tpl["priority"],
                 state="active",
             )
+            current_active_names.add(tpl["name"])
             applied_names.append(tpl["name"])
 
     # 4. Update Global Lessons (Layer 3 memory, max 6).
@@ -748,7 +903,10 @@ def maybe_run_advisor(
 
         model = config.advisor_model
         tier = config.advisor_tier
-        prompt = build_advisor_prompt(store, config, task, data, trigger)
+        ens = None
+        if trigger != "opening":
+            ens, _ = evaluate_archive_ensemble(store, task, data, search=config.search)
+        prompt = build_advisor_prompt(store, config, task, data, trigger, ens=ens)
         seq = len(store.advisories()) + 1
         trace_dir = store.root / "advisories" / f"{seq:03d}_{trigger}"
         emit(
@@ -771,7 +929,9 @@ def maybe_run_advisor(
                 cost_usd=call_res.cost_usd,
                 simulated=call_res.simulated,
             )
-            active_names = apply_advisor_decision(store, config, task, parsed, trigger=trigger, advisory_id=adv_id)
+            active_names = apply_advisor_decision(
+                store, config, task, parsed, trigger=trigger, advisory_id=adv_id, ens=ens,
+            )
             emit(
                 store.root,
                 f"ADVISOR #{adv_id} ({trigger}) -> active={active_names} "
@@ -796,7 +956,7 @@ def maybe_run_advisor(
             )
             emit(store.root, f"ADVISOR #{adv_id} ({trigger}) failed ({exc}); applying deterministic fallback")
             if trigger == "opening":
-                defaults = _default_opening_branches(task, config.search.max_active_branches)
+                defaults = _default_opening_branches(config.search.max_active_branches)
                 apply_advisor_decision(
                     store, config, task,
                     {"assessment": "fallback", "global_lessons": [], "retire_branches": [], "branches": defaults},
@@ -811,6 +971,8 @@ def resolve_branch_ensemble_reference(
     branch: str,
     parent_id: int,
     ens: EnsembleResult | None,
+    *,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
 ) -> dict | None:
     """Return the branch's highest-ensemble-weight program if it differs from parent_id."""
     if ens is None or not ens.weights:
@@ -825,7 +987,7 @@ def resolve_branch_ensemble_reference(
     for row in rows:
         pid = int(row["id"])
         w = float(ens.weights.get(pid, 0.0))
-        if w >= 0.05 and w > best_weight:
+        if w >= min_weight and w > best_weight:
             best_weight = w
             best_row = row
     if best_row is None or int(best_row["id"]) == parent_id:
@@ -873,9 +1035,11 @@ def build_round_brief(
     ens_ref: dict | None = None
     ens_ref_path: Path | None = None
     if ablation.enable_feedback:
-        ens, _ = evaluate_archive_ensemble(store, task, data)
+        ens, _ = evaluate_archive_ensemble(store, task, data, search=config.search)
         if ens is not None:
-            ens_ref = resolve_branch_ensemble_reference(store, branch, parent_id, ens)
+            ens_ref = resolve_branch_ensemble_reference(
+                store, branch, parent_id, ens, min_weight=config.search.ensemble_min_weight,
+            )
             if ens_ref is not None:
                 cand_path = store.root / ens_ref["solution_path"]
                 if cand_path.is_file():

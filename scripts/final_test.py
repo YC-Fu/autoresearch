@@ -9,7 +9,13 @@ import inspect
 import json
 from pathlib import Path
 
-from autoresearch.config import default_evaluator_threads
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_CORR_THRESHOLD,
+    DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    DEFAULT_ENSEMBLE_MAX_POOL,
+    DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    default_evaluator_threads,
+)
 from autoresearch.db import Store
 from autoresearch.manifest import input_hashes, read_manifest
 from autoresearch.task import load_task
@@ -64,7 +70,12 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
         if ensemble:
             if task.final_test_ensemble is None:
                 raise ValueError(f"Task {task.name!r} does not implement final_test_ensemble")
-            pool = store.archive_ensemble_pool()
+            search_cfg = config.get("search", {})
+            max_pool = int(search_cfg.get("ensemble_max_pool", DEFAULT_ENSEMBLE_MAX_POOL))
+            corr_threshold = float(search_cfg.get("ensemble_corr_threshold", DEFAULT_ENSEMBLE_CORR_THRESHOLD))
+            max_members = int(search_cfg.get("ensemble_max_members", DEFAULT_ENSEMBLE_MAX_MEMBERS))
+            min_weight = float(search_cfg.get("ensemble_min_weight", DEFAULT_ENSEMBLE_MIN_WEIGHT))
+            pool = store.archive_ensemble_pool(max_pool=max_pool, corr_threshold=corr_threshold)
             candidates = [
                 {
                     "program_id": int(row["id"]),
@@ -76,9 +87,14 @@ def final_test(run: Path, raw_dir: Path | None, private_dir: Path, *, ensemble: 
                 }
                 for row in pool
             ]
+            sig_params = inspect.signature(task.final_test_ensemble).parameters
             extra_kwargs = {}
-            if "num_threads" in inspect.signature(task.final_test_ensemble).parameters:
+            if "num_threads" in sig_params:
                 extra_kwargs["num_threads"] = num_threads
+            if "max_members" in sig_params:
+                extra_kwargs["max_members"] = max_members
+            if "min_weight" in sig_params:
+                extra_kwargs["min_weight"] = min_weight
             result = task.final_test_ensemble(
                 candidates, prepared, output,
                 raw_dir=resolved_raw_dir, private_dir=private_dir, timeout_s=execution["timeout_s"],

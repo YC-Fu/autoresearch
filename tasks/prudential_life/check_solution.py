@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -51,12 +53,24 @@ def _alarm(_signum, _frame) -> None:
     raise CheckTimeout("check exceeded timeout")
 
 
+@contextmanager
+def _isolated_cwd():
+    orig_cwd = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="check-cwd-") as work_dir:
+        os.chdir(work_dir)
+        try:
+            yield Path(work_dir)
+        finally:
+            os.chdir(orig_cwd)
+
+
 def _run_timed(timeout_s: int, fn, *args):
     signal.signal(signal.SIGALRM, _alarm)
     signal.setitimer(signal.ITIMER_REAL, timeout_s)
     started = time.monotonic()
     try:
-        result = fn(*args)
+        with _isolated_cwd():
+            result = fn(*args)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     return result, time.monotonic() - started

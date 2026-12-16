@@ -80,7 +80,7 @@ def _infer_target_column(df: pd.DataFrame, data: Any) -> str | None:
         diff = [col for col in df.columns if col not in val_cols]
         if len(diff) == 1:
             return diff[0]
-    for candidate in ("Response", "TRAVEL_TIME", "target", "label", "y"):
+    for candidate in ("target", "label", "y"):
         if candidate in df.columns:
             return candidate
     return None
@@ -100,7 +100,7 @@ def _top_correlations(df: pd.DataFrame, target_col: str, *, limit: int = 15) -> 
 
     results: list[tuple[str, float]] = []
     for col in sub.columns:
-        if col == target_col or col.lower() in {"id", "trip_id"}:
+        if col == target_col or col.lower() == "id":
             continue
         series = sub[col]
         if not pd.api.types.is_numeric_dtype(series):

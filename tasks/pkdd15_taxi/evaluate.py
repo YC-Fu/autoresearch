@@ -19,7 +19,11 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
-from autoresearch.config import build_worker_env
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    build_worker_env,
+)
 from autoresearch.metrics import Direction
 from autoresearch.stacking import (
     DEFAULT_RIDGE_ALPHAS,
@@ -281,8 +285,8 @@ def _select_log_ridge_stacking(
     keep_idx: list[int],
     best_single_idx: int,
     *,
-    max_members: int = 5,
-    min_weight: float = 0.05,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
     min_gain: float = 1e-4,
 ):
     """Greedy forward subset selection for nested-CV log-space Level-2 Ridge stacking."""
@@ -318,8 +322,8 @@ def _evaluate_log_convex_ensemble(
     fold_sizes: list[int] | None,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
-    max_members: int = 5,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
 ) -> EnsembleResult:
     if not candidates:
         raise ValueError("Ensemble evaluation requires at least one candidate")
@@ -469,8 +473,8 @@ def evaluate_ensemble(
     data: ValidationData,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
-    max_members: int = 5,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
 ) -> EnsembleResult:
     fold_sizes = [len(targets) for _, targets in data.folds]
     return _evaluate_log_convex_ensemble(

@@ -98,33 +98,51 @@ def create_sandbox(
     return frozen
 
 
+def _has_symlink_component(root: Path, target: Path) -> bool:
+    rel = target.relative_to(root)
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def capture_sandbox(path: Path, parent: Path, frozen: dict[str, str], output: Path) -> dict:
-    allowed_dirs = {"data_sample", "workspace"}
-    allowed_dirs.update(
-        parent_dir.as_posix()
-        for name in frozen
-        for parent_dir in Path(name).parents
-        if parent_dir != Path(".")
-    )
-    allowed_files = frozen.keys() | {"workspace/solution.py", "workspace/hypothesis.json"}
-    found = set()
-    for entry in path.rglob("*"):
-        name = entry.relative_to(path).as_posix()
-        if "__pycache__" in entry.parts or entry.suffix == ".pyc":
-            continue
-        if entry.is_symlink() or not (
-            (entry.is_dir() and name in allowed_dirs)
-            or (entry.is_file() and name in allowed_files)
-        ):
-            raise ValueError(f"Sandbox file is outside the allowlist: {name}")
-        found.add(name)
-    if found != allowed_dirs | allowed_files:
-        raise ValueError(f"Missing sandbox files: {sorted((allowed_dirs | allowed_files) - found)}")
-    for name, checksum in frozen.items():
-        if file_hash(path / name) != checksum:
+    """Validate frozen read-only inputs and workspace deliverables, ignoring runtime scratch/caches."""
+    for name, checksum in sorted(frozen.items()):
+        entry = path / name
+        if not entry.exists():
+            raise ValueError(f"Missing frozen sandbox file: {name}")
+        if _has_symlink_component(path, entry) or not entry.is_file():
+            raise ValueError(f"Frozen sandbox path is invalid or symlinked: {name}")
+        if file_hash(entry) != checksum:
             raise ValueError(f"Sandbox read-only input was changed: {name}")
-    solution = path / "workspace" / "solution.py"
-    raw_hypothesis = json.loads((path / "workspace" / "hypothesis.json").read_text(encoding="utf-8"))
+
+    workspace = path / "workspace"
+    if not workspace.exists() or workspace.is_symlink() or not workspace.is_dir():
+        raise ValueError("Missing or invalid sandbox workspace directory")
+
+    for entry in sorted(workspace.rglob("*")):
+        rel = entry.relative_to(path)
+        if "__pycache__" in rel.parts or entry.suffix == ".pyc":
+            continue
+        if entry.is_symlink():
+            raise ValueError(f"Symbolic link is not allowed in workspace: {rel.as_posix()}")
+        if entry.is_file() and entry.suffix == ".py" and rel.as_posix() != "workspace/solution.py":
+            raise ValueError(
+                f"Unexpected Python module in workspace (all candidate code must live in workspace/solution.py): "
+                f"{rel.as_posix()}"
+            )
+
+    solution = workspace / "solution.py"
+    hypothesis_path = workspace / "hypothesis.json"
+    for required in (solution, hypothesis_path):
+        rel_name = required.relative_to(path).as_posix()
+        if not required.exists() or required.is_symlink() or not required.is_file():
+            raise ValueError(f"Missing sandbox deliverable: {rel_name}")
+
+    raw_hypothesis = json.loads(hypothesis_path.read_text(encoding="utf-8"))
     hypothesis = validate_hypothesis(raw_hypothesis)
     diff = difflib.unified_diff(
         parent.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True),

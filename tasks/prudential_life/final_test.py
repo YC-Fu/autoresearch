@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from autoresearch.config import DEFAULT_ENSEMBLE_MAX_MEMBERS, DEFAULT_ENSEMBLE_MIN_WEIGHT
 from autoresearch.stacking import fit_ridge_meta, probability_meta_block
 
 from .evaluate import (
@@ -143,8 +144,8 @@ def final_test(solution: Path, prepared: Path, output: Path, *, raw_dir: Path, p
 
 
 def final_test_ensemble(candidates: list[dict], prepared: Path, output: Path, *, raw_dir: Path,
-                        private_dir: Path, timeout_s: float, min_weight: float = 0.05,
-                        max_members: int = 5, num_threads: int = 4) -> dict:
+                        private_dir: Path, timeout_s: float, min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+                        max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS, num_threads: int = 4) -> dict:
     if not candidates:
         raise ValueError("Ensemble final test requires at least one candidate")
     n_folds, oof_targets, fold_ids = _load_oof_layout(prepared)

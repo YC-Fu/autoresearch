@@ -19,7 +19,11 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import cohen_kappa_score
 
-from autoresearch.config import build_worker_env
+from autoresearch.config import (
+    DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    build_worker_env,
+)
 from autoresearch.metrics import Direction
 from autoresearch.stacking import (
     DEFAULT_RIDGE_ALPHAS,
@@ -254,8 +258,8 @@ def _select_qwk_ridge_stacking(
     keep_idx: list[int],
     best_single_idx: int,
     *,
-    max_members: int = 5,
-    min_weight: float = 0.05,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
     min_gain: float = 1e-4,
 ) -> tuple[list[int], float, np.ndarray | None, np.ndarray | None, float, dict[int, float], list[int]]:
     """Greedy forward subset selection for nested-CV Level-2 Ridge stacking."""
@@ -312,9 +316,9 @@ def _select_qwk_ensemble(
     fold_ids: np.ndarray,
     n_folds: int,
     *,
-    min_weight: float = 0.05,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
     min_gain: float = 1e-4,
-    max_members: int = 5,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
     standardize: bool = True,
 ) -> tuple[list[int], np.ndarray, float, np.ndarray | None, list[float], int, float]:
     """Sorted-init monotone simplex search optimizing scale-invariant nested-CV QWK."""
@@ -427,9 +431,9 @@ def _evaluate_qwk_ensemble(
     n_folds: int,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
     min_gain: float = 1e-4,
-    max_members: int = 5,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
     standardize: bool = True,
 ) -> EnsembleResult:
     if not candidates:
@@ -565,8 +569,8 @@ def evaluate_ensemble(
     data: ValidationData,
     candidates: list[dict],
     *,
-    min_weight: float = 0.05,
-    max_members: int = 5,
+    min_weight: float = DEFAULT_ENSEMBLE_MIN_WEIGHT,
+    max_members: int = DEFAULT_ENSEMBLE_MAX_MEMBERS,
 ) -> EnsembleResult:
     oof_targets = data.targets().astype(np.int64)
     fold_ids = np.concatenate([
