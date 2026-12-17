@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from autoresearch.config import ModelSpec, build_worker_env
 
@@ -21,16 +22,16 @@ class ProviderQuotaError(RuntimeError):
 
 _HARD_PROVIDER_ERROR = re.compile(
     r"insufficient_quota|invalid_api_key|authentication_error|account_deactivated|"
-    r"billing_hard_limit|quota exceeded|\b(?:401|403)\b",
+    r"billing_hard_limit|quota exceeded|unauthorized|\b(?:401|403)\b",
     re.IGNORECASE,
 )
 
 _RETRYABLE_PROVIDER_ERROR = re.compile(
     r"upstream stream closed|stream closed|premature close|socket hang up|"
-    r"connection reset|econnreset|econnrefused|etimedout|broken pipe|"
-    r"fetch failed|network error|empty response|bad gateway|"
-    r"service unavailable|gateway timeout|overloaded|rate.?limit|"
-    r"\b(?:429|502|503|504)\b",
+    r"connection reset|connection closed|econnreset|econnrefused|etimedout|broken pipe|"
+    r"fetch failed|network error|empty response|bad gateway|internal server error|"
+    r"service unavailable|gateway timeout|overloaded|rate.?limit|reconnecting|"
+    r"status 500|\b(?:429|502|503|504)\b",
     re.IGNORECASE,
 )
 
@@ -296,6 +297,449 @@ class PiAgentAdapter:
         return PlanCallResult(text, input_tokens, output_tokens, cost_usd, False)
 
 
+class CodexAgentAdapter:
+    def __init__(
+        self,
+        *,
+        max_retries: int = 4,
+        retry_delay_s: float = 3.0,
+        codex_bin: str | None = None,
+    ):
+        self.max_retries = max_retries
+        self.retry_delay_s = retry_delay_s
+        self.codex_bin = codex_bin
+
+    def validate_endpoint(self, model: ModelSpec) -> None:
+        model.resolve_runtime()
+        _resolve_codex_bin(self.codex_bin)
+
+    def build_runtime_env(self, model: ModelSpec) -> dict[str, str]:
+        config = model.resolve_runtime()
+        return {
+            "OPENAI_BASE_URL": config["base_url"],
+            "OPENAI_API_KEY": config["api_key"],
+            "CODEX_MODEL_ID": config["model_id"],
+            "CODEX_REASONING_EFFORT": config["reasoning_effort"],
+            "CODEX_TIMEOUT_S": str(config["timeout_s"]),
+        }
+
+    def build_propose_command(
+        self,
+        sandbox: Path,
+        config: dict,
+        *,
+        codex_bin: str | None = None,
+    ) -> list[str]:
+        executable = codex_bin or _resolve_codex_bin(self.codex_bin)
+        cmd = [
+            executable,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-C",
+            str(sandbox),
+            "-m",
+            str(config["model_id"]),
+            "-c",
+            f"model_reasoning_effort={json.dumps(str(config['reasoning_effort']))}",
+        ]
+        if config.get("service_tier"):
+            cmd.extend(["-c", f"service_tier={json.dumps(str(config['service_tier']))}"])
+        cmd.append("-")
+        return cmd
+
+    def build_plan_command(
+        self,
+        cwd: Path,
+        config: dict,
+        *,
+        codex_bin: str | None = None,
+    ) -> list[str]:
+        executable = codex_bin or _resolve_codex_bin(self.codex_bin)
+        cmd = [
+            executable,
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "-s",
+            "read-only",
+            "-C",
+            str(cwd),
+            "-m",
+            str(config["model_id"]),
+            "-c",
+            f"model_reasoning_effort={json.dumps(str(config['reasoning_effort']))}",
+        ]
+        if config.get("service_tier"):
+            cmd.extend(["-c", f"service_tier={json.dumps(str(config['service_tier']))}"])
+        cmd.append("-")
+        return cmd
+
+    def propose(
+        self,
+        sandbox: Path,
+        model: ModelSpec,
+        *,
+        round_id: int,
+        trace_dir: Path | None = None,
+        sandbox_threads: int = 2,
+        extra_env: dict[str, str] | None = None,
+    ) -> ProposalResult:
+        config = model.resolve_runtime()
+        codex_bin = _resolve_codex_bin(self.codex_bin)
+        catalog = _discover_codex_model_catalog()
+        brief = (sandbox / "round_brief.md").read_text(encoding="utf-8")
+        solution_path = sandbox / "workspace" / "solution.py"
+        initial_solution = solution_path.read_bytes() if solution_path.is_file() else None
+        hypothesis_path = sandbox / "workspace" / "hypothesis.json"
+        started = time.monotonic()
+        attempts = 0
+        with _codex_work_dir("codex-agent-") as work_dir:
+            work_root = Path(work_dir)
+            codex_home = work_root / "codex_home"
+            runtime_tmp = work_root / "tmp"
+            runtime_cache = work_root / "cache"
+            codex_home.mkdir()
+            runtime_tmp.mkdir()
+            runtime_cache.mkdir()
+            _write_codex_config(codex_home, config, model_catalog=catalog)
+            cmd = self.build_propose_command(sandbox, config, codex_bin=codex_bin)
+            merged_extra: dict[str, str] = {
+                "TMPDIR": str(runtime_tmp),
+                "TEMP": str(runtime_tmp),
+                "TMP": str(runtime_tmp),
+                "XDG_CACHE_HOME": str(runtime_cache),
+                "MPLCONFIGDIR": str(runtime_cache / "matplotlib"),
+                "TORCH_HOME": str(runtime_cache / "torch"),
+                "JOBLIB_TEMP_FOLDER": str(runtime_tmp),
+            }
+            if extra_env:
+                merged_extra.update(extra_env)
+            merged_extra["CODEX_HOME"] = str(codex_home)
+            merged_extra["AUTORESEARCH_CODEX_API_KEY"] = str(config["api_key"])
+            env = build_worker_env(
+                sandbox_threads,
+                gpu_mem_fraction=0.40,
+                extra=merged_extra,
+                isolated=False,
+            )
+            stdout, stderr = "", ""
+            for attempt in range(1, self.max_retries + 2):
+                attempts = attempt
+                if attempt > 1:
+                    if initial_solution is not None:
+                        solution_path.write_bytes(initial_solution)
+                    if hypothesis_path.exists():
+                        hypothesis_path.unlink()
+                    if self.retry_delay_s > 0:
+                        time.sleep(self.retry_delay_s * (attempt - 1))
+                try:
+                    stdout, stderr = _run_isolated(
+                        cmd,
+                        cwd=sandbox,
+                        env=env,
+                        timeout=config["timeout_s"],
+                        trace_dir=trace_dir,
+                        harness="codex",
+                        stdin_text=brief,
+                    )
+                except RuntimeError as exc:
+                    kind = classify_provider_error(str(exc))
+                    if kind == "quota":
+                        raise ProviderQuotaError(str(exc)) from exc
+                    if attempt > self.max_retries or "exceeded " in str(exc) or kind == "fatal":
+                        raise
+                    continue
+                provider_error = _extract_codex_error(stdout)
+                if provider_error is not None:
+                    _write_failure_trace(trace_dir, stdout, stderr)
+                    kind = classify_provider_error(provider_error)
+                    if kind == "quota":
+                        raise ProviderQuotaError(f"codex provider quota/auth error: {provider_error}")
+                    if attempt <= self.max_retries and kind == "retryable":
+                        continue
+                    raise RuntimeError(f"codex provider error: {provider_error}")
+                break
+        elapsed_s = round(time.monotonic() - started, 2)
+        input_tokens, output_tokens, cost_usd = _parse_codex_usage(stdout)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            (trace_dir / "agent_trace.jsonl").write_text(stdout, encoding="utf-8")
+            if stderr:
+                (trace_dir / "agent_stderr.log").write_text(stderr, encoding="utf-8")
+            meta = {
+                "provider": "codex",
+                "round_id": round_id,
+                "model_id": config["model_id"],
+                "reasoning_effort": config["reasoning_effort"],
+                "max_tokens": config["max_tokens"],
+                "service_tier": config.get("service_tier"),
+                "base_url": config["base_url"],
+                "attempts": attempts,
+                "elapsed_s": elapsed_s,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "used_check_solution": "check_solution.py" in stdout,
+            }
+            (trace_dir / "agent_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return ProposalResult(input_tokens, output_tokens, cost_usd, False)
+
+    def plan(
+        self,
+        prompt: str,
+        model: ModelSpec,
+        *,
+        system_prompt: str,
+        trace_dir: Path | None = None,
+    ) -> PlanCallResult:
+        config = model.resolve_runtime()
+        codex_bin = _resolve_codex_bin(self.codex_bin)
+        catalog = _discover_codex_model_catalog()
+        started = time.monotonic()
+        attempts = 0
+        with _codex_work_dir("codex-advisor-") as work_dir:
+            work_root = Path(work_dir)
+            codex_home = work_root / "codex_home"
+            cwd = work_root / "cwd"
+            codex_home.mkdir()
+            cwd.mkdir()
+            instructions_file = codex_home / "instructions.md"
+            instructions_file.write_text(system_prompt, encoding="utf-8")
+            _write_codex_config(
+                codex_home,
+                config,
+                model_catalog=catalog,
+                instructions_file=instructions_file,
+            )
+            cmd = self.build_plan_command(cwd, config, codex_bin=codex_bin)
+            env = build_worker_env(
+                2,
+                extra={
+                    "CODEX_HOME": str(codex_home),
+                    "AUTORESEARCH_CODEX_API_KEY": str(config["api_key"]),
+                },
+                isolated=False,
+            )
+            stdout, stderr, text = "", "", ""
+            for attempt in range(1, self.max_retries + 2):
+                attempts = attempt
+                if attempt > 1 and self.retry_delay_s > 0:
+                    time.sleep(self.retry_delay_s * (attempt - 1))
+                try:
+                    stdout, stderr = _run_isolated(
+                        cmd,
+                        cwd=cwd,
+                        env=env,
+                        timeout=config["timeout_s"],
+                        trace_dir=trace_dir,
+                        trace_prefix="advisor",
+                        harness="codex",
+                        stdin_text=prompt,
+                    )
+                except RuntimeError as exc:
+                    kind = classify_provider_error(str(exc))
+                    if kind == "quota":
+                        raise ProviderQuotaError(str(exc)) from exc
+                    if attempt > self.max_retries or "exceeded " in str(exc) or kind == "fatal":
+                        raise
+                    continue
+                provider_error = _extract_codex_error(stdout)
+                if provider_error is not None:
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="advisor")
+                    kind = classify_provider_error(provider_error)
+                    if kind == "quota":
+                        raise ProviderQuotaError(f"codex advisor quota/auth error: {provider_error}")
+                    if attempt <= self.max_retries and kind == "retryable":
+                        continue
+                    raise RuntimeError(f"codex advisor provider error: {provider_error}")
+                text = _extract_codex_text(stdout).strip()
+                if not text:
+                    _write_failure_trace(trace_dir, stdout, stderr, prefix="advisor")
+                    if attempt <= self.max_retries:
+                        continue
+                    raise RuntimeError("codex advisor returned empty assistant response")
+                break
+        elapsed_s = round(time.monotonic() - started, 2)
+        input_tokens, output_tokens, cost_usd = _parse_codex_usage(stdout)
+        if trace_dir is not None:
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            (trace_dir / "advisor_prompt.md").write_text(prompt, encoding="utf-8")
+            (trace_dir / "advisor_response.txt").write_text(text, encoding="utf-8")
+            (trace_dir / "advisor_trace.jsonl").write_text(stdout, encoding="utf-8")
+            if stderr:
+                (trace_dir / "advisor_stderr.log").write_text(stderr, encoding="utf-8")
+            meta = {
+                "provider": "codex",
+                "model_id": config["model_id"],
+                "reasoning_effort": config["reasoning_effort"],
+                "max_tokens": config["max_tokens"],
+                "service_tier": config.get("service_tier"),
+                "base_url": config["base_url"],
+                "attempts": attempts,
+                "elapsed_s": elapsed_s,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+            }
+            (trace_dir / "advisor_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return PlanCallResult(text, input_tokens, output_tokens, cost_usd, False)
+
+
+class RoutingAgentAdapter:
+    """Dispatches propose/plan/validate_endpoint by each ModelSpec's provider."""
+
+    def __init__(self, *, max_retries: int = 4, retry_delay_s: float = 3.0):
+        self.max_retries = max_retries
+        self.retry_delay_s = retry_delay_s
+        self._adapters: dict[str, PiAgentAdapter | CodexAgentAdapter] = {}
+
+    def _for(self, model: ModelSpec) -> PiAgentAdapter | CodexAgentAdapter:
+        key = model.provider.strip().lower()
+        adapter = self._adapters.get(key)
+        if adapter is None:
+            adapter = create_agent_adapter(
+                key,
+                max_retries=self.max_retries,
+                retry_delay_s=self.retry_delay_s,
+            )
+            self._adapters[key] = adapter
+        return adapter
+
+    def validate_endpoint(self, model: ModelSpec) -> None:
+        self._for(model).validate_endpoint(model)
+
+    def propose(
+        self,
+        sandbox: Path,
+        model: ModelSpec,
+        *,
+        round_id: int,
+        trace_dir: Path | None = None,
+        sandbox_threads: int = 2,
+        extra_env: dict[str, str] | None = None,
+    ) -> ProposalResult:
+        return self._for(model).propose(
+            sandbox,
+            model,
+            round_id=round_id,
+            trace_dir=trace_dir,
+            sandbox_threads=sandbox_threads,
+            extra_env=extra_env,
+        )
+
+    def plan(
+        self,
+        prompt: str,
+        model: ModelSpec,
+        *,
+        system_prompt: str,
+        trace_dir: Path | None = None,
+    ) -> PlanCallResult:
+        return self._for(model).plan(
+            prompt,
+            model,
+            system_prompt=system_prompt,
+            trace_dir=trace_dir,
+        )
+
+
+def create_agent_adapter(
+    model_or_provider: ModelSpec | str,
+    *,
+    max_retries: int = 4,
+    retry_delay_s: float = 3.0,
+    codex_bin: str | None = None,
+) -> PiAgentAdapter | CodexAgentAdapter:
+    provider = model_or_provider.provider if isinstance(model_or_provider, ModelSpec) else str(model_or_provider)
+    normalized = provider.strip().lower()
+    if normalized == "pi":
+        return PiAgentAdapter(max_retries=max_retries, retry_delay_s=retry_delay_s)
+    if normalized == "codex":
+        return CodexAgentAdapter(
+            max_retries=max_retries,
+            retry_delay_s=retry_delay_s,
+            codex_bin=codex_bin,
+        )
+    raise ValueError(f"Unsupported agent provider/harness: {provider!r} (expected 'pi' or 'codex')")
+
+
+def _resolve_codex_bin(codex_bin: str | None = None) -> str:
+    candidate = (codex_bin or os.environ.get("AUTORESEARCH_CODEX_BIN") or "codex").strip() or "codex"
+    resolved = shutil.which(candidate)
+    if resolved is None:
+        raise FileNotFoundError(
+            f"Codex CLI executable not found: {candidate!r} "
+            "(install codex on PATH or set AUTORESEARCH_CODEX_BIN)"
+        )
+    return resolved
+
+
+def _discover_codex_model_catalog() -> Path | None:
+    env_catalog = os.environ.get("AUTORESEARCH_CODEX_MODEL_CATALOG", "").strip()
+    if env_catalog:
+        path = Path(env_catalog).expanduser()
+        return path if path.is_file() else None
+    base_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    candidate = base_home / "codex-models.json"
+    return candidate if candidate.is_file() else None
+
+
+def _codex_work_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
+    """Create a temporary directory outside /tmp when possible so codex helper binaries work cleanly."""
+    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")).expanduser()
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    candidate = cache_base / "autoresearch-codex"
+    try:
+        if not candidate.resolve().is_relative_to(tmp_root):
+            candidate.mkdir(parents=True, exist_ok=True)
+            return tempfile.TemporaryDirectory(prefix=prefix, dir=candidate)
+    except OSError:
+        pass
+    return tempfile.TemporaryDirectory(prefix=prefix)
+
+
+def _write_codex_config(
+    codex_home: Path,
+    config: dict,
+    *,
+    model_catalog: Path | None = None,
+    instructions_file: Path | None = None,
+) -> Path:
+    lines = [
+        'model_provider = "custom"',
+        f'model = {json.dumps(str(config["model_id"]))}',
+        f'model_reasoning_effort = {json.dumps(str(config["reasoning_effort"]))}',
+        'approval_policy = "never"',
+    ]
+    if config.get("service_tier"):
+        lines.append(f'service_tier = {json.dumps(str(config["service_tier"]))}')
+    if model_catalog is not None:
+        lines.append(f"model_catalog_json = {json.dumps(str(model_catalog))}")
+    if instructions_file is not None:
+        lines.append(f"model_instructions_file = {json.dumps(str(instructions_file))}")
+    lines.extend([
+        "",
+        "[model_providers.custom]",
+        'name = "custom"',
+        f'base_url = {json.dumps(str(config["base_url"]))}',
+        'env_key = "AUTORESEARCH_CODEX_API_KEY"',
+        'wire_api = "responses"',
+        "requires_openai_auth = false",
+        "",
+    ])
+    cfg_path = codex_home / "config.toml"
+    cfg_path.write_text("\n".join(lines), encoding="utf-8")
+    return cfg_path
+
+
 def _write_models_cfg(agent_dir: Path, config: dict) -> None:
     model_entry: dict[str, object] = {
         "id": config["model_id"],
@@ -324,33 +768,44 @@ def _run_isolated(
     timeout: int,
     trace_dir: Path | None = None,
     trace_prefix: str = "agent",
+    harness: str = "pi",
+    stdin_text: str | None = None,
 ) -> tuple[str, str]:
     with subprocess.Popen(
         cmd,
         cwd=cwd,
         env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     ) as proc:
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             _kill_group(proc.pid)
             tail_out, tail_err = proc.communicate()
             _write_failure_trace(trace_dir, tail_out or exc.stdout, tail_err or exc.stderr, prefix=trace_prefix)
             detail = _format_tail(tail_out or exc.stdout, tail_err or exc.stderr)
-            raise RuntimeError(f"pi {trace_prefix} exceeded {timeout}s{detail}") from exc
+            raise RuntimeError(f"{harness} {trace_prefix} exceeded {timeout}s{detail}") from exc
         except BaseException:
             _kill_group(proc.pid)
             proc.wait()
             raise
         if proc.returncode:
             _write_failure_trace(trace_dir, stdout, stderr, prefix=trace_prefix)
-            detail = (stderr or stdout or "").strip()[-2000:]
-            raise RuntimeError(f"pi {trace_prefix} failed with exit code {proc.returncode}: {detail}")
+            detail = _format_exit_detail(stdout, stderr)
+            raise RuntimeError(f"{harness} {trace_prefix} failed with exit code {proc.returncode}: {detail}")
         return stdout, stderr
+
+
+def _format_exit_detail(stdout: str | None, stderr: str | None) -> str:
+    err_clean = (stderr or "").strip()
+    out_clean = (stdout or "").strip()
+    if err_clean and out_clean:
+        return f"{err_clean[-1000:]}\n{out_clean[-1000:]}"
+    return (err_clean or out_clean)[-2000:]
 
 
 def _write_failure_trace(
@@ -426,10 +881,127 @@ def _is_hard_provider_error(message: str) -> bool:
     return bool(_HARD_PROVIDER_ERROR.search(message))
 
 
-def _is_retryable_pi_error(message: str) -> bool:
+def _is_retryable_provider_error(message: str) -> bool:
     if _is_hard_provider_error(message):
         return False
     return bool(_RETRYABLE_PROVIDER_ERROR.search(message))
+
+
+def _is_retryable_pi_error(message: str) -> bool:
+    return _is_retryable_provider_error(message)
+
+
+def classify_provider_error(message: str) -> Literal["quota", "retryable", "fatal"]:
+    if _is_hard_provider_error(message):
+        return "quota"
+    if _is_retryable_provider_error(message):
+        return "retryable"
+    return "fatal"
+
+
+def _extract_codex_error(stdout: str) -> str | None:
+    events = _iter_pi_events(stdout)
+    last_completed_idx = -1
+    last_failed_idx = -1
+    last_failed_msg: str | None = None
+    last_error_idx = -1
+    last_error_msg: str | None = None
+    for idx, event in enumerate(events):
+        etype = event.get("type")
+        if etype == "turn.completed":
+            last_completed_idx = idx
+        elif etype == "turn.failed":
+            last_failed_idx = idx
+            err = event.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                last_failed_msg = str(err["message"])
+            elif event.get("message"):
+                last_failed_msg = str(event["message"])
+            else:
+                last_failed_msg = "codex turn failed"
+        elif etype == "error":
+            msg = event.get("message")
+            if msg:
+                last_error_idx = idx
+                last_error_msg = str(msg)
+        elif etype == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "error":
+                severity = str(item.get("severity") or "").lower()
+                if severity != "warning" and item.get("message"):
+                    last_error_idx = idx
+                    last_error_msg = str(item["message"])
+    if last_failed_idx > last_completed_idx and last_failed_msg is not None:
+        return last_failed_msg
+    if last_completed_idx == -1 and last_error_idx >= 0 and last_error_msg is not None:
+        return last_error_msg
+    return None
+
+
+def _extract_codex_text(stdout: str) -> str:
+    events = _iter_pi_events(stdout)
+    last_text = ""
+    for event in events:
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item")
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in {"agent_message", "assistant_message", "message"}:
+            continue
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            last_text = text
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            last_text = content
+        elif isinstance(content, list):
+            parts = [
+                str(block["text"])
+                for block in content
+                if isinstance(block, dict)
+                and block.get("type") in {"text", "output_text"}
+                and block.get("text")
+            ]
+            if parts:
+                last_text = "\n".join(parts)
+    return last_text
+
+
+def _codex_usage_tuple(usage: dict) -> tuple[int, int, float]:
+    inp = int(usage.get("input_tokens") or 0)
+    out = int(usage.get("output_tokens") or 0)
+    cost = 0.0
+    if "cost_usd" in usage and usage["cost_usd"] is not None:
+        cost = float(usage["cost_usd"])
+    return inp, out, cost
+
+
+def _parse_codex_usage(stdout: str) -> tuple[int, int, float]:
+    events = _iter_pi_events(stdout)
+    turn_usages = [
+        _codex_usage_tuple(event["usage"])
+        for event in events
+        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict)
+    ]
+    if turn_usages:
+        return (
+            sum(u[0] for u in turn_usages),
+            sum(u[1] for u in turn_usages),
+            sum(u[2] for u in turn_usages),
+        )
+    input_tokens = 0
+    output_tokens = 0
+    cost_usd = 0.0
+    for event in events:
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            inp, out, cost = _codex_usage_tuple(usage)
+            input_tokens = max(input_tokens, inp)
+            output_tokens = max(output_tokens, out)
+            cost_usd = max(cost_usd, cost)
+    return input_tokens, output_tokens, cost_usd
 
 
 def _extract_pi_text(stdout: str) -> str:

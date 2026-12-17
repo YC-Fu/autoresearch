@@ -336,7 +336,7 @@ def load_model_spec(ref: str | Path | dict | ModelSpec, *, models_dir: Path = MO
     if isinstance(ref, ModelSpec):
         return ref
     if isinstance(ref, dict):
-        return ModelSpec(**ref)
+        return ModelSpec(**{"provider": "pi", **ref})
     if not isinstance(ref, (str, Path)):
         raise ValueError(f"Invalid model reference: {ref!r}")
     text = str(ref).strip()
@@ -350,7 +350,7 @@ def load_model_spec(ref: str | Path | dict | ModelSpec, *, models_dir: Path = MO
     if not path.is_file():
         available = ", ".join(list_model_profiles(models_dir)) or "(none)"
         raise FileNotFoundError(f"Unknown model profile {text!r}: expected {path} (available: {available})")
-    return ModelSpec(**read_yaml(path))
+    return ModelSpec(**{"provider": "pi", **read_yaml(path)})
 
 
 def load_task_spec(task: str, *, tasks_dir: Path = TASKS_DIR) -> TaskSpec:
@@ -370,6 +370,9 @@ def load_task_spec(task: str, *, tasks_dir: Path = TASKS_DIR) -> TaskSpec:
     return TaskSpec(task=task, **raw)
 
 
+SUPPORTED_PROVIDERS = frozenset({"pi", "codex"})
+
+
 def build_config(
     *,
     task: str,
@@ -382,6 +385,7 @@ def build_config(
     effort: str | None = None,
     advisor_effort: str | None = None,
     service_tier: str | None = None,
+    harness: str | None = None,
     milestone_every: int | None = None,
     max_active_branches: int | None = None,
     evaluator_threads: int | None = None,
@@ -395,12 +399,21 @@ def build_config(
 ) -> Config:
     load_env(env_path)
     task_spec = load_task_spec(task, tasks_dir=tasks_dir)
+    if harness is not None:
+        harness = harness.strip().lower()
+        if harness not in SUPPORTED_PROVIDERS:
+            supported = ", ".join(sorted(SUPPORTED_PROVIDERS))
+            raise ValueError(f"Unsupported harness {harness!r}: expected one of {supported}")
     main_spec = load_model_spec(model, models_dir=models_dir)
+    if harness is not None:
+        main_spec = replace(main_spec, provider=harness)
     if effort is not None:
         main_spec = replace(main_spec, reasoning_effort=effort)
     if service_tier is not None:
         main_spec = replace(main_spec, service_tier=service_tier)
     advisor_spec = load_model_spec(advisor_model, models_dir=models_dir) if advisor_model is not None else None
+    if harness is not None and advisor_spec is not None:
+        advisor_spec = replace(advisor_spec, provider=harness)
     if advisor_effort is not None:
         if advisor_spec is None:
             raise ValueError("--advisor-effort requires --advisor-model")

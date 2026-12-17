@@ -12,8 +12,8 @@ from pathlib import Path
 from threading import Condition, Event, Lock
 
 from autoresearch.advisor import maybe_run_advisor
-from autoresearch.agent_adapter import AgentAdapter, PiAgentAdapter
-from autoresearch.config import AblationConfig, Config, ROOT, build_config
+from autoresearch.agent_adapter import AgentAdapter, RoutingAgentAdapter, create_agent_adapter
+from autoresearch.config import AblationConfig, Config, ROOT, SUPPORTED_PROVIDERS, build_config
 from autoresearch.db import Store
 from autoresearch.eda import generate_eda_report
 from autoresearch.evaluator import consume
@@ -43,7 +43,10 @@ def run_campaign(
             raise ValueError("Campaign task differs from the frozen manifest")
         task = load_task(config.task, expected_hashes=None if manifest is None else manifest["task_hashes"])
         if adapter is None:
-            adapter = PiAgentAdapter()
+            if config.uses_advisor_model and config.models.advisor.provider != config.models.main.provider:
+                adapter = RoutingAgentAdapter()
+            else:
+                adapter = create_agent_adapter(config.models.main)
             adapter.validate_endpoint(config.models.main)
             if config.uses_advisor_model:
                 adapter.validate_endpoint(config.models.advisor)
@@ -92,7 +95,7 @@ def run_campaign(
             advisor_tag = f"on({config.advisor_tier},every={config.search.resolved_milestone_every})" if config.ablation.enable_planning else "off(autonomous)"
             emit(
                 run,
-                f"START exp={run.name} task={task.name} advisor={advisor_tag} "
+                f"START exp={run.name} task={task.name} harness={config.models.main.provider} advisor={advisor_tag} "
                 f"agents={config.search.num_agents} evaluators={config.search.num_evaluators} "
                 f"eval_threads={config.resolved_evaluator_threads} sandbox_threads={execution.sandbox_threads} "
                 f"evals={config.search.max_evaluations} model={config.models.main.model_id} advisor_model={advisor_id}",
@@ -204,7 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--effort", default=None, help="Override primary model reasoning_effort")
     parser.add_argument("--advisor-effort", default=None, help="Override Advisor model reasoning_effort")
     parser.add_argument("--service-tier", default=None,
-                        help="Optional service tier passed via pi samplingParams (e.g. priority)")
+                        help="Optional service tier passed to the agent harness (e.g. priority)")
+    parser.add_argument("--harness", choices=sorted(SUPPORTED_PROVIDERS), default=None,
+                        help="Agent harness/provider override (defaults to model YAML provider, i.e. pi)")
     parser.add_argument("--milestone-every", type=int, default=None,
                         help="Milestone Advisor cadence in completed evaluations (default: max(5, max_evaluations // 5))")
     parser.add_argument("--max-active-branches", type=int, default=None,
@@ -237,6 +242,7 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         effort=args.effort,
         advisor_effort=args.advisor_effort,
         service_tier=args.service_tier,
+        harness=args.harness,
         milestone_every=args.milestone_every,
         max_active_branches=args.max_active_branches,
         evaluator_threads=args.eval_threads,
