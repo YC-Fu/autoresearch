@@ -110,6 +110,7 @@ class ModelSpec:
     reasoning_effort: str
     timeout_s: int
     max_tokens: int = 32768
+    service_tier: str | None = None
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -117,6 +118,9 @@ class ModelSpec:
             if field.name in {"timeout_s", "max_tokens"}:
                 if type(value) is not int or value <= 0:
                     raise ValueError(f"model {field.name} must be a positive integer")
+            elif field.name == "service_tier":
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    raise ValueError("service_tier must be a non-empty string when set")
             elif not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field.name} must be a non-empty string")
         for name in (self.base_url_env, self.api_key_env):
@@ -138,6 +142,7 @@ class ModelSpec:
             reasoning_effort=self.reasoning_effort,
             timeout_s=self.timeout_s,
             max_tokens=self.max_tokens,
+            service_tier=self.service_tier.strip() if self.service_tier is not None else None,
         )
 
 
@@ -376,6 +381,7 @@ def build_config(
     timeout_s: int | None = None,
     effort: str | None = None,
     advisor_effort: str | None = None,
+    service_tier: str | None = None,
     milestone_every: int | None = None,
     max_active_branches: int | None = None,
     evaluator_threads: int | None = None,
@@ -392,11 +398,15 @@ def build_config(
     main_spec = load_model_spec(model, models_dir=models_dir)
     if effort is not None:
         main_spec = replace(main_spec, reasoning_effort=effort)
+    if service_tier is not None:
+        main_spec = replace(main_spec, service_tier=service_tier)
     advisor_spec = load_model_spec(advisor_model, models_dir=models_dir) if advisor_model is not None else None
     if advisor_effort is not None:
         if advisor_spec is None:
             raise ValueError("--advisor-effort requires --advisor-model")
         advisor_spec = replace(advisor_spec, reasoning_effort=advisor_effort)
+    if service_tier is not None and advisor_spec is not None:
+        advisor_spec = replace(advisor_spec, service_tier=service_tier)
     return Config(
         task=task_spec.task,
         models=ModelsConfig(main=main_spec, advisor=advisor_spec),

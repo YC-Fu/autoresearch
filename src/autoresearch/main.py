@@ -203,6 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Optional separate model profile for the low-frequency Milestone Advisor (defaults to --model)")
     parser.add_argument("--effort", default=None, help="Override primary model reasoning_effort")
     parser.add_argument("--advisor-effort", default=None, help="Override Advisor model reasoning_effort")
+    parser.add_argument("--service-tier", default=None,
+                        help="Optional service tier passed via pi samplingParams (e.g. priority)")
     parser.add_argument("--milestone-every", type=int, default=None,
                         help="Milestone Advisor cadence in completed evaluations (default: max(5, max_evaluations // 5))")
     parser.add_argument("--max-active-branches", type=int, default=None,
@@ -234,6 +236,7 @@ def config_from_args(args: argparse.Namespace, *, env_path: Path = ROOT / ".env"
         timeout_s=args.timeout_s,
         effort=args.effort,
         advisor_effort=args.advisor_effort,
+        service_tier=args.service_tier,
         milestone_every=args.milestone_every,
         max_active_branches=args.max_active_branches,
         evaluator_threads=args.eval_threads,

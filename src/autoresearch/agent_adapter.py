@@ -297,13 +297,19 @@ class PiAgentAdapter:
 
 
 def _write_models_cfg(agent_dir: Path, config: dict) -> None:
+    model_entry: dict[str, object] = {
+        "id": config["model_id"],
+        "maxTokens": config["max_tokens"],
+    }
+    if config.get("service_tier"):
+        model_entry["samplingParams"] = {"service_tier": config["service_tier"]}
     models_cfg = {
         "providers": {
             "custom": {
                 "baseUrl": config["base_url"],
                 "apiKey": config["api_key"],
                 "api": "openai-completions",
-                "models": [{"id": config["model_id"], "maxTokens": config["max_tokens"]}],
+                "models": [model_entry],
             }
         }
     }

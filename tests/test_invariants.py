@@ -432,3 +432,43 @@ def test_parent_dev_reference_handles_timeout_gracefully_and_caches(tmp_path: Pa
         enable_feedback=True, sandbox_threads=1, timeout_s=5.0,
     )
     assert ref2 is None
+
+
+def test_service_tier_propagation_and_models_cfg(tmp_path: Path, monkeypatch):
+    from autoresearch.agent_adapter import _write_models_cfg
+    from autoresearch.config import build_config
+
+    monkeypatch.setenv("PRO_LLM_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("PRO_LLM_API_KEY", "test-key")
+
+    cfg = build_config(
+        task="pkdd15_taxi",
+        model="gpt62_sol_high",
+        advisor_model="gpt62_sol_high",
+        num_agents=1,
+        num_evaluators=1,
+        effort="medium",
+        service_tier="priority",
+    )
+    assert cfg.research_model.service_tier == "priority"
+    assert cfg.advisor_model.service_tier == "priority"
+
+    agent_dir = tmp_path / "agent_with_tier"
+    agent_dir.mkdir()
+    _write_models_cfg(agent_dir, cfg.research_model.resolve_runtime())
+    models_json = json.loads((agent_dir / "models.json").read_text(encoding="utf-8"))
+    model_entry = models_json["providers"]["custom"]["models"][0]
+    assert model_entry["samplingParams"] == {"service_tier": "priority"}
+
+    cfg_default = build_config(
+        task="pkdd15_taxi",
+        model="gpt62_sol_high",
+        num_agents=1,
+        num_evaluators=1,
+    )
+    assert cfg_default.research_model.service_tier is None
+    agent_dir_default = tmp_path / "agent_default"
+    agent_dir_default.mkdir()
+    _write_models_cfg(agent_dir_default, cfg_default.research_model.resolve_runtime())
+    models_json_default = json.loads((agent_dir_default / "models.json").read_text(encoding="utf-8"))
+    assert "samplingParams" not in models_json_default["providers"]["custom"]["models"][0]
