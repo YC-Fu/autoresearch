@@ -398,6 +398,7 @@ def build_advisor_prompt(
     ens: EnsembleResult | None = None,
 ) -> str:
     search = config.search
+    ablation = config.ablation
     counts = store.job_counts()
     baseline = store.baseline()
     winner = store.winner() if baseline is not None else None
@@ -424,17 +425,25 @@ def build_advisor_prompt(
     ]
 
     if baseline is not None:
+        base_extra = (
+            f" (fold_std={baseline['fold_std']:.4f}, overfit_gap={baseline['overfit_gap']})"
+            if ablation.enable_feedback
+            else ""
+        )
         parts.extend([
             "",
             "## Baseline & Current Global Winner",
-            f"- Baseline: `P{baseline['id']}` {task.metric_name}=`{baseline['primary_metric']:.5f}` "
-            f"(fold_std={baseline['fold_std']:.4f}, overfit_gap={baseline['overfit_gap']})",
+            f"- Baseline: `P{baseline['id']}` {task.metric_name}=`{baseline['primary_metric']:.5f}`{base_extra}",
         ])
         if winner is not None and int(winner["id"]) != int(baseline["id"]):
+            win_extra = (
+                f" (fold_std={winner['fold_std']:.4f}, overfit_gap={winner['overfit_gap']})"
+                if ablation.enable_feedback
+                else ""
+            )
             parts.append(
                 f"- Global Winner: `P{winner['id']}` [`{winner['branch']}`] "
-                f"{task.metric_name}=`{winner['primary_metric']:.5f}` "
-                f"(fold_std={winner['fold_std']:.4f}, overfit_gap={winner['overfit_gap']})"
+                f"{task.metric_name}=`{winner['primary_metric']:.5f}`{win_extra}"
             )
 
     if trigger == "opening":
@@ -453,7 +462,7 @@ def build_advisor_prompt(
             "and iterate experiments within each branch.",
         ])
     else:
-        if ens is None:
+        if ablation.enable_feedback and ens is None:
             ens, _ = evaluate_archive_ensemble(store, task, data, search=search)
         with store.connection() as conn:
             prog_branches = {
@@ -469,7 +478,7 @@ def build_advisor_prompt(
                 ).fetchall()
             }
 
-        if ens is not None:
+        if ablation.enable_feedback and ens is not None:
             method = ens.extra.get("method", "linear_blend")
             parts.extend([
                 "",
@@ -508,15 +517,18 @@ def build_advisor_prompt(
                         + json.dumps(high_corr[:8])
                     )
 
-        parts.extend(["", "## Branch Status & Experiment Ledgers"])
+        section_title = "## Branch Status & Experiment Ledgers" if ablation.enable_memory else "## Branch Status"
+        parts.extend(["", section_title])
         for br in store.branches(active_only=False):
             bname = str(br["name"])
             best = store.branch_best_program(bname)
-            ledger = store.branch_ledger(bname, limit_wins=8, limit_dead_ends=6)
             evals, avg_rt = done_by_branch.get(bname, (0, 0.0))
             best_pid = int(best["id"]) if best is not None else None
             best_metric = f"{best['primary_metric']:.5f}" if best is not None and best["primary_metric"] is not None else "n/a"
-            ens_w = round(float(ens.weights.get(best_pid, 0.0)), 4) if (ens is not None and best_pid is not None) else 0.0
+            ens_tag = ""
+            if ablation.enable_feedback:
+                ens_w = round(float(ens.weights.get(best_pid, 0.0)), 4) if (ens is not None and best_pid is not None) else 0.0
+                ens_tag = f", ens_w={ens_w}"
             stag = int(br["stagnation"] or 0)
             stag_flag = ""
             if br["state"] == "active" and stag >= search.stagnation_limit + 1:
@@ -526,51 +538,59 @@ def build_advisor_prompt(
             parts.append(
                 f"### Branch `{bname}` ({br['state']}, family=`{br['family']}`, priority={br['priority']}, "
                 f"evals={evals}, stagnation={stag}, avg_rt={avg_rt:.1f}s, "
-                f"best=P{best_pid}:{best_metric}, ens_w={ens_w}){stag_flag}"
+                f"best=P{best_pid}:{best_metric}{ens_tag}){stag_flag}"
             )
             parts.append(f"- Strategy: {br['strategy']}")
-            if ledger["validated_wins"]:
-                parts.append("- Validated Wins:")
-                for row in ledger["validated_wins"]:
-                    changes = json.loads(row["changes_json"])
-                    delta_s = f"{row['delta_vs_parent']:+.5f}" if row["delta_vs_parent"] is not None else "n/a"
-                    eg_s = f" ens_gain=+{row['ensemble_gain']:.5f}" if row["ensemble_gain"] else ""
-                    gap_s = f" gap={row['overfit_gap']:.4f}" if row["overfit_gap"] is not None else ""
-                    parts.append(
-                        f"  - P{row['program_id']} ({row['reason']} delta={delta_s}{eg_s}{gap_s}): "
-                        f"{'; '.join(changes[:3])}"
-                    )
-            else:
-                parts.append("- Validated Wins: (none yet)")
-            if ledger["dead_ends"]:
-                parts.append("- Dead Ends:")
-                for row in ledger["dead_ends"]:
-                    delta_s = f"{row['delta_vs_parent']:+.5f}" if row["delta_vs_parent"] is not None else "n/a"
-                    parts.append(f"  - J{row['job_id']} ({row['reason']}, delta={delta_s}): {row['hypothesis'][:120]}")
+            if ablation.enable_memory:
+                ledger = store.branch_ledger(bname, limit_wins=8, limit_dead_ends=6)
+                if ledger["validated_wins"]:
+                    parts.append("- Validated Wins:")
+                    for row in ledger["validated_wins"]:
+                        changes = json.loads(row["changes_json"])
+                        delta_s = f"{row['delta_vs_parent']:+.5f}" if row["delta_vs_parent"] is not None else "n/a"
+                        eg_s = f" ens_gain=+{row['ensemble_gain']:.5f}" if (ablation.enable_feedback and row["ensemble_gain"]) else ""
+                        gap_s = f" gap={row['overfit_gap']:.4f}" if (ablation.enable_feedback and row["overfit_gap"] is not None) else ""
+                        parts.append(
+                            f"  - P{row['program_id']} ({row['reason']} delta={delta_s}{eg_s}{gap_s}): "
+                            f"{'; '.join(changes[:3])}"
+                        )
+                else:
+                    parts.append("- Validated Wins: (none yet)")
+                if ledger["dead_ends"]:
+                    parts.append("- Dead Ends:")
+                    for row in ledger["dead_ends"]:
+                        delta_s = f"{row['delta_vs_parent']:+.5f}" if row["delta_vs_parent"] is not None else "n/a"
+                        parts.append(f"  - J{row['job_id']} ({row['reason']}, delta={delta_s}): {row['hypothesis'][:120]}")
 
         if trigger == "confluence":
             parts.extend([
                 "",
                 "## Final Feature Confluence Milestone",
-                f"Only `{remaining}` evaluation(s) remain. Synthesize the proven winning features/encodings from the "
-                "Validated Wins above into a shared confluence directive for each strong active heterogeneous branch, "
-                "setting `next_action: 'confluence'`, `next_partner_id` to the strongest complementary feature-pipeline "
-                "program, and `next_directive` specifying the exact validated feature/encoding components to absorb "
-                "while keeping each branch's model family distinct.",
+                f"Only `{remaining}` evaluation(s) remain. Issue a confluence directive for each strong active "
+                "heterogeneous branch, setting `next_action: 'confluence'`, `next_partner_id` to a strong "
+                "complementary branch program, and `next_directive` guiding feature/encoding integration while "
+                "keeping each branch's model family distinct.",
             ])
         else:
-            parts.extend([
-                "",
-                "## Milestone Review Task",
-                "Evaluate portfolio ROI, OOF diversity, and branch efficiency. Retire weak zero-contribution branches "
-                "if exhausted, or issue a one-shot `pivot` for underperforming high-potential families whose formulation "
-                "needs replacement; adjust priorities/strategies, optionally assign `backtrack` or `synthesize`, "
-                "and distill up to 6 concise cross-branch `global_lessons`.",
-            ])
+            review_bits = ["Evaluate portfolio ROI and branch efficiency."]
+            if ablation.enable_feedback:
+                review_bits.append("Account for OOF diversity and ensemble contributions.")
+            review_bits.append(
+                "Retire weak branches if exhausted, or issue a one-shot `pivot` for underperforming high-potential "
+                "families whose formulation needs replacement; adjust priorities/strategies and optionally assign "
+                "`backtrack` or `synthesize`."
+            )
+            if ablation.enable_memory:
+                review_bits.append("Distill up to 6 concise cross-branch `global_lessons`.")
+            parts.extend(["", "## Milestone Review Task", " ".join(review_bits)])
 
     example_schema = {
-        "assessment": "2-3 sentence strategic assessment of portfolio performance, OOF diversity, and bottlenecks.",
-        "global_lessons": ["Up to 6 empirical cross-branch lessons grounded in observed 5-fold CV results."],
+        "assessment": "2-3 sentence strategic assessment of portfolio performance and bottlenecks.",
+        "global_lessons": (
+            ["Up to 6 empirical cross-branch lessons grounded in observed 5-fold CV results."]
+            if ablation.enable_memory
+            else []
+        ),
         "retire_branches": [],
         "branches": [
             {
@@ -845,8 +865,8 @@ def apply_advisor_decision(
             current_active_names.add(tpl["name"])
             applied_names.append(tpl["name"])
 
-    # 4. Update Global Lessons (Layer 3 memory, max 6).
-    if parsed.get("global_lessons"):
+    # 4. Update Global Lessons (Layer 3 memory, max 6) only when memory is enabled.
+    if config.ablation.enable_memory and parsed.get("global_lessons"):
         store.replace_global_lessons(advisory_id, parsed["global_lessons"])
 
     return sorted(current_active_names)
@@ -904,7 +924,7 @@ def maybe_run_advisor(
         model = config.advisor_model
         tier = config.advisor_tier
         ens = None
-        if trigger != "opening":
+        if trigger != "opening" and config.ablation.enable_feedback:
             ens, _ = evaluate_archive_ensemble(store, task, data, search=config.search)
         prompt = build_advisor_prompt(store, config, task, data, trigger, ens=ens)
         seq = len(store.advisories()) + 1

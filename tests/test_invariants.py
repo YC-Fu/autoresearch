@@ -472,3 +472,122 @@ def test_service_tier_propagation_and_models_cfg(tmp_path: Path, monkeypatch):
     _write_models_cfg(agent_dir_default, cfg_default.research_model.resolve_runtime())
     models_json_default = json.loads((agent_dir_default / "models.json").read_text(encoding="utf-8"))
     assert "samplingParams" not in models_json_default["providers"]["custom"]["models"][0]
+
+
+def test_advisor_respects_memory_and_feedback_ablations(tmp_path: Path):
+    from autoresearch.advisor import apply_advisor_decision, build_advisor_prompt
+    from autoresearch.config import AblationConfig, build_config
+    from autoresearch.task import EnsembleResult, load_task
+
+    task = load_task("pkdd15_taxi")
+    run_dir = tmp_path / "adv_ablation"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "solution.py").write_text("x = 1\n", encoding="utf-8")
+
+    store = Store(run_dir / "state.db")
+    store.initialize(task="pkdd15_taxi", metric_name="RMSLE", direction="minimize")
+    p1 = store.register_baseline(
+        {"primary_metric": 0.66, "mean_metric": 0.66, "fold_std": 0.03, "overfit_gap": 0.04},
+        0.66,
+    )
+    store.upsert_branch(name="track-a", family="catboost", strategy="Boosted trees.", priority=3, state="active")
+    with store.connection(write=True) as conn:
+        conn.execute(
+            "INSERT INTO jobs(id, parent_id, branch, action, state) VALUES (1, ?, 'track-a', 'iterate', 'done')",
+            (p1,),
+        )
+        conn.execute(
+            "INSERT INTO jobs(id, parent_id, branch, action, state) VALUES (2, ?, 'track-a', 'iterate', 'done')",
+            (p1,),
+        )
+        conn.execute(
+            """INSERT INTO branch_ledger(
+                   branch, job_id, program_id, parent_id, outcome, reason, axis,
+                   primary_metric, delta_vs_parent, ensemble_gain, overfit_gap,
+                   hypothesis, rationale, changes_json, duration_s
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "track-a", 1, p1, p1, "win", "new_best", "features",
+                0.45, -0.21, 0.012, 0.031,
+                "Added velocity features", "Velocity captures trip pace.",
+                json.dumps(["Added velocity features"]), 12.0,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO branch_ledger(
+                   branch, job_id, program_id, parent_id, outcome, reason, axis,
+                   primary_metric, delta_vs_parent, ensemble_gain, overfit_gap,
+                   hypothesis, rationale, changes_json, duration_s
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "track-a", 2, None, p1, "dead_end", "regressed", "features",
+                0.50, 0.05, 0.0, 0.06,
+                "Over-parameterized target encoding", "High-cardinality encoding overfits.",
+                json.dumps(["Target encoding"]), 10.0,
+            ),
+        )
+
+    fake_ens = EnsembleResult(
+        best_single_id=p1,
+        best_single_metric=0.66,
+        ensemble_metric=0.64,
+        gain=0.02,
+        weights={p1: 1.0},
+        single_metrics={p1: 0.66},
+        loo_drops={p1: 0.02},
+        pairwise_corr=[{"a": p1, "b": p1, "corr": 0.99}],
+        blended_oof=None,
+        extra={"method": "ridge_stacking"},
+    )
+
+    cfg_full = build_config(task="pkdd15_taxi", model="gpt62_sol_high", num_agents=1, num_evaluators=1)
+    p_full = build_advisor_prompt(store, cfg_full, task, None, "milestone", ens=fake_ens)
+    assert "Validated Wins:" in p_full
+    assert "Dead Ends:" in p_full
+    assert "Added velocity features" in p_full
+    assert "Over-parameterized target encoding" in p_full
+    assert "Current Archive Ensemble / Stacking Status" in p_full
+    assert "fold_std=" in p_full
+    assert "overfit_gap=" in p_full
+    assert "ens_w=" in p_full
+
+    cfg_no_mem = build_config(
+        task="pkdd15_taxi", model="gpt62_sol_high", num_agents=1, num_evaluators=1,
+        ablation=AblationConfig(enable_memory=False, enable_feedback=True, enable_planning=True),
+    )
+    p_no_mem = build_advisor_prompt(store, cfg_no_mem, task, None, "milestone", ens=fake_ens)
+    assert "Validated Wins:" not in p_no_mem
+    assert "Dead Ends:" not in p_no_mem
+    assert "Added velocity features" not in p_no_mem
+    assert "Over-parameterized target encoding" not in p_no_mem
+    assert "Current Archive Ensemble / Stacking Status" in p_no_mem
+    apply_advisor_decision(
+        store, cfg_no_mem, task,
+        {
+            "assessment": "ok",
+            "global_lessons": ["Should not be persisted when enable_memory=False"],
+            "retire_branches": [],
+            "branches": [{
+                "name": "track-a", "family": "catboost", "priority": 3,
+                "strategy": "Keep iterating.", "next_action": None,
+                "next_parent_id": None, "next_partner_id": None, "next_directive": None,
+            }],
+        },
+        trigger="milestone", advisory_id=1, ens=fake_ens,
+    )
+    assert store.global_lessons() == []
+
+    cfg_no_fb = build_config(
+        task="pkdd15_taxi", model="gpt62_sol_high", num_agents=1, num_evaluators=1,
+        ablation=AblationConfig(enable_memory=True, enable_feedback=False, enable_planning=True),
+    )
+    p_no_fb = build_advisor_prompt(store, cfg_no_fb, task, None, "milestone", ens=fake_ens)
+    assert "Validated Wins:" in p_no_fb
+    assert "Dead Ends:" in p_no_fb
+    assert "Current Archive Ensemble / Stacking Status" not in p_no_fb
+    assert "Pairwise OOF error correlations" not in p_no_fb
+    assert "fold_std=" not in p_no_fb
+    assert "overfit_gap=" not in p_no_fb
+    assert "ens_w=" not in p_no_fb
+    assert "ens_gain=" not in p_no_fb
+    assert "gap=0.0310" not in p_no_fb
