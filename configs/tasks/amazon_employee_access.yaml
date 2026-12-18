@@ -1,0 +1,9 @@
+prepared_dir: data/amazon/prepared
+sample_dir: data/amazon/sample
+timeout_s: 300
+soft_runtime_s: 150
+stage1_margin: 0.08
+fold_std_weight: 0.15
+overfit_weight: 0.04
+overfit_margin: 0.10
+ensemble_min_gain: 0.0002
