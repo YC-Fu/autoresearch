@@ -1,0 +1,350 @@
+{
+  "slug": "amazon_pi_m30",
+  "exp_id": "amazon-v55-gpt62-m-30",
+  "task": "amazon_employee_access",
+  "branches": [
+    {
+      "name": "categorical-boosting",
+      "family": "CatBoost",
+      "strategy": "Model approval with binary log loss and ordered categorical statistics, using resource audience structure and conditional support across the role hierarchy.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    },
+    {
+      "name": "sparse-interactions",
+      "family": "Graph spectral logistic regression",
+      "strategy": "Represent resource audiences through fold-local graph structure and support-aware sparse encodings. Use class-conditional likelihood features to capture directional resource and role relationships.",
+      "state": "active",
+      "priority": 2,
+      "stagnation": 1
+    },
+    {
+      "name": "latent-interactions",
+      "family": "Factorization machine",
+      "strategy": "Model approval with compact supervised categorical embeddings, emphasizing field-specific resource interactions, role-hierarchy sharing, and support-aware shrinkage.",
+      "state": "active",
+      "priority": 1,
+      "stagnation": 0
+    },
+    {
+      "name": "local-access-rates",
+      "family": "Categorical kernel regression",
+      "strategy": "Estimate approval from similar requests using categorical kernels, support-dependent pooling, hierarchical backoff, and cross-fitted calibration.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 2
+    }
+  ],
+  "global_lessons": [
+    "P21 gained 0.00309 over P17 by adding cross-fitted, degree-weighted resource–manager peer rates with focal-anchor exclusion.",
+    "P23 gained 0.00042 by adding normalized path density and audience coverage to its existing graph features. The earlier alternate-path denial-rate experiment J21 lost 0.00114.",
+    "P22 gained 0.01395 over P15 with cross-fitted class-conditional likelihood features and a shallow histogram calibrator. Its leave-one-out removal costs the blend 0.00061.",
+    "P14 gained 0.01658 with role-profile embeddings, conditional support, and cross-fitted historical logits. P19's additional low-rank interaction gained 0.00026.",
+    "P19 and P17 have 0.97619 OOF error correlation, while P22 contributes at a lower standalone AUC than P19. The final transfers should preserve distinct representations and learning objectives."
+  ],
+  "advisories": [
+    {
+      "id": 1,
+      "trigger": "opening",
+      "at_completed": 0,
+      "status": "ok",
+      "input_tokens": 9512,
+      "output_tokens": 791,
+      "payload": {
+        "assessment": "P1's additive one-hot logistic regression reaches 0.86304 pooled five-fold ROC-AUC with a fold standard deviation of 0.0136 and a reported overfit gap of 0.107356. The nine inputs are unordered IDs, and the 1,897 denials and 3,766 singleton resources make fine-grained approval rates noisy. Use all four slots to test complementary ways of learning resource-specific access patterns while sharing evidence across the role hierarchy.",
+        "global_lessons": [
+          "Additive categorical effects already provide measurable ranking signal at 0.86304 pooled five-fold ROC-AUC. P1's fold variation and overfit gap make full five-fold confirmation important for gains found during fast screening."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "categorical-boosting",
+            "family": "CatBoost",
+            "priority": 3,
+            "strategy": "Model approval probability with binary log loss and ordered categorical statistics. Explore adaptive combinations of resource, manager, and role hierarchy fields, using fold-local frequency features to help the trees distinguish well-supported patterns from sparse ones. Use one representation for the equivalent title and role code fields, and rely on categorical priors for unseen IDs.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "sparse-interactions",
+            "family": "Regularized sparse logistic regression",
+            "priority": 3,
+            "strategy": "Model approval log-odds with sparse categorical main effects and explicit, support-aware interactions. Explore resource-by-manager and resource-by-role terms at several hierarchy levels, with stronger shrinkage for finer interactions. Train-fold vocabularies and broader main effects provide backoff when a combination or ID is unseen.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "latent-interactions",
+            "family": "Factorization machine",
+            "priority": 2,
+            "strategy": "Model approval probability with a regularized binary factorization machine whose low-dimensional embeddings share information across resource, manager, and role combinations. Explore embedding capacity and role-hierarchy sharing so the model can score unseen combinations of known IDs. Use zero latent contributions for unseen IDs and retain the contributions of observed fields.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-access-rates",
+            "family": "Categorical kernel regression",
+            "priority": 2,
+            "strategy": "Estimate approval probability from smoothed label rates among similar training requests. Define similarity through categorical agreement, emphasizing shared resources and using manager and role-hierarchy matches to refine the neighborhood. Explore support-dependent shrinkage toward broader role or resource neighborhoods and the fold-level approval prior when close matches are scarce.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "trigger": "milestone",
+      "at_completed": 6,
+      "status": "ok",
+      "input_tokens": 9890,
+      "output_tokens": 943,
+      "payload": {
+        "assessment": "Keep all four branches active and raise local-access-rates and latent-interactions to priority 3 while lowering sparse-interactions to priority 2. Local rates deliver the best single-model AUC at 0.89879 and the fastest average runtime among evaluated branches at 26.4 seconds, while CatBoost has the largest ensemble leave-one-out drop at 0.00221 and lifted its parent by 0.00750. Sparse logistic regression still contributes 0.00069 to the 0.90383 blend when measured by removal, but its 58.8-second average runtime limits its allocation while the factorization machine gets its first evaluation.",
+        "global_lessons": [
+          "Support-aware categorical interactions improved all three evaluated families over their earlier versions, with gains from conditional frequencies in boosting and sparse logistic regression and from support-dependent shrinkage in local rates.",
+          "P5 gained 0.00750 AUC over P2 after adding role-profile keys, conditional frequencies, and distinct-count features, with OOF error correlation of 0.97665 between the two programs.",
+          "P7 gained 0.00071 AUC over P4 after adding finer anchored neighborhoods and overlap features. Their OOF error correlation of 0.99050 indicates limited diversity from further extensions of the same neighborhood representation.",
+          "P5 and P7 each carry about 36% of the blend weight, while their removal costs 0.00221 and 0.00072 AUC respectively. Blend weight and standalone AUC give different signals from leave-one-out contribution.",
+          "P6 trails P7 by 0.01721 standalone AUC, yet removing it costs 0.00069 blend AUC. Their OOF error correlation of 0.93461 is the lowest among the reported pairs."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "categorical-boosting",
+            "family": "CatBoost",
+            "priority": 3,
+            "strategy": "Model approval probability with binary log loss and ordered categorical statistics. Explore resource and manager interactions with the role hierarchy, using fold-local conditional frequencies and distinct counts to distinguish well-supported profiles from sparse combinations. Use one representation for title and role code, and categorical priors for unseen IDs.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "sparse-interactions",
+            "family": "Regularized sparse logistic regression",
+            "priority": 2,
+            "strategy": "Model approval log-odds with sparse categorical main effects and support-aware interactions. Explore selective resource-by-role and manager-by-role terms with stronger shrinkage for finer levels. Use broader main effects for unseen combinations and control feature dimensionality to improve fit time.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "latent-interactions",
+            "family": "Factorization machine",
+            "priority": 3,
+            "strategy": "Model approval probability with a regularized binary factorization machine that learns low-dimensional interactions among resource, manager, and role fields. Explore embedding capacity, role-hierarchy sharing, and support-aware regularization so rare IDs can borrow strength and unseen combinations can be scored through their observed fields.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-access-rates",
+            "family": "Categorical kernel regression",
+            "priority": 3,
+            "strategy": "Estimate approval probability from smoothed label rates among similar training requests. Explore support-dependent pooling across resource, manager, and role neighborhoods, with cross-fitted calibration and backoff to broader populations when exact category intersections are sparse.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "trigger": "milestone",
+      "at_completed": 13,
+      "status": "ok",
+      "input_tokens": 10622,
+      "output_tokens": 1223,
+      "payload": {
+        "assessment": "The four-member blend reaches 0.90597 ROC AUC, 0.00382 above P13, and P9 has the largest leave-one-out drop at 0.00191. Prioritize categorical boosting and local access rates, which average about 33 and 30 seconds per evaluation, and give the factorization machine fewer rounds given its 110-second average and 0.00036 leave-one-out drop. Pivot the sparse branch from P1 to a generative categorical model because P6 and P11 have 0.99248 OOF error correlation and the archived sparse member adds only 0.00016 by the leave-one-out measure.",
+        "global_lessons": [
+          "P9's degree-weighted alternate paths improved CatBoost by 0.00182 AUC and the ensemble by 0.00148, making graph structure a validated source of signal for categorical boosting.",
+          "P10's shallow tree calibration added 0.00301 single-model AUC and 0.00039 ensemble AUC. P13's cross-fitted peer rates then added 0.00035 and 0.00024, respectively.",
+          "P14's package of role-profile embeddings, conditional frequencies, and cross-fitted target statistics gained 0.01658 AUC over P8. Its 0.97416 OOF error correlation with P13 and 0.00036 leave-one-out drop support exploring distinct embedding interactions before further sharing neighborhood features.",
+          "Support-dependent scaling and singleton suppression helped lift sparse logistic regression to 0.88158 in P6. The follow-up fell by 0.00108 and retained 0.99248 OOF error correlation with P6, giving little evidence that further explicit interaction expansion will improve portfolio diversity.",
+          "P13 leads on standalone AUC at 0.90215, while removing P9 costs more ensemble AUC than removing any other member. Use both measures when allocating the remaining evaluations."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "categorical-boosting",
+            "family": "CatBoost",
+            "priority": 3,
+            "strategy": "Model approval probability with ordered categorical statistics and binary log loss. Explore degree-normalized resource incidence, conditional support, and role-hierarchy interactions, with fold-local priors for unseen categories.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "latent-interactions",
+            "family": "Factorization machine",
+            "priority": 2,
+            "strategy": "Model approval probability with low-rank categorical interactions. Explore field-specific interaction capacity, role-hierarchy sharing, and support-aware embedding shrinkage within a compute budget suited to repeated screening.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-access-rates",
+            "family": "Categorical kernel regression",
+            "priority": 3,
+            "strategy": "Estimate approval probability from smoothed rates among similar requests. Explore support-dependent pooling across resource, manager, and role neighborhoods, with cross-fitted calibration and hierarchical backoff for sparse contexts.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "sparse-interactions",
+            "family": "Tree-augmented naive Bayes",
+            "priority": 2,
+            "strategy": "Rank approval probability by class-conditional likelihood ratios over categorical request fields. Explore sparse dependency trees and hierarchical smoothing that shares evidence across classes and backs off for rare contexts, especially for denials.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, replace P1 with a tree-augmented naive Bayes model. Keep one of ROLE_TITLE and ROLE_CODE, and estimate class-conditional tables from the outer training fold. Build a maximum spanning dependency tree rooted at RESOURCE using class-conditional mutual information estimated with pooled pseudocounts. Smooth each child distribution toward its class-specific marginal and each class-specific marginal toward the pooled marginal. Reserve an unknown category and back off to the smoothed child marginal for unseen parents. Convert the class prior and summed log likelihood ratio to approval probabilities for validation and optional test rows."
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "trigger": "milestone",
+      "at_completed": 18,
+      "status": "ok",
+      "input_tokens": 11145,
+      "output_tokens": 1154,
+      "payload": {
+        "assessment": "The four-member blend reaches 0.90602 ROC-AUC, a gain of 0.00348 over P17. P16 and P17 have the largest leave-one-out drops and average 36.3 and 31.3 seconds per evaluation, so they merit the most budget. P19 adds a smaller contribution at 109.9 seconds per evaluation and has 0.97619 error correlation with P17, while the sparse track's latest naive Bayes experiment lost 0.01681 AUC against its parent and warrants one bounded pivot.",
+        "global_lessons": [
+          "Fold-local support and conditional frequency features improved CatBoost, sparse logistic regression, and the factorization machine. P14 gained 0.01658 AUC with a package that also included cross-fitted history and a role-profile embedding.",
+          "Similarity-band statistics that exclude requests sharing the opposite anchor lifted local access rates by 0.00038 to 0.90254, with a fold standard deviation of 0.0076.",
+          "Degree-normalized alternate paths in resource incidence graphs lifted CatBoost by 0.00182 and improved the ensemble by 0.00148 at P9.",
+          "P16 has the largest leave-one-out drop at 0.00190, followed by P17 at 0.00145. Both remain valuable to the blend at an OOF error correlation of 0.97617.",
+          "Standalone gains did not guarantee better ensemble selection. The blend retained P11 at 0.88050 over P15 at 0.88251, and P11 still contributes a leave-one-out drop of 0.00033.",
+          "P19's frequency-by-history bilinear term gained 0.00026 AUC over P14. P19's leave-one-out drop of 0.00023 and high error correlation with P17 favor lower-cost experiments that develop the factorization machine's distinct representation."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "categorical-boosting",
+            "family": "CatBoost",
+            "priority": 3,
+            "strategy": "Model approval with binary log loss and ordered categorical statistics. Explore resource audience structure, degree-normalized graph features, and conditional support across the role hierarchy.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-access-rates",
+            "family": "Categorical kernel regression",
+            "priority": 3,
+            "strategy": "Estimate approval from similar requests using cross-fitted calibration, support-dependent pooling, and hierarchical backoff. Explore how role agreement and anchor-specific neighborhoods distinguish rare denials.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "latent-interactions",
+            "family": "Factorization machine",
+            "priority": 2,
+            "strategy": "Model approval with compact supervised categorical embeddings. Emphasize field-specific resource interactions, role-hierarchy sharing, and support-aware shrinkage of rare embeddings, with compute efficiency guiding capacity choices.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "sparse-interactions",
+            "family": "Graph spectral logistic regression",
+            "priority": 1,
+            "strategy": "Model approval with regularized logistic regression over fold-local spectral representations of resource audiences. Explore degree normalization, support-aware shrinkage, and graph connectivity across manager and role contexts.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "Starting from P1, edit workspace/solution.py to build separate binary RESOURCE-by-MGR_ID and RESOURCE-by-role-profile incidence matrices, with the profile defined by ROLE_ROLLUP_2, ROLE_DEPTNAME, ROLE_TITLE, and ROLE_FAMILY_DESC. Normalize edges by the inverse square root of both endpoint degrees and fit rank-32 truncated SVD to each graph. Add the componentwise products of each query's resource and context vectors and their cosine similarity to P1's one-hot inputs, then fit L2-regularized logistic regression. Use zero vectors for unseen endpoints. For logistic training rows, generate graph features with four-way inner cross-fitting so the query row cannot create its own edge, then fit graphs on the full outer training fold for validation and test. Compute component products within each graph fit so no alignment of SVD bases across inner splits is required."
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "trigger": "confluence",
+      "at_completed": 22,
+      "status": "ok",
+      "input_tokens": 11417,
+      "output_tokens": 1549,
+      "payload": {
+        "assessment": "Use the four remaining evaluations for one feature transfer per active branch. P21 leads at 0.90563 ROC-AUC and drives the 0.90820 blend, with positive leave-one-out contributions from P23 and P22. P19 reaches 0.90043 without current blend weight and has the highest branch runtime, so give it a compact change to its existing encodings.",
+        "global_lessons": [
+          "P21 gained 0.00309 over P17 by adding cross-fitted, degree-weighted resource–manager peer rates with focal-anchor exclusion.",
+          "P23 gained 0.00042 by adding normalized path density and audience coverage to its existing graph features. The earlier alternate-path denial-rate experiment J21 lost 0.00114.",
+          "P22 gained 0.01395 over P15 with cross-fitted class-conditional likelihood features and a shallow histogram calibrator. Its leave-one-out removal costs the blend 0.00061.",
+          "P14 gained 0.01658 with role-profile embeddings, conditional support, and cross-fitted historical logits. P19's additional low-rank interaction gained 0.00026.",
+          "P19 and P17 have 0.97619 OOF error correlation, while P22 contributes at a lower standalone AUC than P19. The final transfers should preserve distinct representations and learning objectives."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "local-access-rates",
+            "family": "Categorical kernel regression",
+            "priority": 3,
+            "strategy": "Estimate approval from similar requests using categorical kernels, support-dependent pooling, hierarchical backoff, and cross-fitted calibration.",
+            "next_action": "confluence",
+            "next_parent_id": 21,
+            "next_partner_id": 23,
+            "next_directive": "In workspace/solution.py, add P23's degree-normalized alternate-path density and weighted audience coverage for the resource–department and resource–role-family-description graphs. Build the graphs within P21's existing inner reference splits for calibration rows and from the full outer training fold for inference. Exclude query endpoints from intermediate paths, use zero for unseen endpoints, and append the four features to P21's existing kernel statistics before refitting its logistic and histogram calibrators."
+          },
+          {
+            "name": "categorical-boosting",
+            "family": "CatBoost",
+            "priority": 3,
+            "strategy": "Model approval with binary log loss and ordered categorical statistics, using resource audience structure and conditional support across the role hierarchy.",
+            "next_action": "confluence",
+            "next_parent_id": 23,
+            "next_partner_id": 21,
+            "next_directive": "In workspace/solution.py, add P21's role-weighted resource–manager peer approval deviation and log weighted support in both anchor directions as numeric CatBoost inputs. Weight peers by degree-adjusted shared neighbors and role agreement, exclude the focal anchor from graph overlap, and exclude same-opposite-anchor requests from the vote. Construct these four features out of fold with stratified inner splits for training rows and full outer-training references for inference. Use zero deviation and support when there are no eligible peers, and reuse the resulting feature matrix across P23's two CatBoost fits."
+          },
+          {
+            "name": "sparse-interactions",
+            "family": "Graph spectral logistic regression",
+            "priority": 2,
+            "strategy": "Represent resource audiences through fold-local graph structure and support-aware sparse encodings. Use class-conditional likelihood features to capture directional resource and role relationships.",
+            "next_action": "confluence",
+            "next_parent_id": 22,
+            "next_partner_id": 23,
+            "next_directive": "In workspace/solution.py, extend P22's class-conditional likelihood and frequency matrix with P23's degree-normalized alternate-path density and weighted audience coverage for the resource–manager and resource–department graphs. Compute the four graph inputs inside P22's existing inner reference splits and use full outer-training graphs for inference. Exclude query endpoints from intermediate paths, map unseen endpoints to zero, and retrain P22's shallow histogram calibrator on the augmented matrix."
+          },
+          {
+            "name": "latent-interactions",
+            "family": "Factorization machine",
+            "priority": 1,
+            "strategy": "Model approval with compact supervised categorical embeddings, emphasizing field-specific resource interactions, role-hierarchy sharing, and support-aware shrinkage.",
+            "next_action": "confluence",
+            "next_parent_id": 19,
+            "next_partner_id": 22,
+            "next_directive": "In workspace/solution.py, add two directional class-conditional log likelihood ratios from P22 for the supported role profile conditioned on RESOURCE and on MGR_ID. Shrink each class-specific conditional distribution toward P22's support-dependent mixture of pooled conditional and class-specific profile marginal probabilities. Use P19's existing inner splits and fold-local count tables for training rows, with full outer-training counts and marginal backoff for inference. Append the two values to the existing historical encoding inputs and retrain the rank-8 and rank-16 factorization machines."
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "source": "kaggle",
+  "mode": "ensemble",
+  "ensemble_method": "ridge_stacking",
+  "bagging_folds": 5,
+  "rows": 19765,
+  "peak_rss_kib": 1802512,
+  "single_winner_oof_metric": 0.6625672196053944,
+  "ensemble_oof_metric": 0.6658840713659862,
+  "standardized_blend": true,
+  "thresholds": [
+    2.89313,
+    3.55191,
+    4.31279,
+    4.84363,
+    5.5479,
+    6.21061,
+    6.92287
+  ],
+  "members": [
+    {
+      "program_id": 24,
+      "branch": "track-catboost",
+      "weight": 0.480559,
+      "oof_metric": 0.6625672196053944
+    },
+    {
+      "program_id": 31,
+      "branch": "track-neural",
+      "weight": 0.279502,
+      "oof_metric": 0.6600738944041054
+    },
+    {
+      "program_id": 30,
+      "branch": "track-additive",
+      "weight": 0.239939,
+      "oof_metric": 0.6569405093858459
+    }
+  ],
+  "task": "prudential_life",
+  "metric_name": "QWK",
+  "direction": "maximize",
+  "program_ids": [
+    24,
+    31,
+    30
+  ]
+}

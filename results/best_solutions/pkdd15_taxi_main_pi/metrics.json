@@ -1,0 +1,59 @@
+{
+  "source": "kaggle",
+  "mode": "ensemble",
+  "ensemble_method": "ridge_stacking",
+  "bagging_folds": 5,
+  "rows": 320,
+  "peak_rss_kib": 9265200,
+  "single_winner_oof_metric": 0.42225547859233026,
+  "ensemble_oof_metric": 0.4157689435924238,
+  "members": [
+    {
+      "program_id": 9,
+      "branch": "tabular-boosting",
+      "weight": 0.200805,
+      "oof_metric": 0.42225547859233026
+    },
+    {
+      "program_id": 27,
+      "branch": "local-trip-analogues",
+      "weight": 0.298298,
+      "oof_metric": 0.42680107162706155
+    },
+    {
+      "program_id": 25,
+      "branch": "trajectory-sequence",
+      "weight": 0.124042,
+      "oof_metric": 0.42763281147802534
+    },
+    {
+      "program_id": 2,
+      "branch": "tabular-boosting",
+      "weight": 0.160561,
+      "oof_metric": 0.4241847459335837
+    },
+    {
+      "program_id": 24,
+      "branch": "conditional-duration",
+      "weight": 0.153017,
+      "oof_metric": 0.44326368046585807
+    },
+    {
+      "program_id": 1,
+      "branch": "baseline",
+      "weight": 0.063277,
+      "oof_metric": 0.6601215843742974
+    }
+  ],
+  "task": "pkdd15_taxi",
+  "metric_name": "RMSLE",
+  "direction": "minimize",
+  "program_ids": [
+    9,
+    27,
+    25,
+    2,
+    24,
+    1
+  ]
+}

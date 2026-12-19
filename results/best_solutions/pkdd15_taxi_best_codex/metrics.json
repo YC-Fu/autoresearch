@@ -1,0 +1,52 @@
+{
+  "source": "kaggle",
+  "mode": "ensemble",
+  "ensemble_method": "ridge_stacking",
+  "bagging_folds": 5,
+  "rows": 320,
+  "peak_rss_kib": 5057376,
+  "single_winner_oof_metric": 0.4199165910731483,
+  "ensemble_oof_metric": 0.41452911609833404,
+  "members": [
+    {
+      "program_id": 27,
+      "branch": "track-landmark-survival",
+      "weight": 0.331723,
+      "oof_metric": 0.4199165910731483
+    },
+    {
+      "program_id": 30,
+      "branch": "track-trajectory-boosting",
+      "weight": 0.376735,
+      "oof_metric": 0.4201806399178248
+    },
+    {
+      "program_id": 1,
+      "branch": "baseline",
+      "weight": 0.078885,
+      "oof_metric": 0.6601215843742974
+    },
+    {
+      "program_id": 25,
+      "branch": "track-spatial-analogues",
+      "weight": 0.110209,
+      "oof_metric": 0.4372018496907752
+    },
+    {
+      "program_id": 9,
+      "branch": "track-trajectory-boosting",
+      "weight": 0.102449,
+      "oof_metric": 0.4310142806496545
+    }
+  ],
+  "task": "pkdd15_taxi",
+  "metric_name": "RMSLE",
+  "direction": "minimize",
+  "program_ids": [
+    27,
+    30,
+    1,
+    25,
+    9
+  ]
+}

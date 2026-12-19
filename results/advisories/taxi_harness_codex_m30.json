@@ -1,0 +1,352 @@
+{
+  "slug": "taxi_harness_codex_m30",
+  "exp_id": "taxi-v55-cv1-gpt62-codex-m-30",
+  "task": "pkdd15_taxi",
+  "branches": [
+    {
+      "name": "track-trajectory-boosting",
+      "family": "gradient-boosted decision trees",
+      "strategy": "Use exposure-weighted LightGBM experts for log1p total duration across prefix maturity regimes. Explore age-conditioned residuals, smooth expert transitions, and interactions between route progress and GPS reliability.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    },
+    {
+      "name": "track-motion-sequence",
+      "family": "neural destination-mixture model",
+      "strategy": "Learn ordered representations of visible GPS motion under active-snapshot exposure weighting. Represent destination uncertainty explicitly and average destination-conditioned duration predictions in log space.",
+      "state": "active",
+      "priority": 2,
+      "stagnation": 0
+    },
+    {
+      "name": "track-spatial-analogues",
+      "family": "local nonparametric regression",
+      "strategy": "Retrieve exposure-weighted historical prefixes with fold-local spatial indices, and use effective neighborhood support to pool locally corrected log-duration estimates across route and context neighborhoods.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    },
+    {
+      "name": "track-landmark-survival",
+      "family": "discrete-time additive survival model",
+      "strategy": "Estimate remaining-duration hazards and an explicit tail from exposure-weighted landmarks. Use partially pooled spatial completion priors and age-dependent motion effects to integrate conditional mean log1p total duration.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    }
+  ],
+  "global_lessons": [
+    "Training on exposure-weighted active prefixes was part of the large first gains in both boosting (P3, +0.22765) and survival (P6, +0.23703); retain that sampling design during confluence.",
+    "Both leaders improved by distinguishing informative motion from ambiguous GPS traces: P22 gained 0.00189 with fix-quality and credible-motion features, and P23 gained 0.00052 with recent-versus-earlier pace, stops, and turns.",
+    "Spatial priors are model-dependent: pooled pickup and completion priors improved survival in P11 and P18, but age-matched spatial duration priors regressed P13 boosting by 0.00508 in J16.",
+    "P22 and P13 have 0.97912 OOF error correlation. The late boosting gain is useful, but another closely related boosting variant is a poor use of the final budget.",
+    "P21 is weaker alone at 0.43775 but has a reported stack leave-one-out drop of 0.02297. Preserve effective-support pooling and local correction rather than judging the analogue branch by standalone rank alone."
+  ],
+  "advisories": [
+    {
+      "id": 1,
+      "trigger": "opening",
+      "at_completed": 0,
+      "status": "ok",
+      "input_tokens": 8947,
+      "output_tokens": 1425,
+      "payload": {
+        "assessment": "P1 scores 0.66012 RMSLE across five purged seasonal folds (fold SD 0.0449; reported overfit gap 0.0781), with the largest error burdens in street hails, one-point prefixes, and trips longer than 1,800 seconds. P1 samples trips uniformly and then samples a prefix uniformly within each trip, which underrepresents long trips relative to on-road snapshots; correcting that mismatch is a shared hypothesis, not yet a validated gain. The four branches will test whether trajectory summaries, ordered motion, historical analogues, or an explicit remaining-time distribution best recover the information missing from P1.",
+        "global_lessons": [
+          "P1's one-point prefixes have RMSLE 2.79273 despite representing only 79 of 3,698 OOF rows; predictions without movement history are a priority.",
+          "Street hails account for 1,252 OOF rows and have RMSLE 0.83927 versus 0.53358 for stand pickups; pickup context should be assessed by call type rather than only in aggregate.",
+          "Trips over 1,800 seconds account for 565 OOF rows and have RMSLE 0.95783, so improvements on typical trips alone may leave a substantial error burden."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-trajectory-boosting",
+            "family": "gradient-boosted decision trees",
+            "priority": 3,
+            "strategy": "Use LightGBM to predict log1p(total seconds) from snapshot-exposure-weighted training prefixes. Explore visible-path summaries such as distance, straightness, stops, and recent versus early speed, together with start and current geography, cyclical Lisbon time, and call-type-aware handling of caller and stand fields. Use explicit missing-motion indicators and enforce the elapsed-time floor after inversion.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-motion-sequence",
+            "family": "temporal convolutional neural network",
+            "priority": 3,
+            "strategy": "Learn from ordered GPS increments and stop patterns using a compact masked temporal encoder that represents both recent motion and the wider route. Fuse it with a pickup and calendar context encoder that can also support one-point or empty prefixes. Train against squared error in log1p(total seconds) with snapshot-exposure sampling and an elapsed-time-constrained output; use bounded multiresolution sequence representations to control GPU cost on long prefixes.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-spatial-analogues",
+            "family": "local nonparametric regression",
+            "priority": 2,
+            "strategy": "Build a fold-local indexed library of historically observed prefixes sampled in proportion to snapshot exposure. Retrieve analogues by elapsed age, pickup geography, cyclical local time, and, when visible, current position and heading; pool adaptively toward broader pickup-context neighborhoods when local support is weak. Use only visible prefix information for matching, average neighbors' log1p total-duration labels, and enforce the elapsed-time floor after inversion.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-landmark-survival",
+            "family": "discrete-time additive survival model",
+            "priority": 2,
+            "strategy": "At each sampled snapshot age, estimate the conditional distribution of remaining duration with binned completion hazards and penalized smooth effects for elapsed age, pickup geography, and cyclical Lisbon time. Condition on visible route progress where available and pool sparse contexts by call type. Fit on exposure-weighted training landmarks, retain an explicit long-duration tail, and return expm1 of the conditional mean of log1p(elapsed plus remaining seconds) to align the distributional prediction with RMSLE.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "trigger": "milestone",
+      "at_completed": 6,
+      "status": "ok",
+      "input_tokens": 18826,
+      "output_tokens": 1578,
+      "payload": {
+        "assessment": "Prioritize P6’s survival model: it has the best single-model RMSLE (0.42309), low fold variability (0.0142), and 64.4% stack weight, which justifies its roughly 319-second mean runtime. Keep boosting as the fast second anchor: the stack selects P3 over the slightly better standalone P5, and their 0.98448 error correlation favors a different age formulation over feature sharing. The stack improves on P6 by only 0.00133, but neither the neural nor the analogue branch has exhausted its options; keep both active at lower priority.",
+        "global_lessons": [
+          "Exposure-aware prefix training combined with visible-route conditioning beat P1 in all four model families, reducing RMSLE from 0.66012 to 0.42309–0.44843; the experiments do not isolate the contribution of exposure weighting.",
+          "P6’s conditional completion hazards and explicit tail delivered the best standalone score and a 0.0073 overfit gap, versus 0.0261 for P3 and 0.0288 for P5.",
+          "P5’s age-baseline residualization improved standalone RMSLE by 0.00097, but the current stack selected P3 instead. With error correlation of 0.98448, there is little evidence that P5 adds a distinct signal.",
+          "P4 had the lowest reported error correlation with P6 among non-baseline models (0.93363), but its 0.44843 standalone RMSLE earned it no stack weight. Diversity alone did not offset the accuracy gap.",
+          "P7 reached 0.44476 with roughly 123-second mean branch runtime, but received no stack weight. The learned motion representation is affordable to explore, not yet a demonstrated ensemble contributor.",
+          "P1 still carries 8.58% stack weight despite its weak standalone score. Its reported LOO drop of 0.23836 is unusually large relative to the stack’s net gain of 0.00133 and should not drive branch allocation on its own."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-landmark-survival",
+            "family": "discrete-time additive survival model",
+            "priority": 3,
+            "strategy": "Estimate remaining-duration hazards and an explicit tail from exposure-weighted landmarks. Explore partially pooled effects of elapsed age, pickup context, and visible motion on the completion distribution; predict the conditional mean of log1p total seconds for RMSLE.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-trajectory-boosting",
+            "family": "gradient-boosted decision trees",
+            "priority": 3,
+            "strategy": "Use exposure-weighted LightGBM models for log1p total duration. Focus on interactions between prefix maturity, pickup context, and visible route progress, with explicit handling of missing motion and a physical elapsed-time floor.",
+            "next_action": "backtrack",
+            "next_parent_id": 3,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, start from P3 and replace its single multi-point LightGBM regressor with two log1p-duration experts for early and established motion. Choose overlapping elapsed-age ranges using training prefixes only, use snapshot-exposure weights in each expert, and blend their log predictions with a smooth age-based transition inside the overlap. Retain the pickup-only prediction path and apply the elapsed-time floor after inversion."
+          },
+          {
+            "name": "track-motion-sequence",
+            "family": "temporal convolutional neural network",
+            "priority": 2,
+            "strategy": "Learn ordered stop, restart, and turning patterns from masked multiresolution GPS increments, with pickup and calendar context for sparse prefixes. Focus capacity on motion motifs that aggregate summaries discard, using exposure-weighted squared log-duration loss and elapsed-constrained predictions.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-spatial-analogues",
+            "family": "local nonparametric regression",
+            "priority": 1,
+            "strategy": "Retrieve exposure-weighted historical prefixes using fold-local spatial indices. Improve analogue quality through route-direction and elapsed-age matching, and use effective neighborhood support to pool sparse matches toward broader pickup contexts when estimating log1p total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "trigger": "milestone",
+      "at_completed": 12,
+      "status": "ok",
+      "input_tokens": 9799,
+      "output_tokens": 1570,
+      "payload": {
+        "assessment": "The portfolio has moved from P1's 0.66012 RMSLE to P11's 0.42144, with stacking reaching 0.41762; prioritize survival for single-model accuracy and boosting for its recent gains at roughly one-third of survival's runtime. Spatial analogues merit more budget despite their weaker standalone score: P12 adds diversity at 118.4 seconds per evaluation, and its reported leave-one-out drop is larger than its weight suggests, though the anomalous baseline drop makes those figures unsuitable as literal marginal gains. The sequence track has improved but still earns no ensemble weight, so give it one destination-mixture pivot rather than another round of convolutional feature tuning.",
+        "global_lessons": [
+          "Exposure-aware prefix sampling was shared by the first large five-fold gains in all four families (P3, P4, P6, and P7), making snapshot-age weighting a portfolio default.",
+          "P11's fold-local pickup-duration and spatial completion priors improved the survival parent by 0.00165; keep training-trip exclusion when estimating target-derived features.",
+          "Within boosting, P13's overlapping age experts improved its parent by 0.00560, more than either age-baseline refinement, but P13 and P3 still have 0.97828 OOF error correlation. Treat age specialization as an accuracy gain, not a diversity gain.",
+          "P8's multiscale pace and stop matching and P12's local correction improved the analogue branch in successive five-fold evaluations. P12 contributes to the stack at 0.43996 standalone, while the better-scoring sequence branch has zero weight.",
+          "P10's turn and progress channels improved the sequence parent by 0.00292 but did not earn a stacking role; the next sequence experiment should change what the model learns, not just add motion channels."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-landmark-survival",
+            "family": "discrete-time additive survival model",
+            "priority": 3,
+            "strategy": "Estimate remaining-duration hazards and an explicit tail from exposure-weighted landmarks. Develop partially pooled spatial completion priors and age-dependent motion effects, then integrate the completion distribution to predict conditional mean log1p total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-trajectory-boosting",
+            "family": "gradient-boosted decision trees",
+            "priority": 3,
+            "strategy": "Use exposure-weighted LightGBM experts to predict log1p total duration across prefix maturity regimes. Explore smooth transitions between regimes and interactions among pickup context, route progress, and motion validity, with an elapsed-time floor.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-motion-sequence",
+            "family": "neural destination-mixture model",
+            "priority": 1,
+            "strategy": "Model destination uncertainty from ordered visible GPS motion and pickup context. Combine destination-conditioned duration estimates in log space so ambiguous prefixes can represent multiple plausible trip outcomes.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, replace P10's direct duration head with a compact destination-mixture head. Define coarse endpoint cells from valid training endpoints only, pooling rare or missing endpoints into an other class. From each sampled prefix, predict cell probabilities and a cell-specific nonnegative offset above log1p elapsed seconds. Train with the existing exposure weights using endpoint cross-entropy and squared log-duration loss for the observed endpoint's expert; use the endpoint only as a training label, never as an input. At inference, average expert predictions in log space using the predicted cell probabilities, then apply expm1. Route pickup-only prefixes through the existing context path into the mixture head."
+          },
+          {
+            "name": "track-spatial-analogues",
+            "family": "local nonparametric regression",
+            "priority": 2,
+            "strategy": "Retrieve exposure-weighted historical prefixes with fold-local spatial indices. Improve matching through route direction, pace, dwell, and prefix age, and use effective neighborhood support to pool sparse matches toward broader pickup contexts and regularize local log-duration corrections.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "trigger": "milestone",
+      "at_completed": 18,
+      "status": "ok",
+      "input_tokens": 10382,
+      "output_tokens": 1184,
+      "payload": {
+        "assessment": "Keep all four families active: P18 leads at 0.42092 RMSLE, while ridge stacking reaches 0.41648 and gives nonzero weight to all four tracks. Prioritize boosting for its recent 0.00435 improvement at 133s per evaluation and survival for the best single score despite its 354s average; retain analogues and motion-sequence models for their reported ensemble contributions at 123s and 184s. With nine evaluations left, pursue distinct sources of improvement rather than feature copying: residual correlations are already high, and the two HIGH_CORR pairs are both within boosting.",
+        "global_lessons": [
+          "Exposure-weighted training on visible prefixes is the shared foundation of the large P3, P6, and P7 gains over P1; training on complete routes alone does not match the snapshot evaluation distribution.",
+          "Age conditioning still pays after the initial gains: P19 improved by 0.00435 with finer sampling of established prefixes and an own-trip-excluded exact-age residual baseline, even though its OOF errors correlate 0.98225 with P13.",
+          "Spatial priors are formulation-dependent: fold-local, group-excluded maps improved survival in P11 and P18, whereas adding age-matched spatial duration priors to boosting in J16 worsened RMSLE by 0.00508.",
+          "P15 improved the neural track by 0.00569 with a package that corrected active-prefix sampling and added geographic sequence features; the evaluation does not isolate either change.",
+          "Standalone rank is not ensemble rank: P17 and P15 are weaker singles but have larger reported LOO drops than P18 or P19. P1's unusually large drop despite its weak standalone score is a reason not to use LOO magnitude as a branch budget formula."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-landmark-survival",
+            "family": "discrete-time additive survival model",
+            "priority": 3,
+            "strategy": "Estimate remaining-duration hazards and an explicit tail from exposure-weighted landmarks. Explore partial pooling for spatial completion rates and age-dependent motion effects, then integrate the completion distribution to estimate conditional mean log1p total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-trajectory-boosting",
+            "family": "gradient-boosted decision trees",
+            "priority": 3,
+            "strategy": "Use exposure-weighted LightGBM experts to predict log1p total duration across prefix maturity regimes. Focus on age-conditioned residuals, smooth transitions between experts, and route-progress interactions that distinguish genuine stops from unreliable GPS motion; enforce the elapsed-time floor.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-spatial-analogues",
+            "family": "local nonparametric regression",
+            "priority": 2,
+            "strategy": "Retrieve exposure-weighted historical prefixes with fold-local spatial indices. Focus on matching route geometry and motion at comparable ages, and use effective neighborhood support to decide when local log-duration estimates should pool toward broader contexts.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-motion-sequence",
+            "family": "neural destination-mixture model",
+            "priority": 2,
+            "strategy": "Learn from ordered visible GPS motion and pickup context under active-snapshot exposure weighting. Focus on representing destination uncertainty in ambiguous prefixes and averaging destination-conditioned duration estimates in log space.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "trigger": "confluence",
+      "at_completed": 22,
+      "status": "ok",
+      "input_tokens": 10797,
+      "output_tokens": 1491,
+      "payload": {
+        "assessment": "P23 survival and P22 boosting are nearly tied as single models (0.42040 and 0.42063 RMSLE), and the archive stack improves to 0.41477. P21's positive leave-one-out drop despite its weaker standalone score argues for preserving the analogue model, while P20 has not entered the current stack. Spend the four remaining evaluations on one feature graft per family: share better descriptions of visible motion without making the models predict duration in the same way.",
+        "global_lessons": [
+          "Training on exposure-weighted active prefixes was part of the large first gains in both boosting (P3, +0.22765) and survival (P6, +0.23703); retain that sampling design during confluence.",
+          "Both leaders improved by distinguishing informative motion from ambiguous GPS traces: P22 gained 0.00189 with fix-quality and credible-motion features, and P23 gained 0.00052 with recent-versus-earlier pace, stops, and turns.",
+          "Spatial priors are model-dependent: pooled pickup and completion priors improved survival in P11 and P18, but age-matched spatial duration priors regressed P13 boosting by 0.00508 in J16.",
+          "P22 and P13 have 0.97912 OOF error correlation. The late boosting gain is useful, but another closely related boosting variant is a poor use of the final budget.",
+          "P21 is weaker alone at 0.43775 but has a reported stack leave-one-out drop of 0.02297. Preserve effective-support pooling and local correction rather than judging the analogue branch by standalone rank alone."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-landmark-survival",
+            "family": "discrete-time additive survival model",
+            "priority": 3,
+            "strategy": "Estimate remaining-duration hazards and an explicit tail from exposure-weighted landmarks. Use partially pooled spatial completion priors and age-dependent motion effects to integrate conditional mean log1p total duration.",
+            "next_action": "confluence",
+            "next_parent_id": 23,
+            "next_partner_id": 22,
+            "next_directive": "In workspace/solution.py, graft P22's GPS-quality features that are not already represented by P23's stop summaries: whole-prefix jump rate, recent jump presence, credible-moving-step fraction, and signed recent progress along the pickup-to-current direction. Compute them from visible fixes only, with a support indicator for signed progress when the window or heading is unavailable. Feed them into P23's age-dependent motion hazard block and retrain the hazard and tail model."
+          },
+          {
+            "name": "track-trajectory-boosting",
+            "family": "gradient-boosted decision trees",
+            "priority": 3,
+            "strategy": "Use exposure-weighted LightGBM experts for log1p total duration across prefix maturity regimes. Explore age-conditioned residuals, smooth expert transitions, and interactions between route progress and GPS reliability.",
+            "next_action": "confluence",
+            "next_parent_id": 22,
+            "next_partner_id": 23,
+            "next_directive": "In workspace/solution.py, add P23's within-prefix motion contrasts to P22's multi-point expert inputs: support-adjusted pace and stop share over the latest six intervals versus the preceding portion of the 32-interval window, plus recent change in pickup distance and recent-versus-earlier turning on consecutive valid moving steps. Include valid-interval counts so short prefixes are distinguishable from genuine stops. Retrain the existing age-regime experts with their log-space blend and elapsed-time floor."
+          },
+          {
+            "name": "track-motion-sequence",
+            "family": "neural destination-mixture model",
+            "priority": 2,
+            "strategy": "Learn ordered representations of visible GPS motion under active-snapshot exposure weighting. Represent destination uncertainty explicitly and average destination-conditioned duration predictions in log space.",
+            "next_action": "confluence",
+            "next_parent_id": 20,
+            "next_partner_id": 23,
+            "next_directive": "In workspace/solution.py, add a compact auxiliary context vector to P20's masked sequence encoder using P23's trailing stationary run, recent-versus-earlier pace and stop contrasts, and recent change in pickup distance. Compute the summaries on visible intervals and include window support so absent history is not treated as zero motion. Concatenate the vector after temporal pooling, before the destination and destination-conditioned duration heads, then retrain the mixture on exposure-weighted active prefixes."
+          },
+          {
+            "name": "track-spatial-analogues",
+            "family": "local nonparametric regression",
+            "priority": 3,
+            "strategy": "Retrieve exposure-weighted historical prefixes with fold-local spatial indices, and use effective neighborhood support to pool locally corrected log-duration estimates across route and context neighborhoods.",
+            "next_action": "confluence",
+            "next_parent_id": 21,
+            "next_partner_id": 22,
+            "next_directive": "In workspace/solution.py, compute P22's repeated-fix rate, jump rate, and credible-moving-step fraction for the historical prefixes and queries. Use these descriptors in a bounded reranking step on the existing pace and route neighbor shortlists, so prefixes with unreliable motion do not dominate matches to clean traces just because their apparent speeds agree. Downweight the quality-distance term when few intervals are observed, then recompute effective support from the reranked kernel weights and retain P21's local ridge correction and broader-neighborhood fallback."
+          }
+        ]
+      }
+    }
+  ]
+}

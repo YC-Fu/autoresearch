@@ -1,0 +1,45 @@
+{
+  "source": "kaggle",
+  "mode": "ensemble",
+  "ensemble_method": "linear_blend",
+  "bagging_folds": 5,
+  "rows": 58921,
+  "peak_rss_kib": 797900,
+  "single_winner_oof_metric": 0.9056274479979094,
+  "ensemble_oof_metric": 0.9086695974454285,
+  "members": [
+    {
+      "program_id": 21,
+      "branch": "local-access-rates",
+      "weight": 0.541875,
+      "oof_metric": 0.9056274479979094
+    },
+    {
+      "program_id": 31,
+      "branch": "categorical-boosting",
+      "weight": 0.15,
+      "oof_metric": 0.9030541175131885
+    },
+    {
+      "program_id": 22,
+      "branch": "sparse-interactions",
+      "weight": 0.1275,
+      "oof_metric": 0.8964554940268612
+    },
+    {
+      "program_id": 27,
+      "branch": "categorical-boosting",
+      "weight": 0.180625,
+      "oof_metric": 0.9006627753918673
+    }
+  ],
+  "task": "amazon_employee_access",
+  "metric_name": "ROC_AUC",
+  "direction": "maximize",
+  "program_ids": [
+    21,
+    31,
+    22,
+    27
+  ]
+}

@@ -1,0 +1,351 @@
+{
+  "slug": "prudential_pi_high30",
+  "exp_id": "prudential-v55-gpt62-high-30",
+  "task": "prudential_life",
+  "branches": [
+    {
+      "name": "track-catboost",
+      "family": "categorical gradient-boosted trees",
+      "strategy": "Model the eight risk classes with native categorical boosting, using fold-fitted categorical encodings and cross-fitted medical and ordinal risk summaries to capture nonlinear underwriting effects.",
+      "state": "active",
+      "priority": 4,
+      "stagnation": 1
+    },
+    {
+      "name": "track-neural",
+      "family": "tabular residual neural network",
+      "strategy": "Use residual networks with categorical embeddings, piecewise-linear continuous features, and medical and missingness representations. Model the risk distribution with hierarchical class probabilities and ordinal scoring objectives.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    },
+    {
+      "name": "track-additive",
+      "family": "penalized ordinal spline generalized additive model",
+      "strategy": "Fit jointly regularized cumulative logits with smooth continuous effects, sparse coded and missingness effects, and pooled medical interactions. Share signal across ordinal thresholds through shrinkage.",
+      "state": "active",
+      "priority": 1,
+      "stagnation": 0
+    },
+    {
+      "name": "track-extra-trees",
+      "family": "randomized tree ensemble",
+      "strategy": "Estimate ordinal risk with regularized randomized trees over raw underwriting features and cross-fitted risk summaries. Use compact medical features to expose interactions that would otherwise require several splits.",
+      "state": "active",
+      "priority": 2,
+      "stagnation": 0
+    }
+  ],
+  "global_lessons": [
+    "Cross-fitted risk summaries improved CatBoost across P7, P21, and P24. P9 also benefited from cross-fitted ridge scores alongside changes to forest regularization.",
+    "CatBoost P24 gained 0.00046 QWK over P21 after adding a shallow medical LightGBM score. The narrower Response 8 versus 6–7 medical score in J10 and the BMI-dependent medical tail scores in J14 both regressed.",
+    "Neural P23 gained 0.00075 QWK over P18 with hierarchical class probabilities and group supervision. Its 0.00254 leave-one-out drop confirms its contribution to the current blend.",
+    "P24 and P23 have OOF error correlation of 0.96498 and both contribute to the blend. The within-family pairs P24/P2 and P23/P14 exceed 0.975, making cross-family feature transfers the better use of the remaining evaluations.",
+    "Additive P19 gained 0.00054 QWK over its parent by refining keyword burden and pooling keyword co-occurrence effects. The expected-response loss in J11 and adjacent-threshold slope shrinkage in J22 both regressed."
+  ],
+  "advisories": [
+    {
+      "id": 1,
+      "trigger": "opening",
+      "at_completed": 0,
+      "status": "ok",
+      "input_tokens": 10486,
+      "output_tokens": 984,
+      "payload": {
+        "assessment": "P1 scores 0.65534 QWK across five folds, with a fold standard deviation of 0.0059 and an overfit gap of 0.02377. Responses 1, 6, and 2 contribute the most to its weighted absolute-error diagnostic, and the two reported higher-BMI slices score 0.505 and 0.570 QWK. The opening portfolio uses four distinct ways to model applicant-level tabular data, with probability outputs that preserve information for the evaluator’s nested stacking.",
+        "global_lessons": [
+          "P1 is the only evaluated model. Its five-fold QWK of 0.65534 is the reference for branch gains, and ensemble complementarity remains unmeasured.",
+          "Responses 1 and 2 have baseline MAEs of 2.58 and 2.12. Response 6 has a lower MAE of 1.35 but contributes the second-largest share of weighted absolute error because it is more common.",
+          "The BMI >= 0.56 slice contains 19.38% of applicants and has P1 QWK of 0.505, making it a substantial subgroup for diagnosing changes in model behavior."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-catboost",
+            "family": "categorical gradient-boosted trees",
+            "priority": 4,
+            "strategy": "Use CatBoost with an eight-class probabilistic objective to capture category-specific and nonlinear underwriting patterns. Explore categorical representations of Product_Info_2 and its letter and digit components, selected coded history fields, native numeric missingness, and interactions among body measurements and medical history. Return the full eight-class distribution.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-neural",
+            "family": "tabular residual neural network",
+            "priority": 3,
+            "strategy": "Use a compact residual MLP with embeddings for product and selected coded categories, normalized continuous inputs, explicit missingness masks, and sparse medical keyword indicators. Learn shared representations across the seven ordinal thresholds through a probability head that guarantees nonincreasing exceedance probabilities and a cumulative binary loss. Explore regularization and interactions between medical keywords, missingness patterns, and body measurements.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-additive",
+            "family": "penalized ordinal spline generalized additive model",
+            "priority": 2,
+            "strategy": "Use penalized cumulative-link models with spline effects for BMI, weight, height, age, and other continuous fields, alongside categorical, keyword, and missingness effects. Explore a small set of smooth interactions such as BMI with age and regularized threshold-specific effects where proportional odds is too restrictive. Return coherent seven-threshold exceedance probabilities.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-extra-trees",
+            "family": "extremely randomized forest",
+            "priority": 2,
+            "strategy": "Fit a multi-output Extra Trees regressor to the seven nested binary threshold indicators. Shared splits optimize separation across ordinal boundaries, and averaging leaf frequencies preserves nonincreasing exceedance probabilities. Explore leaf-size and feature-subsampling regularization with one-hot product features, medical keyword counts, and explicit missingness indicators to capture local interactions.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "trigger": "milestone",
+      "at_completed": 10,
+      "status": "ok",
+      "input_tokens": 10460,
+      "output_tokens": 1405,
+      "payload": {
+        "assessment": "CatBoost leads at 0.66178 QWK, and the four-member blend reaches 0.66589, a gain of 0.00411 over the best single model. The additive and neural models have measurable leave-one-out contributions, while Extra Trees averages just 134.5 seconds per evaluation and its best candidate has zero ensemble weight and a 0.0608 overfit gap. Give CatBoost the highest priority, revisit the ensemble-contributing neural checkpoint with a different ordinal objective, and use the forest slot to test a local estimator.",
+        "global_lessons": [
+          "P2 improved on P1 by 0.00383 QWK with CatBoost multiclass probabilities and engineered inputs, yet its OOF error correlation with P7 is 0.98351. The two CatBoost versions provide limited error diversity.",
+          "P7 gained 0.00261 over P2 after adding cross-fitted medical tail scores and rare-category pooling. The additional score separating Response 8 from Responses 6 and 7 produced a 0.00003 regression.",
+          "The additive P4 scored 0.65565 with a 0.0080 overfit gap and a 0.00138 ensemble leave-one-out drop. The subsequent product-amount and family-history feature package lost 0.00056 QWK.",
+          "Neural P10 improved on P3 by 0.00175 QWK across two iterations, and their OOF errors correlate at 0.97381. The blend retained P3, whose removal costs 0.00157 QWK, while P10 has zero blend weight.",
+          "P9 recovered 0.02181 QWK over its forest parent after adding cross-fitted ridge features and changing forest regularization. Its 0.0608 overfit gap and zero blend weight weaken the case for further forest capacity tuning."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-catboost",
+            "family": "categorical gradient-boosted trees",
+            "priority": 4,
+            "strategy": "Use CatBoost multiclass probabilities with native product and history categories, fold-fitted rare-level pooling, missingness and body-measure interactions, and cross-fitted medical representations of ordinal risk.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-neural",
+            "family": "tabular residual neural network",
+            "priority": 3,
+            "strategy": "Use compact residual networks with learned categorical embeddings and explicit continuous, missingness, and sparse medical representations. Explore distributional objectives that model ordinal distance and yield coherent probabilities for the evaluator.",
+            "next_action": "backtrack",
+            "next_parent_id": 3,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, start from P3 and replace its cumulative head with an eight-class softmax. Train with categorical cross-entropy plus an equally weighted ranked probability score, computed as the mean squared error of the seven cumulative exceedance probabilities against the corresponding threshold indicators. Return the eight probabilities ordered by Response."
+          },
+          {
+            "name": "track-additive",
+            "family": "penalized ordinal spline generalized additive model",
+            "priority": 2,
+            "strategy": "Use shrinkage across cumulative logits to combine smooth continuous effects, sparse coded and missingness effects, and a limited set of regularized interactions. Model threshold-specific departures from shared effects and return coherent exceedance probabilities.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-extra-trees",
+            "family": "local nonparametric ordinal probability estimator",
+            "priority": 2,
+            "strategy": "Estimate ordinal risk from neighborhoods of similar applicants using fold-fitted distances over body measurements, product attributes, and sparse medical profiles. Use distance weighting and probability shrinkage to control variance in sparse neighborhoods.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, replace the P1 model with a two-stage nearest-neighbor estimator. Fit empirical rank transformations on training-fold age, height, weight, BMI, and Product_Info_4, using training-fold median ranks for missing values. Retrieve 256 training neighbors per query with a KD-tree in this five-dimensional space, then rerank those candidates using rank distance, a Product_Info_2 letter mismatch penalty, Jaccard distance over medical keyword flags with an empty-empty distance of zero, and missingness-mask disagreement. Convert the 64 closest candidates into an eight-class histogram with distance weights normalized to sum to 64, add eight pseudocounts distributed according to training-fold class frequencies, and normalize each row. Process validation and optional test queries in batches."
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "trigger": "stagnation",
+      "at_completed": 19,
+      "status": "ok",
+      "input_tokens": 11112,
+      "output_tokens": 1274,
+      "payload": {
+        "assessment": "P21 leads single models at 0.66211, a 0.00677 gain over P1, and the current Ridge stack reaches 0.66631 using P7 as its CatBoost member. Neural and additive earn 25.39% and 16.73% of the stack weight at mean runtimes of 275s and 178s versus CatBoost's 329s, so both merit continued investment. P9 still contributes 12.77% of stack weight, but its 0.0608 overfit gap and two unsuccessful neighborhood follow-ups warrant pivoting the stagnant track to a regularized kernel classifier.",
+        "global_lessons": [
+          "Cross-fitted risk summaries transferred across tree families. P7 improved CatBoost by 0.00261 with medical tail scores, and P9 reached 0.65641 with three ridge summaries feeding Extra Trees. P21 added a broader ordinal ridge score for a further 0.00033 gain.",
+          "Eight-class probabilities support competitive ordinal models. CatBoost's P2 gained 0.00383 over P1, and the neural P18 package combined class cross-entropy with a cumulative probability loss to reach 0.65813 with a 0.0118 overfit gap.",
+          "Refining keyword burden and co-occurrence improved the additive model by 0.00054 in P19, while P16's residual-selected medical interactions produced essentially flat QWK. The tested pooled interactions gave a clearer return.",
+          "Single-model rank misses ensemble value. P19 and P9 both score below P18 individually, yet their reported Ridge-stack LOO drops are 0.01012 and 0.00990 versus 0.00818 for P18.",
+          "Within-family improvements left OOF errors highly correlated. P7 and P2 correlate at 0.98351, and P18 and P3 at 0.98245. New experiments should seek diversity through different representations or objectives."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-catboost",
+            "family": "categorical gradient-boosted trees",
+            "priority": 4,
+            "strategy": "Model all eight classes with CatBoost using native categorical inputs, fold-fitted rare-level pooling, and cross-fitted summaries that capture medical risk alongside nonlinear body and product effects.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-neural",
+            "family": "tabular residual neural network",
+            "priority": 3,
+            "strategy": "Use compact residual networks with categorical embeddings, piecewise-linear continuous features, and explicit medical and missingness inputs. Explore class probability objectives that balance exact-class likelihood with ordinal distance.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-additive",
+            "family": "penalized ordinal spline generalized additive model",
+            "priority": 3,
+            "strategy": "Use jointly regularized cumulative logits with smooth continuous effects and sparse coded and missingness effects. Explore pooled medical burden interactions and shrink threshold-specific slopes toward shared effects.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-extra-trees",
+            "family": "regularized kernel classification",
+            "priority": 2,
+            "strategy": "Estimate ordinal risk distributions with regularized kernel models that capture smooth interactions between body measurements and medical profiles. Explore feature-block scaling and kernel bandwidth to control how broadly the model shares information across applicants.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "Restart from P1 in workspace/solution.py and implement an L2-regularized multinomial logistic classifier with a sparse linear feature block and a 256-component random Fourier feature block. Use fold-fitted one-hot codes, medical keywords, and missingness flags for the linear block. Build the RBF approximation from imputed and scaled BMI, age, height, weight, and Product_Info_4 together with a separately scaled medical keyword and grouped missingness block. Set the RBF bandwidth from median pairwise distance on a training-only subsample so the 48 keyword flags do not dominate the body measurements. Return eight class probabilities in Response order and run check_solution.py to verify Fold-0 QWK, overfit gap, and runtime."
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "trigger": "milestone",
+      "at_completed": 22,
+      "status": "ok",
+      "input_tokens": 11296,
+      "output_tokens": 1297,
+      "payload": {
+        "assessment": "The archive blend reaches 0.66636 QWK, gaining 0.00426 over P21, with the largest leave-one-out drops coming from CatBoost P21, neural P23, and Extra Trees P9. With six evaluations left, prioritize CatBoost and neural, give the former forest track one kernel pivot, and lower the additive track's priority given its smaller blend contribution and modest recent gains. CatBoost has the highest average runtime at 329 seconds per evaluation, so use Fold-0 to screen costly changes before committing a full evaluation.",
+        "global_lessons": [
+          "Cross-fitted ridge scores improved both tree pipelines. Medical tail scores and rare-level pooling jointly added 0.00261 QWK in CatBoost P7, and ridge score features paired with forest regularization added 0.02181 over P9's parent. Adding the spline-based ordinal ridge score to CatBoost then gained 0.00033.",
+          "The neural ranked probability score and exact-class likelihood formulation in P18 gained 0.00377 QWK over its parent. P23's grouped probability head and auxiliary group loss gained another 0.00075 over P18 and contributed a 0.00138 leave-one-out drop in the blend.",
+          "P9's 0.00111 leave-one-out drop at 0.65641 single-model QWK shows that the forest still contributes to the archive blend despite its 0.0608 overfit gap. Subsequent ordinal split and neighborhood changes produced no validated gain.",
+          "The additive model gained 0.00054 QWK from pooled keyword burden interactions in P19. Squared expected-response loss and rarity-weighted threshold shrinkage regressed, while P19 retained a 0.00056 leave-one-out contribution.",
+          "OOF error correlations of 0.98063 for CatBoost P21–P2 and 0.97662 for neural P23–P14 favor spending new evaluations on different objectives or representations within those tracks."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-catboost",
+            "family": "categorical gradient-boosted trees",
+            "priority": 4,
+            "strategy": "Model all eight classes with CatBoost using native categorical inputs, fold-fitted rare-level pooling, and cross-fitted medical and ordinal risk summaries that capture nonlinear body and product effects.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-neural",
+            "family": "tabular residual neural network",
+            "priority": 3,
+            "strategy": "Use compact residual networks with categorical embeddings, piecewise-linear continuous inputs, and explicit medical and missingness features. Explore hierarchical class probabilities and objectives that combine exact-class likelihood with ordinal distance.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "track-extra-trees",
+            "family": "regularized kernel ordinal model",
+            "priority": 2,
+            "strategy": "Estimate ordinal risk distributions with low-rank kernels that capture smooth interactions across body measurements, product attributes, and medical profiles. Explore feature-block scaling, kernel bandwidth, and regularization to control how information is shared across applicants.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, replace P1's estimator with ridge regression on seven exceedance targets using a 512-component Nyström RBF approximation. Build fold-fitted input blocks for quantile-scaled body and product measurements, one-hot product and supported medical history codes, and keyword flags, burden, and missingness. Scale each block by its training-fold root mean squared row norm, initialize the bandwidth from the median squared distance on sampled training pairs, and fit landmarks on the training fold. Solve the seven ridge targets jointly, clip and project each row to nonincreasing probabilities, and return the N-by-7 matrix. Use Fold-0 to screen QWK, overfit gap, and runtime."
+          },
+          {
+            "name": "track-additive",
+            "family": "penalized ordinal spline generalized additive model",
+            "priority": 1,
+            "strategy": "Use jointly regularized cumulative logits with smooth continuous effects, sparse coded and missingness effects, and pooled medical burden interactions. Share signal across thresholds through shrinkage toward common effects.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "trigger": "confluence",
+      "at_completed": 24,
+      "status": "ok",
+      "input_tokens": 11348,
+      "output_tokens": 1454,
+      "payload": {
+        "assessment": "The archive blend reaches 0.66645 QWK, 0.00388 above P24, with the largest leave-one-out drops coming from CatBoost P24 and neural P23. With four evaluations left, give each family one feature transfer from a complementary branch and use P9 as the forest parent because it remains that track's validated best after the kernel pivot. Prioritize CatBoost and neural, which have the strongest archive contributions, and focus the forest and additive runs on feature representations their current models can exploit.",
+        "global_lessons": [
+          "Cross-fitted risk summaries improved CatBoost across P7, P21, and P24. P9 also benefited from cross-fitted ridge scores alongside changes to forest regularization.",
+          "CatBoost P24 gained 0.00046 QWK over P21 after adding a shallow medical LightGBM score. The narrower Response 8 versus 6–7 medical score in J10 and the BMI-dependent medical tail scores in J14 both regressed.",
+          "Neural P23 gained 0.00075 QWK over P18 with hierarchical class probabilities and group supervision. Its 0.00254 leave-one-out drop confirms its contribution to the current blend.",
+          "P24 and P23 have OOF error correlation of 0.96498 and both contribute to the blend. The within-family pairs P24/P2 and P23/P14 exceed 0.975, making cross-family feature transfers the better use of the remaining evaluations.",
+          "Additive P19 gained 0.00054 QWK over its parent by refining keyword burden and pooling keyword co-occurrence effects. The expected-response loss in J11 and adjacent-threshold slope shrinkage in J22 both regressed."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "track-catboost",
+            "family": "categorical gradient-boosted trees",
+            "priority": 4,
+            "strategy": "Model the eight risk classes with native categorical boosting, using fold-fitted categorical encodings and cross-fitted medical and ordinal risk summaries to capture nonlinear underwriting effects.",
+            "next_action": "confluence",
+            "next_parent_id": 24,
+            "next_partner_id": 23,
+            "next_directive": "In workspace/solution.py, port the common repeated-value indicators from the numeric preprocessing in P23's neural lineage. Fit the recurring-value lists on the training fold for Product_Info_4 and nonbinary numeric medical-history fields, then append the indicators to P24's CatBoost inputs. Reuse the existing missingness indicators and cross-fitted risk features, retrain the eight-class model, and return class probabilities in Response order."
+          },
+          {
+            "name": "track-neural",
+            "family": "tabular residual neural network",
+            "priority": 3,
+            "strategy": "Use residual networks with categorical embeddings, piecewise-linear continuous features, and medical and missingness representations. Model the risk distribution with hierarchical class probabilities and ordinal scoring objectives.",
+            "next_action": "confluence",
+            "next_parent_id": 23,
+            "next_partner_id": 24,
+            "next_directive": "In workspace/solution.py, add P24's two ridge medical tail scores to P23's continuous input block and direct logit path. Use the sparse medical design with one-hot history codes, keyword flags, and numeric-history observation flags. Within each neural member, generate scores for fitting rows by inner cross-fitting, then refit the ridge encoders on that member's fitting rows to score its early-stopping split and external validation or test rows. Retrain the hierarchical network and return its eight joint class probabilities."
+          },
+          {
+            "name": "track-extra-trees",
+            "family": "randomized tree ensemble",
+            "priority": 2,
+            "strategy": "Estimate ordinal risk with regularized randomized trees over raw underwriting features and cross-fitted risk summaries. Use compact medical features to expose interactions that would otherwise require several splits.",
+            "next_action": "confluence",
+            "next_parent_id": 9,
+            "next_partner_id": 19,
+            "next_directive": "In workspace/solution.py, append P19's keyword co-occurrence features to P9's forest inputs. For each active keyword, encode whether any other keyword is present and multiply its flag by the bounded log count of other findings. Retain P9's three cross-fitted ridge summaries and refit the regularized forest with its existing prediction interface."
+          },
+          {
+            "name": "track-additive",
+            "family": "penalized ordinal spline generalized additive model",
+            "priority": 1,
+            "strategy": "Fit jointly regularized cumulative logits with smooth continuous effects, sparse coded and missingness effects, and pooled medical interactions. Share signal across ordinal thresholds through shrinkage.",
+            "next_action": "confluence",
+            "next_parent_id": 19,
+            "next_partner_id": 24,
+            "next_directive": "In workspace/solution.py, add P24's shallow LightGBM medical risk score as a single standardized covariate in P19's cumulative-logit design. Generate training scores by five-fold inner cross-fitting on the sparse medical inputs, observed numeric history values, and total keyword count. Refit the auxiliary model on the full training fold for validation and test scores and use the allocated CPU thread count. Give the new covariate a shared coefficient with strongly shrunk threshold-specific deviations, then return the existing seven monotone exceedance probabilities."
+          }
+        ]
+      }
+    }
+  ]
+}

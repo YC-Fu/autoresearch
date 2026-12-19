@@ -1,0 +1,347 @@
+{
+  "slug": "taxi_full_pi_m30",
+  "exp_id": "taxi-v55-cv1-gpt62-medium-30",
+  "task": "pkdd15_taxi",
+  "branches": [
+    {
+      "name": "tabular-boosting",
+      "family": "Extremely randomized regression forest",
+      "strategy": "Estimate conditional mean log total duration with randomized regression trees trained on snapshot-weighted prefixes, using multiscale route, geography, and local-time summaries.",
+      "state": "active",
+      "priority": 2,
+      "stagnation": 0
+    },
+    {
+      "name": "trajectory-sequence",
+      "family": "Distributional temporal convolutional network",
+      "strategy": "Learn conditional trip duration from ordered GPS motion, multiscale temporal representations, spatial embeddings, and trip metadata, targeting the conditional mean of log total duration.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 0
+    },
+    {
+      "name": "local-trip-analogues",
+      "family": "Kernel-weighted nearest-neighbor regression",
+      "strategy": "Estimate conditional mean log duration with survival-conditioned route kernels, adaptive neighborhoods, and regularized local corrections supported by historical trips at the observed age.",
+      "state": "active",
+      "priority": 3,
+      "stagnation": 1
+    },
+    {
+      "name": "conditional-duration",
+      "family": "Discrete-time survival generalized additive model",
+      "strategy": "Estimate interval completion hazards with penalized smooth effects of observed age, geography, motion, and dispatch context, then integrate over the completion-time distribution to predict mean log total duration.",
+      "state": "active",
+      "priority": 2,
+      "stagnation": 1
+    }
+  ],
+  "global_lessons": [
+    "Snapshot-compatible prefix sampling and elapsed-age conditioning are shared by the first validated wins across all four branches. Each of those programs improved on P1 by more than 0.21 RMSLE.",
+    "Prefix motion summaries improved the temporal network in P8 by 0.00643 and the hazard GAM in P7 by 0.00191. Recent radial progress and path efficiency were also among the additions in the P9 CatBoost win of 0.00130.",
+    "The analogue estimator gained 0.00231 from P14's regularized local slope. Adding progress to the broad origin-time index in P23 gained 0.00003, favoring a local correction as the first place to test transferred motion summaries.",
+    "P20's trip-level cross-fitted endpoint-to-exposure maps improved the hazard GAM by 0.00247. The related endpoint-frequency experiment J16 regressed in CatBoost, so the evidence supports transferring P20's specific exposure-normalized encoding without assuming it will generalize across families.",
+    "P17's bilinearly interpolated one-kilometer spatial embeddings improved the temporal network by 0.00228, supporting smooth spatial conditioning alongside ordered motion features."
+  ],
+  "advisories": [
+    {
+      "id": 1,
+      "trigger": "opening",
+      "at_completed": 0,
+      "status": "ok",
+      "input_tokens": 9654,
+      "output_tokens": 1042,
+      "payload": {
+        "assessment": "P1 is the only evaluated model, with five-fold RMSLE of 0.66012 and a fold standard deviation of 0.0449, so cross-branch OOF diversity has yet to be measured. Its largest reported weighted error impact is on street hails, with one-point prefixes and trips over 1,800 seconds close behind. The four tracks bring different assumptions to those slices through tabular interactions, ordered trajectory dynamics, local analogues, and a conditional duration distribution.",
+        "global_lessons": [],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "tabular-boosting",
+            "family": "CatBoost gradient-boosted trees",
+            "priority": 3,
+            "strategy": "Predict log1p total duration from snapshot-sampled training prefixes. Learn interactions among elapsed time, Porto origin and current-location cells, Lisbon-local departure and observation time, recent motion, and whole-prefix geometry. Use call-type-aware categorical encodings for origin stand, origin call, and taxi identity with frequency-aware handling of sparse IDs. Treat one-point prefixes as a distinct information regime and enforce the elapsed-time lower bound on predictions.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "trajectory-sequence",
+            "family": "Masked temporal convolutional network",
+            "priority": 3,
+            "strategy": "Learn ordered motion patterns from observed GPS displacements, stops, and heading changes, combining a recent high-resolution window with a downsampled view of the earlier prefix and embeddings for absolute origin, current position, and local time. Train on snapshot-matched prefixes with squared log-space error and a nonnegative remaining-duration output that enforces the elapsed-time floor. Use a metadata and origin pathway that remains informative when no movement is visible. Bound sequence lengths and use GPU batches to control fold runtime.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-trip-analogues",
+            "family": "Kernel-weighted nearest-neighbor regression",
+            "priority": 2,
+            "strategy": "Estimate the conditional mean of log1p total duration from comparable historical prefixes using fold-local spatial indexes and adaptive neighborhood bandwidths. Match on observed age, origin, current location, circular local time, and motion when available. Use age-compatible prefixes from completed training trips that could still be underway at the query age. For one-point and sparse routes, back off from fine neighborhoods to broader origin, call-type, and time-of-week neighborhoods.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "conditional-duration",
+            "family": "Discrete-time survival generalized additive model",
+            "priority": 2,
+            "strategy": "Estimate a conditional completion hazard from snapshot-weighted training prefixes using penalized smooth effects of observed age, future time since observation, cyclic Lisbon-local time, and coarse geography, with pooled effects for call type and prefix motion. Represent immediate completion and the long-duration tail with duration bins that widen over the forecast horizon. Convert the fitted distribution to seconds by exponentiating the expected log1p total duration and subtracting one, which targets RMSLE and respects the observed elapsed-time floor.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "trigger": "milestone",
+      "at_completed": 6,
+      "status": "ok",
+      "input_tokens": 10140,
+      "output_tokens": 1099,
+      "payload": {
+        "assessment": "Keep all four families active and give CatBoost and local analogues first priority at this milestone. Ridge stacking reaches 0.41804 RMSLE versus 0.42355 for the best single model, with the analogue branch carrying the largest reported weight at 0.3077 and showing lower error correlation with P6 (0.94377) than the two CatBoost versions show with each other (0.98604). Average evaluation runtimes range from 219 to 261 seconds, so the main bottleneck is finding complementary accuracy gains, and the sequence branch has had only one evaluation to establish its ensemble value.",
+        "global_lessons": [
+          "The first model from each family substantially improved on P1's 0.66012 RMSLE, with scores between 0.42418 and 0.44993 across four distinct uses of snapshot-compatible training data.",
+          "CatBoost's residual log-duration target and richer motion summaries jointly improved RMSLE from 0.42418 to 0.42355 and reduced the overfit gap from 0.0056 to 0.0020. The two versions' 0.98604 OOF error correlation argues against prioritizing further near-duplicates for ensemble diversity.",
+          "P5's age-conditioned route matching achieved 0.42980 RMSLE and earned the largest stacking weight. Its 0.0187 overfit gap was also the largest among the current branch leaders, making validation performance the better guide for neighborhood and shrinkage changes.",
+          "Adding smooth motion-by-stage interactions improved the survival model from 0.44993 to 0.44803. P7 earned a 0.1379 stacking weight despite having the weakest standalone score among the four branch leaders.",
+          "The first temporal convolution model achieved 0.43772 RMSLE with a 0.0061 overfit gap and received zero stacking weight. Its 0.94265 error correlation with P5 and 0.96723 correlation with P6 support judging future sequence variants on complementary errors as well as standalone RMSLE."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "tabular-boosting",
+            "family": "CatBoost gradient-boosted trees",
+            "priority": 3,
+            "strategy": "Model total duration in log space from snapshot-weighted prefixes, using elapsed time as a reference for moving trips. Explore interactions among trip stage, route geometry, spatial context, and Lisbon-local time. Use a distinct one-point regime with pooled metadata and origin features, and enforce the elapsed-time floor.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "trajectory-sequence",
+            "family": "Masked temporal convolutional network",
+            "priority": 2,
+            "strategy": "Learn ordered motion across the visible prefix at multiple time scales, emphasizing transitions in speed, stopping, and heading that aggregate features can miss. Combine the sequence representation with origin and time metadata for sparse prefixes, and optimize squared log-duration error through a nonnegative remaining-duration output.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "local-trip-analogues",
+            "family": "Kernel-weighted nearest-neighbor regression",
+            "priority": 3,
+            "strategy": "Estimate expected log1p total duration from fold-local historical prefixes that survive to the observed age. Explore route similarity and adaptive bandwidths across ages and neighborhood densities, with support-aware shrinkage to broader origin, time, and call-type neighborhoods where route matches are sparse.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "conditional-duration",
+            "family": "Discrete-time survival generalized additive model",
+            "priority": 2,
+            "strategy": "Model the conditional completion hazard with penalized smooth effects that vary by forecast horizon and observation age. Capture how route progress and stopping behavior affect near-term completion and the duration tail, pooling sparse geographic and call-type effects. Predict from the conditional expectation of log1p total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "trigger": "milestone",
+      "at_completed": 12,
+      "status": "ok",
+      "input_tokens": 10463,
+      "output_tokens": 1083,
+      "payload": {
+        "assessment": "The stack reaches 0.41764 RMSLE against P9’s 0.42226, with the local analogue and conditional duration branches both contributing despite weaker standalone scores. P9 and P2 have 0.98603 OOF error correlation, while P12 has zero stack weight and correlates 0.97088 with P9, so feature sharing is unlikely to address the current diversity bottleneck. Boosting has the fastest mean evaluation time at 223.4 seconds, and the sequence branch takes 301.6 seconds on average, making a single change in its predictive formulation a better use of budget than another pooling refinement.",
+        "global_lessons": [
+          "Training on prefixes that reflect snapshot exposure was part of the first validated improvement in all four families, with gains of about 0.21 to 0.24 RMSLE over P1.",
+          "Prefix-bounded motion summaries improved boosting, sequence modeling, and survival modeling. Stop behavior, path progress, and route directness recur across those wins.",
+          "More detailed motion features show diminishing returns. P9 gained 0.00130 RMSLE before the next boosting refinement regressed by 0.00013, and adding time and multiscale motion to analogue retrieval regressed by 0.00071.",
+          "Standalone rank misses ensemble value. P5 carries 0.3011 stack weight and has 0.94411 error correlation with P9, while P11 carries 0.1338 weight despite its 0.44693 standalone RMSLE.",
+          "The current sequence model improved from 0.43772 to 0.43039 across three evaluations, but its latest gain was only 0.00089 and the stack assigns it zero weight."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "local-trip-analogues",
+            "family": "Kernel-weighted nearest-neighbor regression",
+            "priority": 3,
+            "strategy": "Estimate conditional mean log duration from historical routes that survive to the observed age. Explore support-aware route matching, adaptive bandwidths, and shrinkage toward broader origin and time neighborhoods when close route matches are sparse.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "tabular-boosting",
+            "family": "CatBoost gradient-boosted trees",
+            "priority": 3,
+            "strategy": "Model log total duration from snapshot-weighted prefixes with an age-dependent reference for moving trips. Explore route geometry, spatial context, and Lisbon-local time interactions, with a separate one-point regime and the elapsed-time floor.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "trajectory-sequence",
+            "family": "Distributional temporal convolutional network",
+            "priority": 1,
+            "strategy": "Learn conditional completion-time distributions from ordered prefix motion and trip metadata. Use distributional supervision to distinguish imminent completion from longer continuations and predict total duration from the conditional mean in log space.",
+            "next_action": "pivot",
+            "next_parent_id": 12,
+            "next_partner_id": null,
+            "next_directive": "In workspace/solution.py, replace P12’s scalar remaining-duration head and squared-log training objective with a softmax head over bins of log1p(total seconds) minus log1p(elapsed seconds). Train it with the existing snapshot importance weights and cross-entropy. Estimate each bin’s representative log increment from weighted training targets within the fold, including the open upper bin. At inference, add the probability-weighted mean log increment to log1p(elapsed seconds) and convert to seconds."
+          },
+          {
+            "name": "conditional-duration",
+            "family": "Discrete-time survival generalized additive model",
+            "priority": 2,
+            "strategy": "Estimate horizon-specific completion hazards using penalized smooth effects of trip age, route progress, stopping behavior, and geography. Pool sparse spatial and dispatch effects and derive the prediction from the conditional mean of log total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "trigger": "milestone",
+      "at_completed": 18,
+      "status": "ok",
+      "input_tokens": 10800,
+      "output_tokens": 1282,
+      "payload": {
+        "assessment": "Ridge stacking reaches 0.41598 RMSLE, improving on P9 by 0.00628. P14 and P17 offer the clearest diversity among the stronger models with an OOF error correlation of 0.94085, while P9 and P2 are highly redundant at 0.98603. Pivot the stagnant CatBoost track to an extremely randomized forest, prioritize the local analogue and sequence tracks, and give the faster survival track a lower priority given its 0.44693 standalone score and positive reported leave-one-out contribution.",
+        "global_lessons": [
+          "Exposure-aware prefix training and a dedicated one-point model formed part of P2's 0.23594 improvement over P1. The validation design rewards matching the distribution of trips observed in progress.",
+          "Short-window path efficiency, signed radial progress, and stop transitions jointly improved CatBoost by 0.00130 in P9. Richer stop matching regressed by 0.00029 in the local analogue track, so the value of these signals depends on how the model uses them.",
+          "An adaptive, clipped local ridge correction improved the analogue model by 0.00231 and improved the ensemble by 0.00137. P14 has the highest reported stacking weight at 0.2958.",
+          "Adding observed path distance, stop rates, and usable GPS coverage to the sequence representation improved P8 by 0.00643. Interpolated spatial embeddings later improved P17 by 0.00228.",
+          "Geography-conditioned motion and dispatch effects improved the survival model by 0.00110. P11 still carries a stacking weight of 0.1518 despite its weaker standalone RMSLE."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "local-trip-analogues",
+            "family": "Kernel-weighted nearest-neighbor regression",
+            "priority": 3,
+            "strategy": "Estimate conditional mean log duration from historical trips that survive to the observed age. Explore route representations, adaptive neighborhoods, and regularized local corrections that shrink toward broader spatial and departure-time estimates when route support is sparse.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "trajectory-sequence",
+            "family": "Distributional temporal convolutional network",
+            "priority": 3,
+            "strategy": "Learn conditional completion-time distributions from ordered GPS motion, spatial embeddings, and trip metadata. Explore multiscale temporal representations, distributional objectives, and efficient training to estimate the conditional mean of log total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          },
+          {
+            "name": "tabular-boosting",
+            "family": "Extremely randomized regression forest",
+            "priority": 2,
+            "strategy": "Estimate conditional mean log total duration with randomized regression trees trained on snapshot-weighted prefixes. Explore leaf regularization, feature subsampling, and multiscale route and time summaries to capture interactions across trip stages.",
+            "next_action": "pivot",
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": "Replace the baseline estimator in workspace/solution.py with separate ExtraTreesRegressor models for one-point and moving prefixes. For one-point training, sample positive-duration trips uniformly and use their first GPS fix. For moving training, sample trips in proportion to their number of eligible moving prefixes and draw one cutoff uniformly from the ages strictly before completion. Train the one-point model on log1p total seconds and the moving model on the residual from log1p(elapsed seconds + 300). Use Lisbon-local cyclic departure time, dispatch metadata with explicit missing indicators, and origin coordinates. For the moving model, add current coordinates, elapsed age, displacement, and path efficiency and stopped fractions over the full prefix and the last 4 and 12 steps. Start with up to 250,000 training examples per regime, 96 trees per model, maximum depth 20, minimum leaf size 20, and the evaluator's allocated threads. Restore the moving reference in log space and apply the elapsed-time floor after converting to seconds."
+          },
+          {
+            "name": "conditional-duration",
+            "family": "Discrete-time survival generalized additive model",
+            "priority": 1,
+            "strategy": "Estimate interval completion hazards with penalized effects of observation age, route progress, geography, and dispatch context. Explore partial pooling and horizon-specific smooth effects, and derive RMSLE predictions from the conditional mean of log total duration.",
+            "next_action": null,
+            "next_parent_id": null,
+            "next_partner_id": null,
+            "next_directive": null
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "trigger": "confluence",
+      "at_completed": 22,
+      "status": "ok",
+      "input_tokens": 11159,
+      "output_tokens": 1506,
+      "payload": {
+        "assessment": "Ridge stacking reaches 0.41604 RMSLE versus 0.42226 for the best single model, P9. P23 has the largest stacking weight and OOF error correlations of 0.94077 with P17 and 0.94360 with P9, while P9 and P2 are the only flagged high-correlation pair at 0.98603. With four evaluations left, give each active family one feature transfer and use P22 as the forest parent so the portfolio retains a distinct randomized-tree candidate alongside the archived CatBoost models.",
+        "global_lessons": [
+          "Snapshot-compatible prefix sampling and elapsed-age conditioning are shared by the first validated wins across all four branches. Each of those programs improved on P1 by more than 0.21 RMSLE.",
+          "Prefix motion summaries improved the temporal network in P8 by 0.00643 and the hazard GAM in P7 by 0.00191. Recent radial progress and path efficiency were also among the additions in the P9 CatBoost win of 0.00130.",
+          "The analogue estimator gained 0.00231 from P14's regularized local slope. Adding progress to the broad origin-time index in P23 gained 0.00003, favoring a local correction as the first place to test transferred motion summaries.",
+          "P20's trip-level cross-fitted endpoint-to-exposure maps improved the hazard GAM by 0.00247. The related endpoint-frequency experiment J16 regressed in CatBoost, so the evidence supports transferring P20's specific exposure-normalized encoding without assuming it will generalize across families.",
+          "P17's bilinearly interpolated one-kilometer spatial embeddings improved the temporal network by 0.00228, supporting smooth spatial conditioning alongside ordered motion features."
+        ],
+        "retire_branches": [],
+        "branches": [
+          {
+            "name": "local-trip-analogues",
+            "family": "Kernel-weighted nearest-neighbor regression",
+            "priority": 3,
+            "strategy": "Estimate conditional mean log duration with survival-conditioned route kernels, adaptive neighborhoods, and regularized local corrections supported by historical trips at the observed age.",
+            "next_action": "confluence",
+            "next_parent_id": 23,
+            "next_partner_id": 9,
+            "next_directive": "In workspace/solution.py, add P9's recent path efficiency and signed radial progress from pickup over the last 4 and 12 GPS steps to P23's weighted local ridge correction. Compute the summaries for the query and its selected historical neighbors at the exact query age, truncate windows to visible steps, and apply P9's path clipping convention. Scale the new columns with the neighbor-weighted local statistics and use the existing relevance-dependent ridge penalty and correction cap. Use the new summaries in the local slope while retaining P23's validated route and origin-time retrieval."
+          },
+          {
+            "name": "trajectory-sequence",
+            "family": "Distributional temporal convolutional network",
+            "priority": 3,
+            "strategy": "Learn conditional trip duration from ordered GPS motion, multiscale temporal representations, spatial embeddings, and trip metadata, targeting the conditional mean of log total duration.",
+            "next_action": "confluence",
+            "next_parent_id": 17,
+            "next_partner_id": 20,
+            "next_directive": "In workspace/solution.py, concatenate P20's two-bandwidth, age-conditioned endpoint-to-exposure rates at the last visible fix to P17's metadata input. Port the 250-meter grid, three positive-age bands, inverse-sampling-weighted exposure counts, age-band normalization, and shrinkage toward the pooled spatial pattern. Build four trip-level held-out maps for training prefixes and one pooled training-only map for prediction. Reuse those maps across epochs and apply an explicit missing indicator at zero age or when the current fix is unavailable. Feed the rates through the metadata pathway alongside P17's spatial embeddings and train the temporal network on its log-duration objective."
+          },
+          {
+            "name": "tabular-boosting",
+            "family": "Extremely randomized regression forest",
+            "priority": 2,
+            "strategy": "Estimate conditional mean log total duration with randomized regression trees trained on snapshot-weighted prefixes, using multiscale route, geography, and local-time summaries.",
+            "next_action": "confluence",
+            "next_parent_id": 22,
+            "next_partner_id": 17,
+            "next_directive": "In workspace/solution.py, transfer P17's inherited P8 prefix summaries to P22's moving ExtraTrees feature matrix. Add mean step distance, stop fraction, and usable-step coverage over the full visible prefix, last 24 steps, and last 4 steps, plus cumulative traveled distance and route directness wherever P22 lacks an equivalent column. Use bounded-chunk cumulative distance, stop, and usable-step counters to compute each interval at its sampled cutoff. Truncate short windows to available history and use the first-fix forest for zero-age predictions."
+          },
+          {
+            "name": "conditional-duration",
+            "family": "Discrete-time survival generalized additive model",
+            "priority": 2,
+            "strategy": "Estimate interval completion hazards with penalized smooth effects of observed age, geography, motion, and dispatch context, then integrate over the completion-time distribution to predict mean log total duration.",
+            "next_action": "confluence",
+            "next_parent_id": 20,
+            "next_partner_id": 9,
+            "next_directive": "In workspace/solution.py, extend P20's positive-age hazard features with P9's leading stationary-step count, moving-to-stationary transitions per observed step, and fraction of eligible adjacent moving-step pairs whose heading changes by more than 60 degrees. Exclude steps above P9's path clipping threshold from the heading calculation and include a coverage indicator for prefixes without eligible pairs. Add the summaries through P20's penalized ramp and horizon bases alongside the cross-fitted spatial rates, then derive predictions from the fitted completion-time distribution."
+          }
+        ]
+      }
+    }
+  ]
+}

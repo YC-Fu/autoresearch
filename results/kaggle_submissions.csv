@@ -1,0 +1,19 @@
+task,slug,group,label,kaggle_ref,oof_metric,public_lb,private_lb,bagging_folds,ensemble_method,note
+pkdd15_taxi,taxi_full_pi_m30,main,"Full System (pi, medium, 30轮)",59996985,0.41577,0.51802,0.51793,5,ridge_stacking,主对照；6成员Ridge Stacking，超越官方#1(0.52528)
+pkdd15_taxi,taxi_ablation_no_planning,ablation,"w/o Planning (--no-planning, 30轮)",60004002,0.41765,0.5083,0.52294,5,ridge_stacking,关闭Milestone Advisor与多范式分枝规划
+pkdd15_taxi,taxi_ablation_no_memory,ablation,"w/o Memory (--no-memory, 30轮)",60017888,0.41183,0.49777,0.51616,5,ridge_stacking,关闭分枝账本与全局经验记忆
+pkdd15_taxi,taxi_ablation_no_feedback,ablation,"w/o Feedback (--no-feedback, 30轮)",60020556,0.41032,0.48552,0.51892,5,ridge_stacking,关闭细粒度诊断反馈，仅保留5折总分
+pkdd15_taxi,taxi_budget_10,budget,"Budget 10轮 (pi, medium)",60021516,0.4204,0.50922,0.51925,5,ridge_stacking,10轮预算即超越官方#1
+pkdd15_taxi,taxi_budget_20,budget,"Budget 20轮 (pi, medium)",60000255,0.41503,0.49789,0.52413,5,ridge_stacking,20轮预算，主力单分枝权重占60.5%
+pkdd15_taxi,taxi_harness_codex_m30,harness,"Harness Codex (codex, medium, 30轮)",60024282,0.41453,0.49369,0.51442,5,ridge_stacking,Codex harness，胜出28/30，全场最佳Private LB
+pkdd15_taxi,taxi_effort_high_30,effort,"Effort High (pi, high, 30轮)",60027493,0.41795,0.51135,0.52461,5,ridge_stacking,提高推理强度，胜出24/30，4成员集成
+pkdd15_taxi,taxi_model_deepseek_flash_30,model,"DeepSeek V4.1 Flash (pi, high, 30轮)",60039920,0.41296,0.49852,0.52633,5,ridge_stacking,轻量模型对照，3轮失败，Token高3.7倍，未过#1线
+prudential_life,prudential_pi_m30,generalization,"Prudential Full System (pi, medium, 30轮)",60031187,0.66651,0.67174,0.67465,5,ridge_stacking,跨任务泛化：表格有序分类QWK，5折Ridge Stacking
+prudential_life,prudential_pi_high30,generalization,"Prudential Full System (pi, high, 30轮)",60071852,0.66588,0.67367,0.6762,5,ridge_stacking,5折Ridge Stacking；另附10折linear_blend(60072604: 0.67540)
+amazon_employee_access,amazon_pi_m30,generalization,"Amazon Full System (pi, medium, 30轮, 5折)",60051340,0.90867,0.92252,0.91775,5,linear_blend,跨任务泛化：高基数二分类ROC-AUC；10折+Logit(60052177)达0.91951(#10/1686)
+pkdd15_taxi,taxi_baseline_p1,baseline,"Taxi Baseline (初始基线, 5折)",60000830,0.66012,0.67293,0.61475,5,single,tasks/pkdd15_taxi/baseline/solution.py
+pkdd15_taxi,taxi_single_winner_p9,single_vs_ensemble,"Taxi 最强单模 Program #9 (无集成, 5折)",60001021,0.42226,0.52521,0.52457,5,single,来自主对照实验 taxi_full_pi_m30 的单模冠军
+prudential_life,prudential_baseline_p1,baseline,"Prudential Baseline (初始基线, 5折)",60031200,0.65534,0.61453,0.6172,5,single,tasks/prudential_life/baseline/solution.py
+prudential_life,prudential_pi_high30_10f,generalization_10f,"Prudential Full System (pi, high, 30轮, 10折)",60072604,0.66641,0.67237,0.6754,10,linear_blend,同一30轮产物的10折Bagging终测
+amazon_employee_access,amazon_baseline_p1,baseline,"Amazon Baseline (初始基线, 5折)",60049083,0.86304,0.8781,0.87446,5,single,tasks/amazon_employee_access/baseline/solution.py
+amazon_employee_access,amazon_pi_m30_10f_logit,generalization_10f,"Amazon Full System (pi, medium, 30轮, 10折+Logit)",60052177,0.91237,0.92242,0.91951,10,logit_lr_stacking,"50% 10折 + 50% 全量训练 Logit融合，排名 #10 / 1,686 (前0.6%)"
